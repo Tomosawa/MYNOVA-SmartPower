@@ -3,6 +3,17 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <ESPAsyncWebServer.h>
+#include <Update.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <new>
+
 #include "ConfigStore.h"
 #include "DisplayUI.h"
 #include "MqttHa.h"
@@ -22,74 +33,1226 @@ static const uint8_t WEB_INDEX_HTML_GZ[]   = {0};
 
 namespace mynova {
 
-// Minimal compiling stub — Stage 2 worker (net-ha-web) replaces this file with
-// full v2 REST API, SSE /api/events, Basic Auth, chunked body reassembly, and Web OTA.
+namespace {
+
+constexpr size_t   MAX_JSON_BODY_BYTES = 8192;
+constexpr size_t   MAX_SSE_CLIENTS     = 4;
+constexpr size_t   MAX_SSE_QUEUE_DEPTH = 4;
+constexpr uint32_t OTA_REBOOT_DELAY_MS = 1000UL;
+constexpr uint32_t ACTION_DELAY_MS     = 400UL;
+constexpr const char* AUTH_REALM       = "MYNOVA SmartPower";
+
+struct LockGuard {
+    SemaphoreHandle_t m;
+    explicit LockGuard(SemaphoreHandle_t mtx) : m(mtx) {
+        if (m) xSemaphoreTakeRecursive(m, portMAX_DELAY);
+    }
+    ~LockGuard() {
+        if (m) xSemaphoreGiveRecursive(m);
+    }
+};
+
+struct JsonBodyBuffer {
+    uint8_t* data     = nullptr;
+    size_t   capacity = 0;
+    size_t   length   = 0;
+    bool     overflow = false;
+    bool     allocErr = false;
+
+    ~JsonBodyBuffer() {
+        delete[] data;
+        data = nullptr;
+    }
+};
+
+void cleanupBodyBuffer(AsyncWebServerRequest* req) {
+    if (!req || !req->_tempObject) return;
+    auto* buf = static_cast<JsonBodyBuffer*>(req->_tempObject);
+    req->_tempObject = nullptr;
+    delete buf;
+}
+
+void accumulateJsonBody(AsyncWebServerRequest* req,
+                        uint8_t* data,
+                        size_t len,
+                        size_t index,
+                        size_t total) {
+    if (index == 0) {
+        cleanupBodyBuffer(req);
+        auto* buf = new (std::nothrow) JsonBodyBuffer();
+        if (!buf) return;
+
+        if (total > MAX_JSON_BODY_BYTES) {
+            buf->overflow = true;
+        } else {
+            buf->capacity = total;
+            buf->data = new (std::nothrow) uint8_t[total + 1];
+            if (!buf->data) {
+                buf->allocErr = true;
+            } else {
+                buf->data[total] = '\0';
+            }
+        }
+        req->_tempObject = buf;
+        req->onDisconnect([req]() { cleanupBodyBuffer(req); });
+    }
+
+    auto* buf = static_cast<JsonBodyBuffer*>(req->_tempObject);
+    if (!buf || buf->overflow || buf->allocErr || !buf->data) return;
+
+    if (index + len > buf->capacity) {
+        buf->overflow = true;
+        return;
+    }
+    if (len > 0) {
+        std::memcpy(buf->data + index, data, len);
+        if (index + len > buf->length) {
+            buf->length = index + len;
+        }
+    }
+    if (buf->length <= buf->capacity) {
+        buf->data[buf->length] = '\0';
+    }
+}
+
+void sendJson(AsyncWebServerRequest* req, int code, const JsonDocument& doc) {
+    String out;
+    serializeJson(doc, out);
+    auto* resp = req->beginResponse(code, "application/json; charset=utf-8", out);
+    resp->addHeader("Cache-Control", "no-store");
+    req->send(resp);
+}
+
+void sendError(AsyncWebServerRequest* req, int code, const char* msg) {
+    JsonDocument doc;
+    doc["ok"]    = false;
+    doc["error"] = msg ? msg : "error";
+    sendJson(req, code, doc);
+}
+
+void sendOk(AsyncWebServerRequest* req) {
+    auto* resp = req->beginResponse(200, "application/json; charset=utf-8", "{\"ok\":true}");
+    resp->addHeader("Cache-Control", "no-store");
+    req->send(resp);
+}
+
+bool parseRequestJson(AsyncWebServerRequest* req, JsonDocument& doc, bool allowEmpty = false) {
+    auto* buf = static_cast<JsonBodyBuffer*>(req->_tempObject);
+    if (!buf) {
+        if (allowEmpty) {
+            doc.to<JsonObject>();
+            return true;
+        }
+        sendError(req, 400, "Empty request body");
+        return false;
+    }
+    if (buf->overflow) {
+        cleanupBodyBuffer(req);
+        sendError(req, 413, "Payload too large");
+        return false;
+    }
+    if (buf->allocErr || !buf->data) {
+        cleanupBodyBuffer(req);
+        sendError(req, 500, "Out of memory");
+        return false;
+    }
+    if (buf->length == 0) {
+        cleanupBodyBuffer(req);
+        if (allowEmpty) {
+            doc.to<JsonObject>();
+            return true;
+        }
+        sendError(req, 400, "Empty request body");
+        return false;
+    }
+
+    const DeserializationError err = deserializeJson(doc, buf->data, buf->length);
+    cleanupBodyBuffer(req);
+    if (err) {
+        sendError(req, 400, "Invalid JSON");
+        return false;
+    }
+    return true;
+}
+
+float round2(float v) {
+    return std::isfinite(v) ? (std::round(v * 100.0f) / 100.0f) : 0.0f;
+}
+
+double round4(double v) {
+    return std::isfinite(v) ? (std::round(v * 10000.0) / 10000.0) : 0.0;
+}
+
+void buildTelemetryJson(JsonDocument& doc,
+                        const PsuTelemetry& telem,
+                        const DisplayStatus& disp,
+                        const WifiStatus& wifi,
+                        const MqttStatus& mqtt,
+                        uint32_t countdownSec) {
+    const bool hasFault =
+        telem.online && (telem.activeFaults != 0 || telem.alertOverTemp || telem.alertFanStall);
+
+    doc["online"]   = telem.online;
+    doc["powerOn"]  = telem.powerOn;
+    doc["vin"]      = round2(telem.vin);
+    doc["iin"]      = round2(telem.iin);
+    doc["win"]      = round2(telem.win);
+    doc["vout"]     = round2(telem.vout);
+    doc["iout"]     = round2(telem.iout);
+    doc["wout"]     = round2(telem.wout);
+    doc["eff"]      = round2(telem.eff);
+    doc["kwhIn"]    = round4(telem.kwhIn);
+    doc["kwhOut"]   = round4(telem.kwhOut);
+
+    JsonArray tArr = doc["temp"].to<JsonArray>();
+    tArr.add(round2(telem.temp[0]));
+    tArr.add(round2(telem.temp[1]));
+    tArr.add(round2(telem.temp[2]));
+
+    doc["fanRpm"]       = std::isfinite(telem.fanRpm) ? static_cast<int>(std::lround(telem.fanRpm)) : 0;
+    doc["fanPct"]       = std::isfinite(telem.fanPct) ? static_cast<int>(std::lround(telem.fanPct)) : 0;
+    doc["faultWord"]    = hasFault ? (telem.activeFaults ? telem.activeFaults : telem.faultWord) : 0;
+    doc["faultText"]    = hasFault ? telem.faultText : "";
+    doc["runSec"]       = telem.runSec;
+    doc["countdownSec"] = countdownSec;
+
+    JsonObject dObj = doc["display"].to<JsonObject>();
+    dObj["state"]      = displayStateToStr(disp.state);
+    dObj["on"]         = disp.screenOn;
+    dObj["brightness"] = disp.brightness;
+
+    JsonObject wObj = doc["wifi"].to<JsonObject>();
+    wObj["rssi"] = wifi.staConnected ? static_cast<int>(wifi.rssi) : 0;
+    wObj["ip"]   = wifi.staConnected ? wifi.ip : (wifi.apActive ? wifi.apIp : "");
+    wObj["sta"]  = wifi.staConnected;
+    wObj["ap"]   = wifi.apActive;
+    wObj["ssid"] = wifi.ssid;
+
+    JsonObject mObj = doc["mqtt"].to<JsonObject>();
+    mObj["enabled"]   = mqtt.enabled;
+    mObj["connected"] = mqtt.connected;
+
+    JsonObject sObj = doc["sys"].to<JsonObject>();
+    sObj["fw"]          = MYNOVA_FW_VERSION;
+    sObj["flashMb"]     = MYNOVA_FLASH_MB;
+    sObj["heap"]        = ESP.getFreeHeap();
+    sObj["uptime"]      = static_cast<uint64_t>(esp_timer_get_time() / 1000000LL);
+    sObj["resetReason"] = resetReasonToStr(static_cast<int>(esp_reset_reason()));
+}
+
+const char* timeTaskTypeToStr(TimeTaskType t) {
+    switch (t) {
+        case TimeTaskType::PERIOD:    return "period";
+        case TimeTaskType::TIMER_ON:  return "on";
+        case TimeTaskType::TIMER_OFF: return "off";
+        default:                      return "period";
+    }
+}
+
+TimeTaskType parseTimeTaskType(JsonVariantConst v) {
+    if (v.is<const char*>()) {
+        const char* s = v.as<const char*>();
+        if (std::strcmp(s, "on") == 0)  return TimeTaskType::TIMER_ON;
+        if (std::strcmp(s, "off") == 0) return TimeTaskType::TIMER_OFF;
+        return TimeTaskType::PERIOD;
+    }
+    const int n = v | 0;
+    if (n == 1) return TimeTaskType::TIMER_ON;
+    if (n == 2) return TimeTaskType::TIMER_OFF;
+    return TimeTaskType::PERIOD;
+}
+
+const char* repeatTypeToStr(RepeatType r) {
+    switch (r) {
+        case RepeatType::ONCE:   return "once";
+        case RepeatType::DAILY:  return "daily";
+        case RepeatType::WEEKLY: return "weekly";
+        default:                 return "daily";
+    }
+}
+
+RepeatType parseRepeatType(JsonVariantConst v) {
+    if (v.is<const char*>()) {
+        const char* s = v.as<const char*>();
+        if (std::strcmp(s, "once") == 0)   return RepeatType::ONCE;
+        if (std::strcmp(s, "weekly") == 0) return RepeatType::WEEKLY;
+        return RepeatType::DAILY;
+    }
+    const int n = v | 1;
+    if (n == 0) return RepeatType::ONCE;
+    if (n == 2) return RepeatType::WEEKLY;
+    return RepeatType::DAILY;
+}
+
+enum class PendingAction : uint8_t {
+    NONE = 0,
+    REBOOT,
+    FACTORY_RESET
+};
+
+}  // namespace
+
 struct WebServer::Impl {
+    mutable SemaphoreHandle_t mutex = nullptr;
+
     AsyncWebServer   server{80};
     AsyncEventSource events{"/api/events"};
     WebServerDeps    deps;
     AuthConfig       auth;
     bool             started = false;
+
+    // Deferred system action (allows HTTP 200 response to flush cleanly before restart)
+    PendingAction    pendingAction     = PendingAction::NONE;
+    uint32_t         pendingActionAtMs = 0;
+
+    // Web OTA streaming state
+    bool             otaActive         = false;
+    bool             otaSuccess        = false;
+    bool             otaAuthFailed     = false;
+    char             otaError[96]      = "";
+
+    Impl() {
+        mutex = xSemaphoreCreateRecursiveMutex();
+    }
+
+    ~Impl() {
+        if (mutex) {
+            vSemaphoreDelete(mutex);
+            mutex = nullptr;
+        }
+    }
+
+    AuthConfig getAuthSnapshot() const {
+        LockGuard lock(mutex);
+        return auth;
+    }
+
+    bool checkAuth(AsyncWebServerRequest* req) const {
+        const AuthConfig a = getAuthSnapshot();
+        if (!a.enabled || a.user[0] == '\0') {
+            return true;
+        }
+        if (req->authenticate(a.user, a.pass)) {
+            return true;
+        }
+        req->requestAuthentication(AsyncAuthType::AUTH_BASIC, AUTH_REALM);
+        return false;
+    }
+
+    void syncEventSourceAuthLocked() {
+        if (auth.enabled && auth.user[0] != '\0') {
+            events.setAuthentication(auth.user, auth.pass, AsyncAuthType::AUTH_BASIC);
+        } else {
+            events.setAuthentication("", "", AsyncAuthType::AUTH_NONE);
+        }
+    }
+
+    void scheduleAction(PendingAction action, uint32_t delayMs) {
+        LockGuard lock(mutex);
+        pendingAction     = action;
+        pendingActionAtMs = millis() + delayMs;
+    }
+
+    String buildLiveTelemetryString() const {
+        PsuTelemetry  telem;
+        DisplayStatus disp;
+        WifiStatus    wifi;
+        MqttStatus    mqtt;
+        uint32_t      cd = 0;
+
+        if (deps.pmbus)      telem = deps.pmbus->getTelemetry();
+        if (deps.displayUI)  disp  = deps.displayUI->getStatus();
+        if (deps.netManager) wifi  = deps.netManager->getStatus();
+        if (deps.mqttHa)     mqtt  = deps.mqttHa->getStatus();
+        if (deps.scheduler)  cd    = deps.scheduler->getCountdownRemaining();
+
+        JsonDocument doc;
+        buildTelemetryJson(doc, telem, disp, wifi, mqtt, cd);
+        String out;
+        serializeJson(doc, out);
+        return out;
+    }
+
+    void handleGetConfig(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) return;
+        if (!deps.configStore) {
+            sendError(req, 503, "ConfigStore unavailable");
+            return;
+        }
+
+        const AppConfig cfg = deps.configStore->getConfig();
+        JsonDocument doc;
+        doc["acAutoOn"] = cfg.acAutoOn;
+
+        JsonObject d = doc["display"].to<JsonObject>();
+        d["brightness"] = cfg.display.brightness;
+        d["dimSec"]     = cfg.display.dimSec;
+        d["offOnSec"]   = cfg.display.offOnSec;
+        d["offStbSec"]  = cfg.display.offStbSec;
+        d["screensaver"] = cfg.display.screensaver;
+        d["wakeOnLoad"] = cfg.display.wakeOnLoad;
+        d["loadDeltaW"] = round2(cfg.display.loadDeltaW);
+        d["nightMode"]  = cfg.display.nightMode;
+        d["nightStart"] = cfg.display.nightStartHour;
+        d["nightEnd"]   = cfg.display.nightEndHour;
+
+        JsonObject w = doc["wifi"].to<JsonObject>();
+        w["staEnabled"]    = cfg.wifi.staEnabled;
+        w["ssid"]          = cfg.wifi.staSsid;
+        w["hasPassword"]   = (cfg.wifi.staPass[0] != '\0');
+        w["txPowerDbm"]    = (cfg.wifi.txPowerDbm >= 19) ? 19.5f
+                                                         : (cfg.wifi.txPowerDbm <= 8 ? 8.5f : static_cast<float>(cfg.wifi.txPowerDbm));
+        w["staticIp"]      = cfg.wifi.useStaticIp;
+        w["ip"]            = cfg.wifi.staticIp;
+        w["gateway"]       = cfg.wifi.gateway;
+        w["subnet"]        = cfg.wifi.subnet;
+        w["dns"]           = cfg.wifi.dns;
+        w["apEnabled"]     = cfg.wifi.apEnabled;
+        w["apSsid"]        = cfg.wifi.apSsid;
+        w["hasApPassword"] = (cfg.wifi.apPass[0] != '\0');
+        w["apAutoOffSec"]  = cfg.wifi.apAutoOffSec;
+        w["hostname"]      = cfg.wifi.hostname;
+
+        JsonObject n = doc["ntp"].to<JsonObject>();
+        n["enabled"]     = cfg.ntp.enabled;
+        n["server"]      = cfg.ntp.server;
+        n["tzOffsetMin"] = cfg.ntp.tzOffsetMin;
+
+        JsonObject m = doc["mqtt"].to<JsonObject>();
+        m["enabled"]           = cfg.mqtt.enabled;
+        m["haDiscovery"]       = cfg.mqtt.haDiscovery;
+        m["host"]              = cfg.mqtt.host;
+        m["port"]              = cfg.mqtt.port;
+        m["user"]              = cfg.mqtt.user;
+        m["hasPassword"]       = (cfg.mqtt.pass[0] != '\0');
+        m["topicPrefix"]       = cfg.mqtt.topicPrefix;
+        m["haDiscoveryPrefix"] = cfg.mqtt.haDiscoveryPrefix;
+        m["intervalSec"]       = cfg.mqtt.publishIntervalSec;
+
+        JsonObject a = doc["auth"].to<JsonObject>();
+        a["enabled"]     = cfg.auth.enabled;
+        a["user"]        = cfg.auth.user;
+        a["hasPassword"] = (cfg.auth.pass[0] != '\0');
+
+        sendJson(req, 200, doc);
+    }
+
+    void handlePostConfig(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) {
+            cleanupBodyBuffer(req);
+            return;
+        }
+        if (!deps.configStore) {
+            cleanupBodyBuffer(req);
+            sendError(req, 503, "ConfigStore unavailable");
+            return;
+        }
+
+        JsonDocument doc;
+        if (!parseRequestJson(req, doc)) return;
+
+        AppConfig cfg = deps.configStore->getConfig();
+
+        if (!doc["acAutoOn"].isNull()) {
+            cfg.acAutoOn = doc["acAutoOn"].as<bool>();
+        }
+
+        if (doc["display"].is<JsonObject>()) {
+            JsonObject d = doc["display"].as<JsonObject>();
+            if (!d["brightness"].isNull()) {
+                int v = d["brightness"].as<int>();
+                cfg.display.brightness = static_cast<uint8_t>(std::max(0, std::min(100, v)));
+            }
+            if (!d["dimSec"].isNull())     cfg.display.dimSec      = d["dimSec"].as<uint16_t>();
+            if (!d["offOnSec"].isNull())   cfg.display.offOnSec    = d["offOnSec"].as<uint16_t>();
+            if (!d["offStbSec"].isNull())  cfg.display.offStbSec   = d["offStbSec"].as<uint16_t>();
+            if (!d["screensaver"].isNull()) cfg.display.screensaver = d["screensaver"].as<bool>();
+            if (!d["wakeOnLoad"].isNull()) cfg.display.wakeOnLoad  = d["wakeOnLoad"].as<bool>();
+            if (!d["loadDeltaW"].isNull()) cfg.display.loadDeltaW  = d["loadDeltaW"].as<float>();
+            if (!d["nightMode"].isNull())  cfg.display.nightMode   = d["nightMode"].as<bool>();
+            if (!d["nightStart"].isNull()) {
+                cfg.display.nightStartHour = d["nightStart"].as<uint8_t>();
+            } else if (!d["nightStartHour"].isNull()) {
+                cfg.display.nightStartHour = d["nightStartHour"].as<uint8_t>();
+            }
+            if (!d["nightEnd"].isNull()) {
+                cfg.display.nightEndHour = d["nightEnd"].as<uint8_t>();
+            } else if (!d["nightEndHour"].isNull()) {
+                cfg.display.nightEndHour = d["nightEndHour"].as<uint8_t>();
+            }
+        }
+
+        if (doc["wifi"].is<JsonObject>()) {
+            JsonObject w = doc["wifi"].as<JsonObject>();
+            if (!w["staEnabled"].isNull()) cfg.wifi.staEnabled = w["staEnabled"].as<bool>();
+            if (w["ssid"].is<const char*>()) {
+                copyStr(cfg.wifi.staSsid, sizeof(cfg.wifi.staSsid), w["ssid"].as<const char*>());
+            }
+            if (w["password"].is<const char*>()) {
+                const char* pw = w["password"].as<const char*>();
+                if (pw && pw[0] != '\0') {
+                    copyStr(cfg.wifi.staPass, sizeof(cfg.wifi.staPass), pw);
+                }
+            }
+            if (!w["txPowerDbm"].isNull()) {
+                const float dbm = w["txPowerDbm"].as<float>();
+                int clamped = static_cast<int>(std::floor(dbm));
+                if (clamped < 8) clamped = 8;
+                if (clamped > 20) clamped = 20;
+                cfg.wifi.txPowerDbm = static_cast<int8_t>(clamped);
+            }
+            if (!w["staticIp"].isNull()) {
+                cfg.wifi.useStaticIp = w["staticIp"].as<bool>();
+            } else if (!w["useStaticIp"].isNull()) {
+                cfg.wifi.useStaticIp = w["useStaticIp"].as<bool>();
+            }
+            if (w["ip"].is<const char*>()) {
+                copyStr(cfg.wifi.staticIp, sizeof(cfg.wifi.staticIp), w["ip"].as<const char*>());
+            }
+            if (w["gateway"].is<const char*>()) {
+                copyStr(cfg.wifi.gateway, sizeof(cfg.wifi.gateway), w["gateway"].as<const char*>());
+            }
+            if (w["subnet"].is<const char*>()) {
+                copyStr(cfg.wifi.subnet, sizeof(cfg.wifi.subnet), w["subnet"].as<const char*>());
+            }
+            if (w["dns"].is<const char*>()) {
+                copyStr(cfg.wifi.dns, sizeof(cfg.wifi.dns), w["dns"].as<const char*>());
+            }
+            if (!w["apEnabled"].isNull()) cfg.wifi.apEnabled = w["apEnabled"].as<bool>();
+            if (w["apSsid"].is<const char*>()) {
+                const char* s = w["apSsid"].as<const char*>();
+                if (s && s[0] != '\0') {
+                    copyStr(cfg.wifi.apSsid, sizeof(cfg.wifi.apSsid), s);
+                }
+            }
+            if (w["apPassword"].is<const char*>()) {
+                const char* pw = w["apPassword"].as<const char*>();
+                if (pw && pw[0] != '\0') {
+                    if (std::strlen(pw) < 8) {
+                        sendError(req, 400, "AP password must be at least 8 characters");
+                        return;
+                    }
+                    copyStr(cfg.wifi.apPass, sizeof(cfg.wifi.apPass), pw);
+                }
+            }
+            if (!w["apAutoOffSec"].isNull()) {
+                cfg.wifi.apAutoOffSec = w["apAutoOffSec"].as<uint16_t>();
+            }
+            if (w["hostname"].is<const char*>()) {
+                const char* h = w["hostname"].as<const char*>();
+                if (h && h[0] != '\0') {
+                    copyStr(cfg.wifi.hostname, sizeof(cfg.wifi.hostname), h);
+                }
+            }
+        }
+
+        if (doc["ntp"].is<JsonObject>()) {
+            JsonObject n = doc["ntp"].as<JsonObject>();
+            if (!n["enabled"].isNull()) cfg.ntp.enabled = n["enabled"].as<bool>();
+            if (n["server"].is<const char*>()) {
+                const char* s = n["server"].as<const char*>();
+                if (s && s[0] != '\0') {
+                    copyStr(cfg.ntp.server, sizeof(cfg.ntp.server), s);
+                }
+            }
+            if (!n["tzOffsetMin"].isNull()) cfg.ntp.tzOffsetMin = n["tzOffsetMin"].as<int16_t>();
+        }
+
+        if (doc["mqtt"].is<JsonObject>()) {
+            JsonObject m = doc["mqtt"].as<JsonObject>();
+            if (!m["enabled"].isNull())     cfg.mqtt.enabled     = m["enabled"].as<bool>();
+            if (!m["haDiscovery"].isNull()) cfg.mqtt.haDiscovery = m["haDiscovery"].as<bool>();
+            if (m["host"].is<const char*>()) {
+                copyStr(cfg.mqtt.host, sizeof(cfg.mqtt.host), m["host"].as<const char*>());
+            }
+            if (!m["port"].isNull()) cfg.mqtt.port = m["port"].as<uint16_t>();
+            if (m["user"].is<const char*>()) {
+                copyStr(cfg.mqtt.user, sizeof(cfg.mqtt.user), m["user"].as<const char*>());
+            }
+            if (m["password"].is<const char*>()) {
+                const char* pw = m["password"].as<const char*>();
+                if (pw && pw[0] != '\0') {
+                    copyStr(cfg.mqtt.pass, sizeof(cfg.mqtt.pass), pw);
+                }
+            }
+            if (m["topicPrefix"].is<const char*>()) {
+                const char* p = m["topicPrefix"].as<const char*>();
+                if (p && p[0] != '\0') {
+                    copyStr(cfg.mqtt.topicPrefix, sizeof(cfg.mqtt.topicPrefix), p);
+                }
+            }
+            if (m["haDiscoveryPrefix"].is<const char*>()) {
+                const char* p = m["haDiscoveryPrefix"].as<const char*>();
+                if (p && p[0] != '\0') {
+                    copyStr(cfg.mqtt.haDiscoveryPrefix, sizeof(cfg.mqtt.haDiscoveryPrefix), p);
+                }
+            }
+            if (!m["intervalSec"].isNull()) {
+                cfg.mqtt.publishIntervalSec = m["intervalSec"].as<uint16_t>();
+            } else if (!m["publishIntervalSec"].isNull()) {
+                cfg.mqtt.publishIntervalSec = m["publishIntervalSec"].as<uint16_t>();
+            }
+        }
+
+        if (doc["auth"].is<JsonObject>()) {
+            JsonObject a = doc["auth"].as<JsonObject>();
+            if (!a["enabled"].isNull()) cfg.auth.enabled = a["enabled"].as<bool>();
+            if (a["user"].is<const char*>()) {
+                const char* u = a["user"].as<const char*>();
+                if (u && u[0] != '\0') {
+                    copyStr(cfg.auth.user, sizeof(cfg.auth.user), u);
+                }
+            }
+            if (a["password"].is<const char*>()) {
+                const char* pw = a["password"].as<const char*>();
+                if (pw && pw[0] != '\0') {
+                    copyStr(cfg.auth.pass, sizeof(cfg.auth.pass), pw);
+                }
+            }
+        }
+
+        if (!deps.configStore->saveConfig(cfg)) {
+            sendError(req, 500, "Failed to save config");
+            return;
+        }
+
+        if (deps.postEvent) {
+            AppEvent ev;
+            ev.type = AppEventType::CONFIG_CHANGED;
+            deps.postEvent(ev);
+        }
+        sendOk(req);
+    }
+
+    void handleGetInfo(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) return;
+        PsuTelemetry telem;
+        WifiStatus   wifi;
+        if (deps.pmbus)      telem = deps.pmbus->getTelemetry();
+        if (deps.netManager) wifi  = deps.netManager->getStatus();
+
+        JsonDocument doc;
+        doc["mfrId"]       = telem.mfrValid ? telem.mfrId : "";
+        doc["mfrModel"]    = telem.mfrValid ? telem.mfrModel : "";
+        doc["mfrRev"]      = telem.mfrValid ? telem.mfrRevision : "";
+        doc["mfrLoc"]      = telem.mfrValid ? telem.mfrLocation : "";
+        doc["mfrDate"]     = telem.mfrValid ? telem.mfrDate : "";
+        doc["mfrSerial"]   = telem.mfrValid ? telem.mfrSerial : "";
+        doc["fw"]          = MYNOVA_FW_VERSION;
+        doc["flashMb"]     = MYNOVA_FLASH_MB;
+        doc["heap"]        = ESP.getFreeHeap();
+        doc["rssi"]        = wifi.staConnected ? static_cast<int>(wifi.rssi) : 0;
+        doc["ip"]          = wifi.staConnected ? wifi.ip : (wifi.apActive ? wifi.apIp : "");
+        doc["uptime"]      = static_cast<uint64_t>(esp_timer_get_time() / 1000000LL);
+        doc["resetReason"] = resetReasonToStr(static_cast<int>(esp_reset_reason()));
+        sendJson(req, 200, doc);
+    }
+
+    void handleGetTasks(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) return;
+        if (!deps.scheduler) {
+            sendError(req, 503, "Scheduler unavailable");
+            return;
+        }
+
+        const auto pTasks = deps.scheduler->getPeriodTasks();
+        const auto cTasks = deps.scheduler->getCondTasks();
+
+        JsonDocument doc;
+        JsonArray pArr = doc["period"].to<JsonArray>();
+        for (const auto& t : pTasks) {
+            JsonObject o = pArr.add<JsonObject>();
+            o["id"]       = t.id;
+            o["taskType"] = timeTaskTypeToStr(t.type);
+            if (t.type == TimeTaskType::TIMER_OFF) {
+                o["startHour"]   = t.endHour;
+                o["startMinute"] = t.endMinute;
+            } else {
+                o["startHour"]   = t.startHour;
+                o["startMinute"] = t.startMinute;
+            }
+            o["endHour"]   = t.endHour;
+            o["endMinute"] = t.endMinute;
+            o["repeat"]    = repeatTypeToStr(t.repeatType);
+            o["weekDays"]  = t.weekDays;
+            o["enabled"]   = t.enabled;
+        }
+
+        JsonArray cArr = doc["cond"].to<JsonArray>();
+        for (const auto& t : cTasks) {
+            JsonObject o = cArr.add<JsonObject>();
+            o["id"]      = t.id;
+            o["target"]  = (t.source == CondSource::SRC_INPUT) ? "in" : "out";
+            o["metric"]  = (t.metric == CondMetric::CURRENT) ? "current" : "power";
+            o["op"]      = (t.compare == CompareOp::GREATER_THAN) ? "gt" : "lt";
+            o["value"]   = round2(t.threshold);
+            o["minutes"] = t.durationMin;
+            o["enabled"] = t.enabled;
+        }
+
+        sendJson(req, 200, doc);
+    }
+
+    void handlePostTasks(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) {
+            cleanupBodyBuffer(req);
+            return;
+        }
+        if (!deps.scheduler) {
+            cleanupBodyBuffer(req);
+            sendError(req, 503, "Scheduler unavailable");
+            return;
+        }
+
+        JsonDocument doc;
+        if (!parseRequestJson(req, doc)) return;
+
+        const char* typeStr = doc["type"] | "period";
+        const bool isCond = (std::strcmp(typeStr, "cond") == 0);
+
+        // Toggle existing task if id > 0
+        const uint32_t existingId = doc["id"] | 0u;
+        if (existingId > 0) {
+            const bool en = doc["enabled"] | true;
+            const bool ok = isCond ? deps.scheduler->toggleCondTask(existingId, en)
+                                   : deps.scheduler->togglePeriodTask(existingId, en);
+            if (!ok) {
+                sendError(req, 404, "Task not found or invalid");
+                return;
+            }
+            sendOk(req);
+            return;
+        }
+
+        // Create new task
+        if (isCond) {
+            CondSource src = CondSource::SRC_OUTPUT;
+            if (doc["target"].is<const char*>()) {
+                src = (std::strcmp(doc["target"].as<const char*>(), "in") == 0)
+                          ? CondSource::SRC_INPUT
+                          : CondSource::SRC_OUTPUT;
+            } else if (!doc["conditionType"].isNull()) {
+                src = (doc["conditionType"].as<int>() == 0) ? CondSource::SRC_INPUT : CondSource::SRC_OUTPUT;
+            }
+
+            CondMetric met = CondMetric::POWER;
+            if (doc["metric"].is<const char*>()) {
+                met = (std::strcmp(doc["metric"].as<const char*>(), "current") == 0)
+                          ? CondMetric::CURRENT
+                          : CondMetric::POWER;
+            } else if (!doc["conditionQuantity"].isNull()) {
+                met = (doc["conditionQuantity"].as<int>() == 0) ? CondMetric::CURRENT : CondMetric::POWER;
+            }
+
+            CompareOp op = CompareOp::LESS_THAN;
+            if (doc["op"].is<const char*>()) {
+                op = (std::strcmp(doc["op"].as<const char*>(), "gt") == 0)
+                         ? CompareOp::GREATER_THAN
+                         : CompareOp::LESS_THAN;
+            } else if (!doc["compareType"].isNull()) {
+                op = (doc["compareType"].as<int>() == 0) ? CompareOp::GREATER_THAN : CompareOp::LESS_THAN;
+            }
+
+            const float val = !doc["value"].isNull() ? doc["value"].as<float>()
+                                                     : (doc["conditionValue"] | 0.0f);
+            const uint16_t mins = !doc["minutes"].isNull() ? doc["minutes"].as<uint16_t>()
+                                                           : static_cast<uint16_t>(doc["conditionMinutes"] | 1);
+            const bool en = doc["enabled"] | true;
+
+            const uint32_t newId = deps.scheduler->addCondTask(src, met, op, val, mins, en);
+            if (newId == 0) {
+                sendError(req, 400, "Invalid conditional task");
+                return;
+            }
+            JsonDocument resp;
+            resp["ok"] = true;
+            resp["id"] = newId;
+            sendJson(req, 200, resp);
+            return;
+        }
+
+        // Period task
+        const TimeTaskType tt = !doc["taskType"].isNull() ? parseTimeTaskType(doc["taskType"])
+                                                          : TimeTaskType::PERIOD;
+        const uint8_t sh = doc["startHour"] | 0;
+        const uint8_t sm = doc["startMinute"] | 0;
+        uint8_t eh       = doc["endHour"] | 0;
+        uint8_t em       = doc["endMinute"] | 0;
+        if (tt == TimeTaskType::TIMER_OFF) {
+            // Frontend enters single scheduled time in startHour:startMinute while Scheduler checks endHour:endMinute
+            eh = sh;
+            em = sm;
+        }
+        const RepeatType rep = !doc["repeat"].isNull() ? parseRepeatType(doc["repeat"])
+                                                       : parseRepeatType(doc["repeatType"]);
+        const uint8_t wd = doc["weekDays"] | static_cast<uint8_t>(WDAY_ALL);
+        const bool en    = doc["enabled"] | true;
+
+        const uint32_t newId = deps.scheduler->addPeriodTask(tt, sh, sm, eh, em, rep, wd, en);
+        if (newId == 0) {
+            sendError(req, 400, "Invalid period task");
+            return;
+        }
+        JsonDocument resp;
+        resp["ok"] = true;
+        resp["id"] = newId;
+        sendJson(req, 200, resp);
+    }
+
+    void handleDeleteTasks(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) return;
+        if (!deps.scheduler) {
+            sendError(req, 503, "Scheduler unavailable");
+            return;
+        }
+        if (!req->hasParam("id")) {
+            sendError(req, 400, "Missing id parameter");
+            return;
+        }
+        const uint32_t id = static_cast<uint32_t>(req->getParam("id")->value().toInt());
+        if (id == 0) {
+            sendError(req, 400, "Invalid id");
+            return;
+        }
+
+        bool removed = false;
+        if (req->hasParam("type")) {
+            const String t = req->getParam("type")->value();
+            if (t == "cond") {
+                removed = deps.scheduler->removeCondTask(id);
+            } else {
+                removed = deps.scheduler->removePeriodTask(id);
+            }
+        } else {
+            removed = deps.scheduler->removePeriodTask(id) || deps.scheduler->removeCondTask(id);
+        }
+
+        if (!removed) {
+            sendError(req, 404, "Task not found");
+            return;
+        }
+        sendOk(req);
+    }
+
+    void handleOtaUpload(AsyncWebServerRequest* req,
+                         const String& filename,
+                         size_t index,
+                         uint8_t* data,
+                         size_t len,
+                         bool final) {
+        if (index == 0) {
+            LockGuard lock(mutex);
+            otaSuccess    = false;
+            otaAuthFailed = false;
+            otaError[0]   = '\0';
+
+            const AuthConfig a = auth;
+            if (a.enabled && a.user[0] != '\0' && !req->authenticate(a.user, a.pass)) {
+                otaAuthFailed = true;
+                copyStr(otaError, sizeof(otaError), "Unauthorized");
+                return;
+            }
+            if (otaActive) {
+                copyStr(otaError, sizeof(otaError), "OTA already in progress");
+                return;
+            }
+            if (len > 0 && data[0] != 0xE9) {
+                copyStr(otaError, sizeof(otaError), "Invalid ESP32 firmware image header");
+                return;
+            }
+
+            Serial.printf("[WebServer] OTA start: %s\n", filename.c_str());
+            if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+                copyStr(otaError, sizeof(otaError), Update.errorString());
+                Serial.printf("[WebServer] Update.begin failed: %s\n", otaError);
+                return;
+            }
+
+            otaActive = true;
+            req->onDisconnect([this]() {
+                LockGuard l(mutex);
+                if (otaActive && !otaSuccess) {
+                    Update.abort();
+                    otaActive = false;
+                    Serial.println("[WebServer] OTA aborted on client disconnect");
+                }
+            });
+        }
+
+        LockGuard lock(mutex);
+        if (otaError[0] != '\0' || !otaActive) return;
+
+        if (len > 0) {
+            if (Update.write(data, len) != len) {
+                copyStr(otaError, sizeof(otaError), Update.errorString());
+                Update.abort();
+                otaActive = false;
+                Serial.printf("[WebServer] Update.write failed: %s\n", otaError);
+                return;
+            }
+        }
+
+        if (final) {
+            if (Update.end(true)) {
+                otaSuccess = true;
+                otaActive  = false;
+                Serial.printf("[WebServer] OTA success (%u bytes)\n",
+                              static_cast<unsigned>(index + len));
+            } else {
+                copyStr(otaError, sizeof(otaError), Update.errorString());
+                otaActive = false;
+                Serial.printf("[WebServer] Update.end failed: %s\n", otaError);
+            }
+        }
+    }
+
+    void handleOtaComplete(AsyncWebServerRequest* req) {
+        bool ok        = false;
+        bool authFail  = false;
+        char errMsg[96] = "";
+        {
+            LockGuard lock(mutex);
+            ok       = otaSuccess;
+            authFail = otaAuthFailed;
+            copyStr(errMsg, sizeof(errMsg), otaError);
+            if (!ok && otaActive) {
+                Update.abort();
+                otaActive = false;
+            }
+        }
+
+        if (authFail || !checkAuth(req)) {
+            if (authFail) {
+                req->requestAuthentication(AsyncAuthType::AUTH_BASIC, AUTH_REALM);
+            }
+            return;
+        }
+
+        if (ok) {
+            auto* resp = req->beginResponse(200, "application/json; charset=utf-8", "{\"ok\":true}");
+            resp->addHeader("Connection", "close");
+            resp->addHeader("Cache-Control", "no-store");
+            req->send(resp);
+            scheduleAction(PendingAction::REBOOT, OTA_REBOOT_DELAY_MS);
+        } else {
+            sendError(req, 400, errMsg[0] ? errMsg : "OTA failed");
+        }
+    }
 };
 
 WebServer::WebServer() : _impl(new Impl()) {}
 
 WebServer::~WebServer() {
-    delete _impl;
-    _impl = nullptr;
+    if (_impl) {
+        if (_impl->started) {
+            _impl->events.close();
+            _impl->server.end();
+            _impl->started = false;
+        }
+        delete _impl;
+        _impl = nullptr;
+    }
 }
 
 bool WebServer::begin(const WebServerDeps& deps) {
     _impl->deps = deps;
-    if (deps.configStore) {
-        _impl->auth = deps.configStore->getConfig().auth;
+    {
+        LockGuard lock(_impl->mutex);
+        if (deps.configStore) {
+            _impl->auth = deps.configStore->getConfig().auth;
+        }
+        _impl->syncEventSourceAuthLocked();
     }
 
+    // Global CORS headers
+    DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
+    DefaultHeaders::Instance().addHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+
+    // SSE /api/events with client cap & immediate telemetry snapshot
+    _impl->events.onConnect([this](AsyncEventSourceClient* client) {
+        if (!client) return;
+        if (_impl->events.count() > MAX_SSE_CLIENTS) {
+            client->close();
+            return;
+        }
+        String snap = _impl->buildLiveTelemetryString();
+        client->send(snap.c_str(), "telemetry", millis(), 3000);
+    });
     _impl->server.addHandler(&_impl->events);
 
-    _impl->server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
+    // GET / (PROGMEM gzipped single-file Web UI + ETag 304)
+    _impl->server.on("/", HTTP_GET, [this](AsyncWebServerRequest* req) {
+        if (!_impl->checkAuth(req)) return;
 #if MYNOVA_HAS_WEB_ASSETS
-        if (req->hasHeader("If-None-Match") &&
-            req->header("If-None-Match") == WEB_INDEX_ETAG) {
-            req->send(304);
-            return;
+        if (req->hasHeader("If-None-Match")) {
+            const String inm = req->header("If-None-Match");
+            if (inm == WEB_INDEX_ETAG || inm.indexOf(WEB_INDEX_ETAG) >= 0) {
+                auto* resp = req->beginResponse(304);
+                resp->addHeader("ETag", WEB_INDEX_ETAG);
+                resp->addHeader("Cache-Control", "no-cache");
+                req->send(resp);
+                return;
+            }
         }
         auto* resp = req->beginResponse(200, "text/html; charset=utf-8",
                                         WEB_INDEX_HTML_GZ, WEB_INDEX_HTML_GZ_LEN);
         resp->addHeader("Content-Encoding", "gzip");
         resp->addHeader("ETag", WEB_INDEX_ETAG);
-        resp->addHeader("Cache-Control", "public, max-age=31536000, immutable");
+        resp->addHeader("Cache-Control", "no-cache");
         req->send(resp);
 #else
         (void)WEB_INDEX_ETAG;
         (void)WEB_INDEX_HTML_GZ_LEN;
         (void)WEB_INDEX_HTML_GZ;
-        req->send(200, "text/plain", "MYNOVA SmartPower v" MYNOVA_FW_VERSION " (Web UI stub)");
+        req->send(200, "text/plain", "MYNOVA SmartPower v" MYNOVA_FW_VERSION);
 #endif
     });
 
+    // GET /api/telemetry
     _impl->server.on("/api/telemetry", HTTP_GET, [this](AsyncWebServerRequest* req) {
-        JsonDocument doc;
-        if (_impl->deps.pmbus) {
-            PsuTelemetry t = _impl->deps.pmbus->getTelemetry();
-            doc["online"]  = t.online;
-            doc["powerOn"] = t.powerOn;
-            doc["vout"]    = t.vout;
-            doc["wout"]    = t.wout;
+        if (!_impl->checkAuth(req)) return;
+        String out = _impl->buildLiveTelemetryString();
+        auto* resp = req->beginResponse(200, "application/json; charset=utf-8", out);
+        resp->addHeader("Cache-Control", "no-store");
+        req->send(resp);
+    });
+
+    // GET /api/info
+    _impl->server.on("/api/info", HTTP_GET, [this](AsyncWebServerRequest* req) {
+        _impl->handleGetInfo(req);
+    });
+
+    // GET /api/config & POST /api/config
+    _impl->server.on("/api/config", HTTP_GET, [this](AsyncWebServerRequest* req) {
+        _impl->handleGetConfig(req);
+    });
+    _impl->server.on(
+        "/api/config", HTTP_POST,
+        [this](AsyncWebServerRequest* req) { _impl->handlePostConfig(req); },
+        nullptr, accumulateJsonBody);
+
+    // POST /api/power {on}
+    _impl->server.on(
+        "/api/power", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            if (!_impl->checkAuth(req)) { cleanupBodyBuffer(req); return; }
+            JsonDocument doc;
+            if (!parseRequestJson(req, doc)) return;
+            if (doc["on"].isNull()) {
+                sendError(req, 400, "Missing 'on' field");
+                return;
+            }
+            if (_impl->deps.postEvent) {
+                AppEvent ev;
+                ev.type = AppEventType::POWER_SET;
+                ev.arg1 = doc["on"].as<bool>() ? 1 : 0;
+                _impl->deps.postEvent(ev);
+            }
+            sendOk(req);
+        },
+        nullptr, accumulateJsonBody);
+
+    // POST /api/fan {pct}
+    _impl->server.on(
+        "/api/fan", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            if (!_impl->checkAuth(req)) { cleanupBodyBuffer(req); return; }
+            JsonDocument doc;
+            if (!parseRequestJson(req, doc)) return;
+            if (doc["pct"].isNull()) {
+                sendError(req, 400, "Missing 'pct' field");
+                return;
+            }
+            int pct = doc["pct"].as<int>();
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            if (_impl->deps.postEvent) {
+                AppEvent ev;
+                ev.type = AppEventType::FAN_SET;
+                ev.arg1 = pct;
+                _impl->deps.postEvent(ev);
+            }
+            sendOk(req);
+        },
+        nullptr, accumulateJsonBody);
+
+    // POST /api/countdown {minutes}
+    _impl->server.on(
+        "/api/countdown", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            if (!_impl->checkAuth(req)) { cleanupBodyBuffer(req); return; }
+            JsonDocument doc;
+            if (!parseRequestJson(req, doc)) return;
+            uint32_t seconds = 0;
+            if (!doc["minutes"].isNull()) {
+                int mins = doc["minutes"].as<int>();
+                if (mins < 0) mins = 0;
+                if (mins > 1440) mins = 1440;
+                seconds = static_cast<uint32_t>(mins) * 60UL;
+            } else if (!doc["seconds"].isNull()) {
+                int sec = doc["seconds"].as<int>();
+                if (sec < 0) sec = 0;
+                if (sec > 86400) sec = 86400;
+                seconds = static_cast<uint32_t>(sec);
+            } else {
+                sendError(req, 400, "Missing 'minutes' field");
+                return;
+            }
+            if (_impl->deps.postEvent) {
+                AppEvent ev;
+                ev.type = AppEventType::COUNTDOWN_SET;
+                ev.arg3 = seconds;
+                _impl->deps.postEvent(ev);
+            }
+            sendOk(req);
+        },
+        nullptr, accumulateJsonBody);
+
+    // POST /api/display {on?, brightness?}
+    _impl->server.on(
+        "/api/display", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            if (!_impl->checkAuth(req)) { cleanupBodyBuffer(req); return; }
+            JsonDocument doc;
+            if (!parseRequestJson(req, doc)) return;
+            AppEvent ev;
+            ev.type = AppEventType::DISPLAY_SET;
+            ev.arg1 = doc["on"].isNull() ? -1 : (doc["on"].as<bool>() ? 1 : 0);
+            if (!doc["brightness"].isNull()) {
+                int bri = doc["brightness"].as<int>();
+                if (bri < 0) bri = 0;
+                if (bri > 100) bri = 100;
+                ev.arg3 = static_cast<uint32_t>(bri);
+            } else {
+                ev.arg3 = 255u;  // >100 = unchanged per AppTypes.h & main.cpp
+            }
+            if (_impl->deps.postEvent) {
+                _impl->deps.postEvent(ev);
+            }
+            sendOk(req);
+        },
+        nullptr, accumulateJsonBody);
+
+    // POST /api/energy/reset
+    _impl->server.on(
+        "/api/energy/reset", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            cleanupBodyBuffer(req);
+            if (!_impl->checkAuth(req)) return;
+            if (_impl->deps.postEvent) {
+                AppEvent ev;
+                ev.type = AppEventType::ENERGY_RESET;
+                _impl->deps.postEvent(ev);
+            }
+            sendOk(req);
+        },
+        nullptr, accumulateJsonBody);
+
+    // POST /api/faults/clear
+    _impl->server.on(
+        "/api/faults/clear", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            cleanupBodyBuffer(req);
+            if (!_impl->checkAuth(req)) return;
+            if (_impl->deps.postEvent) {
+                AppEvent ev;
+                ev.type = AppEventType::FAULT_CLEAR;
+                _impl->deps.postEvent(ev);
+            }
+            sendOk(req);
+        },
+        nullptr, accumulateJsonBody);
+
+    // GET /api/wifi/scan
+    _impl->server.on("/api/wifi/scan", HTTP_GET, [this](AsyncWebServerRequest* req) {
+        if (!_impl->checkAuth(req)) return;
+        if (!_impl->deps.netManager) {
+            sendError(req, 503, "NetManager unavailable");
+            return;
         }
-        String out;
-        serializeJson(doc, out);
-        req->send(200, "application/json", out);
+        String res = _impl->deps.netManager->scanNetworksJson();
+        auto* resp = req->beginResponse(200, "application/json; charset=utf-8", res);
+        resp->addHeader("Cache-Control", "no-store");
+        req->send(resp);
+    });
+
+    // GET / POST / DELETE /api/tasks
+    _impl->server.on("/api/tasks", HTTP_GET, [this](AsyncWebServerRequest* req) {
+        _impl->handleGetTasks(req);
+    });
+    _impl->server.on(
+        "/api/tasks", HTTP_POST,
+        [this](AsyncWebServerRequest* req) { _impl->handlePostTasks(req); },
+        nullptr, accumulateJsonBody);
+    _impl->server.on("/api/tasks", HTTP_DELETE, [this](AsyncWebServerRequest* req) {
+        _impl->handleDeleteTasks(req);
+    });
+
+    // POST /api/ota (multipart streaming firmware upload)
+    _impl->server.on(
+        "/api/ota", HTTP_POST,
+        [this](AsyncWebServerRequest* req) { _impl->handleOtaComplete(req); },
+        [this](AsyncWebServerRequest* req, const String& filename, size_t index,
+               uint8_t* data, size_t len, bool final) {
+            _impl->handleOtaUpload(req, filename, index, data, len, final);
+        });
+
+    // POST /api/reboot
+    _impl->server.on(
+        "/api/reboot", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            cleanupBodyBuffer(req);
+            if (!_impl->checkAuth(req)) return;
+            sendOk(req);
+            _impl->scheduleAction(PendingAction::REBOOT, ACTION_DELAY_MS);
+        },
+        nullptr, accumulateJsonBody);
+
+    // POST /api/factory-reset
+    _impl->server.on(
+        "/api/factory-reset", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            cleanupBodyBuffer(req);
+            if (!_impl->checkAuth(req)) return;
+            sendOk(req);
+            _impl->scheduleAction(PendingAction::FACTORY_RESET, ACTION_DELAY_MS);
+        },
+        nullptr, accumulateJsonBody);
+
+    // NotFound: CORS OPTIONS preflight, 404 JSON for /api/*, captive portal redirect when AP active
+    _impl->server.onNotFound([this](AsyncWebServerRequest* req) {
+        if (req->method() == HTTP_OPTIONS) {
+            req->send(204);
+            return;
+        }
+        if (req->url().startsWith("/api/")) {
+            sendError(req, 404, "Endpoint not found");
+            return;
+        }
+        if (_impl->deps.netManager) {
+            const WifiStatus ws = _impl->deps.netManager->getStatus();
+            if (ws.apActive) {
+                String target = "http://";
+                target += (ws.apIp[0] != '\0') ? ws.apIp : "10.0.10.1";
+                target += "/";
+                req->redirect(target);
+                return;
+            }
+        }
+        req->redirect("/");
     });
 
     _impl->server.begin();
     _impl->started = true;
-    Serial.println("[WebServer] Stub started on port 80");
+    Serial.println("[WebServer] Started on port 80 (PROGMEM gzip + SSE + OTA)");
     return true;
 }
 
 void WebServer::applyAuthConfig(const AuthConfig& auth) {
+    LockGuard lock(_impl->mutex);
     _impl->auth = auth;
+    _impl->syncEventSourceAuthLocked();
 }
 
 void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
@@ -98,18 +1261,48 @@ void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
                                    const MqttStatus& mqtt,
                                    uint32_t countdownSec) {
     if (!_impl->started || _impl->events.count() == 0) return;
+
+    // Backpressure guard: skip frame if slow/zombie weak-WiFi SSE clients are backed up
+    if (_impl->events.avgPacketsWaiting() > MAX_SSE_QUEUE_DEPTH) {
+        return;
+    }
+
     JsonDocument doc;
-    doc["online"]       = telem.online;
-    doc["powerOn"]      = telem.powerOn;
-    doc["vout"]         = telem.vout;
-    doc["wout"]         = telem.wout;
-    doc["countdownSec"] = countdownSec;
+    buildTelemetryJson(doc, telem, disp, wifi, mqtt, countdownSec);
     String payload;
     serializeJson(doc, payload);
     _impl->events.send(payload.c_str(), "telemetry", millis());
 }
 
-void WebServer::loop() {}
+void WebServer::loop() {
+    if (!_impl->started) return;
+
+    PendingAction actionToRun = PendingAction::NONE;
+    {
+        LockGuard lock(_impl->mutex);
+        if (_impl->pendingAction != PendingAction::NONE &&
+            static_cast<int32_t>(millis() - _impl->pendingActionAtMs) >= 0) {
+            actionToRun = _impl->pendingAction;
+            _impl->pendingAction = PendingAction::NONE;
+        }
+    }
+
+    if (actionToRun == PendingAction::REBOOT) {
+        if (_impl->deps.postEvent) {
+            AppEvent ev;
+            ev.type = AppEventType::REBOOT;
+            _impl->deps.postEvent(ev);
+        } else {
+            ESP.restart();
+        }
+    } else if (actionToRun == PendingAction::FACTORY_RESET) {
+        if (_impl->deps.postEvent) {
+            AppEvent ev;
+            ev.type = AppEventType::FACTORY_RESET;
+            _impl->deps.postEvent(ev);
+        }
+    }
+}
 
 size_t WebServer::getSseClientCount() const {
     return _impl->started ? _impl->events.count() : 0;
