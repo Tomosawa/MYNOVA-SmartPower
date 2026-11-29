@@ -15,6 +15,8 @@
     infoLoaded: false,
     infoBusy: false,
     oledDragging: false,
+    fanDragging: false,
+    fanDirty: false,
     es: null,
     sseRetryMs: 2000,
     sseTimer: null,
@@ -134,7 +136,15 @@
         qsa('.tab').forEach((b) => b.classList.toggle('on', b === btn));
         qsa('.pane').forEach((p) => p.classList.toggle('on', p.id === `p-${tab}`));
         if ((tab === 'disp' || tab === 'net' || tab === 'tasks') && !state.cfgLoaded) loadConfig();
-        if (tab === 'tasks' && !state.tasksLoaded) loadTasks();
+        if (tab === 'tasks') {
+          state.fanDirty = false;
+          if (state.tel && Number.isFinite(+state.tel.fanPct)) {
+            const fp = Math.max(0, Math.min(100, Math.round(+state.tel.fanPct)));
+            $('t-fan').value = fp;
+            $('t-fan-v').textContent = `${fp}%`;
+          }
+          if (!state.tasksLoaded) loadTasks();
+        }
         if (tab === 'sys' && !state.infoLoaded) loadInfo();
       };
     });
@@ -214,7 +224,16 @@
       }
     }
     $('d-rpm').textContent = `${Math.round(Number(t.fanRpm) || 0)} RPM`;
-    $('d-fan-pct').textContent = Number.isFinite(+t.fanPct) ? `Fan ${Math.round(+t.fanPct)}%` : '--%';
+    if (Number.isFinite(+t.fanPct)) {
+      const fp = Math.max(0, Math.min(100, Math.round(+t.fanPct)));
+      $('d-fan-pct').textContent = `Fan ${fp}%`;
+      if (!state.fanDragging && !state.fanDirty) {
+        $('t-fan').value = fp;
+        $('t-fan-v').textContent = `${fp}%`;
+      }
+    } else {
+      $('d-fan-pct').textContent = '--%';
+    }
 
     if (t.display) {
       const ds = String(t.display.state || (t.display.on ? 'ACTIVE' : 'SLEEP')).toUpperCase();
@@ -458,6 +477,11 @@
     state.cfgLoaded = true;
 
     $('c-ac-on').checked = !!c.acAutoOn;
+    if (!state.fanDragging && !state.fanDirty && !state.tel && Number.isFinite(+c.fanTargetPct)) {
+      const fp = Math.max(0, Math.min(100, Math.round(+c.fanTargetPct)));
+      $('t-fan').value = fp;
+      $('t-fan-v').textContent = `${fp}%`;
+    }
 
     const d = c.display || {};
     const br = d.brightness ?? 65;
@@ -492,7 +516,7 @@
     $('n-sub').value = w.subnet || '255.255.255.0';
     $('n-dns').value = w.dns || '';
     $('n-ap-en').checked = !!w.apEnabled;
-    $('n-ap-ssid').value = w.apSsid || 'MYNOVA-Power';
+    $('n-ap-ssid').value = w.apSsid || 'MYNOVA';
     setPassHint($('n-ap-pass'), w.hasApPassword ?? w.apPassword);
     $('n-ap-off').value = w.apAutoOffSec ?? 300;
 
@@ -507,7 +531,7 @@
     $('m-port').value = m.port ?? 1883;
     $('m-user').value = m.user || '';
     setPassHint($('m-pass'), m.hasPassword ?? m.password);
-    $('m-pfx').value = m.topicPrefix || 'mynova_power';
+    $('m-pfx').value = m.topicPrefix || 'mynova';
     $('m-int').value = m.intervalSec ?? 5;
 
     const a = c.auth || {};
@@ -543,9 +567,9 @@
       saveConfig({
         display: {
           brightness: parseInt($('c-br').value, 10) || 0,
-          dimSec: parseInt($('c-dim').value, 10) || 0,
-          offOnSec: parseInt($('c-off-on').value, 10) || 0,
-          offStbSec: parseInt($('c-off-stb').value, 10) || 0,
+          dimSec: Math.max(0, Math.min(3600, parseInt($('c-dim').value, 10) || 0)),
+          offOnSec: Math.max(0, Math.min(3600, parseInt($('c-off-on').value, 10) || 0)),
+          offStbSec: Math.max(0, Math.min(3600, parseInt($('c-off-stb').value, 10) || 0)),
           screensaver: $('c-ss').checked,
           wakeOnLoad: $('c-wload').checked,
           loadDeltaW: parseFloat($('c-delta').value) || 15,
@@ -587,7 +611,7 @@
       const wifi = {
         apEnabled: $('n-ap-en').checked,
         apSsid: $('n-ap-ssid').value.trim(),
-        apAutoOffSec: parseInt($('n-ap-off').value, 10) || 0,
+        apAutoOffSec: Math.max(0, Math.min(3600, parseInt($('n-ap-off').value, 10) || 0)),
       };
       if (pw !== '') wifi.apPassword = pw;
       saveConfig({ wifi }, 'SoftAP settings saved');
@@ -612,8 +636,8 @@
         host: $('m-host').value.trim(),
         port: parseInt($('m-port').value, 10) || 1883,
         user: $('m-user').value.trim(),
-        topicPrefix: $('m-pfx').value.trim() || 'mynova_power',
-        intervalSec: Math.max(1, parseInt($('m-int').value, 10) || 5),
+        topicPrefix: $('m-pfx').value.trim() || 'mynova',
+        intervalSec: Math.max(1, Math.min(300, parseInt($('m-int').value, 10) || 5)),
       };
       const pw = $('m-pass').value;
       if (pw !== '') mqtt.password = pw;
@@ -637,14 +661,14 @@
       btn.textContent = 'Scanning...';
       try {
         let res = await api('/api/wifi/scan', {}, 12000);
-        if (res && res.scanning) {
-          await new Promise((r) => setTimeout(r, 1800));
+        for (let i = 0; i < 4 && res && res.scanning; i++) {
+          await new Promise((r) => setTimeout(r, 1200));
           res = await api('/api/wifi/scan', {}, 12000);
         }
         const nets = Array.isArray(res) ? res : (res.networks || []);
         box.classList.remove('hide');
         if (!nets.length) {
-          box.innerHTML = '<div class="empty">No networks found</div>';
+          box.innerHTML = `<div class="empty">${res && res.scanning ? 'Scan still in progress — try again' : 'No networks found'}</div>`;
         } else {
           nets.sort((a, b) => (b.rssi || -99) - (a.rssi || -99));
           box.innerHTML = nets.map((n) => (
@@ -764,11 +788,20 @@
   }
 
   function initTasks() {
-    $('t-fan').oninput = (e) => { $('t-fan-v').textContent = `${e.target.value}%`; };
+    const fanEl = $('t-fan');
+    fanEl.onpointerdown = () => { state.fanDragging = true; };
+    const endFanDrag = () => { state.fanDragging = false; };
+    fanEl.onpointerup = endFanDrag;
+    fanEl.onpointercancel = endFanDrag;
+    fanEl.oninput = (e) => {
+      state.fanDirty = true;
+      $('t-fan-v').textContent = `${e.target.value}%`;
+    };
     $('btn-fan-set').onclick = async () => {
-      const pct = parseInt($('t-fan').value, 10) || 0;
+      const pct = parseInt(fanEl.value, 10) || 0;
       try {
         await api('/api/fan', { method: 'POST', body: { pct } });
+        state.fanDirty = false;
         toast(`Fan target set to ${pct}%`);
       } catch (e) { toast(e.message, true); }
     };

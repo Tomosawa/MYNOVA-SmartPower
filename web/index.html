@@ -155,15 +155,15 @@
         </div>
         <div class="fld">
           <label for="c-dim">Dim Timeout (seconds, 0=never)</label>
-          <input id="c-dim" class="inp" type="number" min="0" max="86400" value="30">
+          <input id="c-dim" class="inp" type="number" min="0" max="3600" value="30">
         </div>
         <div class="fld">
           <label for="c-off-on">Screen-Off When PSU ON (s, 0=never)</label>
-          <input id="c-off-on" class="inp" type="number" min="0" max="86400" value="180">
+          <input id="c-off-on" class="inp" type="number" min="0" max="3600" value="180">
         </div>
         <div class="fld">
           <label for="c-off-stb">Screen-Off When Standby (s, 0=never)</label>
-          <input id="c-off-stb" class="inp" type="number" min="0" max="86400" value="20">
+          <input id="c-off-stb" class="inp" type="number" min="0" max="3600" value="20">
         </div>
       </div>
       <div class="sep"></div>
@@ -321,9 +321,9 @@
       <form id="f-ap" class="card">
         <div class="card-h"><span>SoftAP Hotspot</span></div>
         <label class="sw-lbl"><span>Enable SoftAP</span><input id="n-ap-en" class="sw" type="checkbox"></label>
-        <div class="fld mt"><label for="n-ap-ssid">AP SSID</label><input id="n-ap-ssid" class="inp" type="text" maxlength="32"></div>
+        <div class="fld mt"><label for="n-ap-ssid">AP SSID</label><input id="n-ap-ssid" class="inp" type="text" maxlength="32" placeholder="MYNOVA"></div>
         <div class="fld mt"><label for="n-ap-pass">AP Password (≥8 chars or blank)</label><input id="n-ap-pass" class="inp" type="password" maxlength="64" placeholder="Leave blank to keep existing" autocomplete="new-password"></div>
-        <div class="fld mt"><label for="n-ap-off">Auto-Off After STA Connects (s, 0=never)</label><input id="n-ap-off" class="inp" type="number" min="0" max="86400" value="300"></div>
+        <div class="fld mt"><label for="n-ap-off">Auto-Off After STA Connects (s, 0=never)</label><input id="n-ap-off" class="inp" type="number" min="0" max="3600" value="300"></div>
         <div class="act"><button class="btn btn-pri" type="submit">Save SoftAP</button></div>
       </form>
 
@@ -357,8 +357,8 @@
         <div class="fld"><label for="m-port">Broker Port</label><input id="m-port" class="inp" type="number" min="1" max="65535" value="1883"></div>
         <div class="fld"><label for="m-user">Username</label><input id="m-user" class="inp" type="text" autocomplete="off"></div>
         <div class="fld"><label for="m-pass">Password</label><input id="m-pass" class="inp" type="password" placeholder="Leave blank to keep existing" autocomplete="new-password"></div>
-        <div class="fld"><label for="m-pfx">Topic Prefix</label><input id="m-pfx" class="inp" type="text" placeholder="mynova_power"></div>
-        <div class="fld"><label for="m-int">Publish Interval (seconds)</label><input id="m-int" class="inp" type="number" min="1" max="3600" value="5"></div>
+        <div class="fld"><label for="m-pfx">Topic Prefix</label><input id="m-pfx" class="inp" type="text" placeholder="mynova"></div>
+        <div class="fld"><label for="m-int">Publish Interval (seconds)</label><input id="m-int" class="inp" type="number" min="1" max="300" value="5"></div>
       </div>
       <div class="act"><button class="btn btn-pri" type="submit">Save MQTT Config</button></div>
     </form>
