@@ -8,8 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <mqtt_client.h>
 #include <vector>
 
@@ -67,6 +69,12 @@ void trimTrailingSlash(char* buf) {
     size_t len = std::strlen(buf);
     while (len > 1 && buf[len - 1] == '/') {
         buf[--len] = '\0';
+    }
+}
+
+void feedWatchdogIfSubscribed() {
+    if (esp_task_wdt_status(nullptr) == ESP_OK) {
+        esp_task_wdt_reset();
     }
 }
 
@@ -268,9 +276,14 @@ struct MqttHa::Impl {
 
         if (oldClient) {
             if (wasConnected) {
-                esp_mqtt_client_publish(oldClient, avail, "offline", 7, 1, 1);
+                // Non-blocking enqueue avoids stalling loopTask on half-open TCP links;
+                // broker LWT also guarantees "offline" if the TCP link is already dead.
+                esp_mqtt_client_enqueue(oldClient, avail, "offline", 7, 1, 1, true);
+                vTaskDelay(pdMS_TO_TICKS(50));
             }
+            feedWatchdogIfSubscribed();
             esp_mqtt_client_stop(oldClient);
+            feedWatchdogIfSubscribed();
             esp_mqtt_client_destroy(oldClient);
             Serial.println("[MqttHa] Client stopped");
         }
@@ -315,7 +328,7 @@ struct MqttHa::Impl {
         mc.session.keepalive         = 30;
 
         mc.network.reconnect_timeout_ms   = 5000;
-        mc.network.timeout_ms             = 10000;
+        mc.network.timeout_ms             = 4000;
         mc.network.disable_auto_reconnect = false;
 
         mc.buffer.size     = 2048;
@@ -718,6 +731,12 @@ void MqttHa::applyConfig(const MqttConfig& cfg) {
     _impl->status.enabled = cfg.enabled;
     _impl->rebuildTopicsLocked();
     _impl->configDirty = true;
+}
+
+void MqttHa::syncRuntimeConfig(bool acAutoOn, uint16_t offOnSec) {
+    LockGuard lock(_impl->mutex);
+    _impl->cachedAcAutoOn     = acAutoOn;
+    _impl->cachedScreenOffSec = offOnSec;
 }
 
 void MqttHa::onNetworkStateChange(bool staConnected) {

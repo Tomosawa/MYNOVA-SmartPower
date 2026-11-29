@@ -197,14 +197,16 @@ struct DeferredAction {
         NONE = 0,
         POWER,
         BRIGHTNESS,
+        AUTO_OFF,
         AC_AUTO_ON,
         AP_TOGGLE,
         FAULT_CLEAR,
         REBOOT
     };
-    Type    type   = Type::NONE;
-    bool    bVal   = false;
-    uint8_t u8Val  = 0;
+    Type     type   = Type::NONE;
+    bool     bVal   = false;
+    uint8_t  u8Val  = 0;
+    uint16_t u16Val = 0;
 };
 
 }  // namespace
@@ -1299,6 +1301,14 @@ void DisplayUI::applyConfig(const DisplayConfig& cfg) {
     }
 }
 
+void DisplayUI::setAcAutoOn(bool enabled) {
+    RecursiveLock lock(_impl->mutex);
+    if (_impl->acAutoOn != enabled) {
+        _impl->acAutoOn = enabled;
+        _impl->dirty    = true;
+    }
+}
+
 void DisplayUI::setBrightness(uint8_t pct) {
     RecursiveLock lock(_impl->mutex);
     if (pct > 100) pct = 100;
@@ -1375,12 +1385,13 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                              const MqttStatus& mqtt) {
     (void)mqtt;
     DeferredAction action;
-    std::function<void(bool)>    cbPower;
-    std::function<void(uint8_t)> cbBright;
-    std::function<void(bool)>    cbAcAuto;
-    std::function<void(bool)>    cbApToggle;
-    std::function<void()>        cbFaultClear;
-    std::function<void()>        cbReboot;
+    std::function<void(bool)>     cbPower;
+    std::function<void(uint8_t)>  cbBright;
+    std::function<void(uint16_t)> cbAutoOff;
+    std::function<void(bool)>     cbAcAuto;
+    std::function<void(bool)>     cbApToggle;
+    std::function<void()>         cbFaultClear;
+    std::function<void()>         cbReboot;
 
     {
         RecursiveLock lock(_impl->mutex);
@@ -1509,6 +1520,9 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                             }
                         }
                         _impl->cfg.offOnSec = AUTO_OFF_PRESETS[nextIdx];
+                        action.type         = DeferredAction::Type::AUTO_OFF;
+                        action.u16Val       = _impl->cfg.offOnSec;
+                        cbAutoOff           = onAutoOffCommit;
                         char msg[32];
                         if (_impl->cfg.offOnSec == 0) {
                             copyStr(msg, sizeof(msg), "Auto-Off: Never");
@@ -1532,7 +1546,6 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                         action.type = DeferredAction::Type::AP_TOGGLE;
                         action.bVal = !wifi.apActive;
                         cbApToggle  = onApToggleRequest;
-                        _impl->showToastLocked(action.bVal ? "Enabling AP..." : "Disabling AP...", 1500, nowMs);
                         break;
 
                     case MENU_CLEAR_FAULTS:
@@ -1572,6 +1585,9 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
             break;
         case DeferredAction::Type::BRIGHTNESS:
             if (cbBright) cbBright(action.u8Val);
+            break;
+        case DeferredAction::Type::AUTO_OFF:
+            if (cbAutoOff) cbAutoOff(action.u16Val);
             break;
         case DeferredAction::Type::AC_AUTO_ON:
             if (cbAcAuto) cbAcAuto(action.bVal);

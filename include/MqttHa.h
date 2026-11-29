@@ -21,6 +21,10 @@ public:
     // Apply updated MQTT configuration (reconnects/stops client cleanly).
     void applyConfig(const MqttConfig& cfg);
 
+    // Sync runtime non-MQTT settings (AC Auto-On & screen auto-off timeout) into
+    // state payloads without restarting the MQTT client.
+    void syncRuntimeConfig(bool acAutoOn, uint16_t offOnSec);
+
     // Notify MQTT client when WiFi STA connects or disconnects.
     void onNetworkStateChange(bool staConnected);
 

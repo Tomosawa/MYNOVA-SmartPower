@@ -148,6 +148,20 @@ bool ConfigStore::loadFromNvsLocked() {
         return true;
     }
 
+    // Always attempt to load persisted energy counters even if cfg_ver has not yet
+    // been written (e.g., fresh or factory-reset board where saveEnergy() ran first).
+    EnergyBlob blob{};
+    if (prefs.getBytesLength("energy_v2") == sizeof(EnergyBlob)) {
+        if (prefs.getBytes("energy_v2", &blob, sizeof(blob)) == sizeof(blob) &&
+            blob.magic == ENERGY_BLOB_MAGIC && blob.version == ENERGY_BLOB_VER &&
+            std::isfinite(blob.kwhIn) && std::isfinite(blob.kwhOut) &&
+            blob.kwhIn >= 0.0 && blob.kwhOut >= 0.0) {
+            _energy.kwhIn = blob.kwhIn;
+            _energy.kwhOut = blob.kwhOut;
+            _persistedEnergy = _energy;
+        }
+    }
+
     const uint16_t ver = prefs.getUShort("cfg_ver", 0);
     if (ver != CONFIG_SCHEMA_VER) {
         prefs.end();
@@ -212,19 +226,6 @@ bool ConfigStore::loadFromNvsLocked() {
     // Power
     _cfg.acAutoOn     = prefs.getBool("p_acon", _cfg.acAutoOn);
     _cfg.fanTargetPct = prefs.getUChar("p_fan", _cfg.fanTargetPct);
-
-    // Energy blob
-    EnergyBlob blob{};
-    if (prefs.getBytesLength("energy_v2") == sizeof(EnergyBlob)) {
-        if (prefs.getBytes("energy_v2", &blob, sizeof(blob)) == sizeof(blob) &&
-            blob.magic == ENERGY_BLOB_MAGIC && blob.version == ENERGY_BLOB_VER &&
-            std::isfinite(blob.kwhIn) && std::isfinite(blob.kwhOut) &&
-            blob.kwhIn >= 0.0 && blob.kwhOut >= 0.0) {
-            _energy.kwhIn = blob.kwhIn;
-            _energy.kwhOut = blob.kwhOut;
-            _persistedEnergy = _energy;
-        }
-    }
 
     prefs.end();
 

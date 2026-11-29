@@ -311,8 +311,10 @@ void handleAppEvent(const AppEvent& ev) {
         case AppEventType::CONFIG_CHANGED: {
             const AppConfig cfg = gConfigStore.getConfig();
             gDisplay.applyConfig(cfg.display);
+            gDisplay.setAcAutoOn(cfg.acAutoOn);
             gNet.applyWifiConfig(cfg.wifi);
             gNet.applyNtpConfig(cfg.ntp);
+            gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec);
             gMqtt.applyConfig(cfg.mqtt);
             gWeb.applyAuthConfig(cfg.auth);
             gImmediateSync = true;
@@ -452,6 +454,7 @@ void setup() {
 
     // 2. Initialize OLED display early for immediate visual feedback
     gDisplay.begin(cfg.display);
+    gDisplay.setAcAutoOn(cfg.acAutoOn);
 
     // 3. Initialize PMBus hardware & restore persisted energy counters
     gPmbus.begin(&Wire1, PIN_PMBUS_SDA, PIN_PMBUS_SCL, PIN_SW_PSON, PIN_SW_PSKILL, PMBUS_ADDR);
@@ -495,14 +498,29 @@ void setup() {
         ev.arg3 = pct;
         postAppEvent(ev);
     };
+    gDisplay.onAutoOffCommit = [](uint16_t sec) {
+        AppConfig c = gConfigStore.getConfig();
+        c.display.offOnSec = sec;
+        gConfigStore.saveConfig(c);
+        gMqtt.syncRuntimeConfig(c.acAutoOn, c.display.offOnSec);
+        gImmediateSync = true;
+    };
     gDisplay.onAcAutoOnCommit = [](bool acAutoOn) {
         AppConfig c = gConfigStore.getConfig();
         c.acAutoOn = acAutoOn;
         gConfigStore.saveConfig(c);
+        gMqtt.syncRuntimeConfig(c.acAutoOn, c.display.offOnSec);
         gImmediateSync = true;
     };
     gDisplay.onApToggleRequest = [](bool apEn) {
         gNet.setApEnabled(apEn);
+        const bool nowActive = gNet.getStatus().apActive;
+        if (apEn) {
+            gDisplay.showToast(nowActive ? "AP Enabled" : "AP Start Failed", 1800);
+        } else {
+            gDisplay.showToast(!nowActive ? "AP Disabled" : "AP Kept: No STA", 2000);
+        }
+        gImmediateSync = true;
     };
     gDisplay.onFaultClearRequest = []() {
         AppEvent ev;
@@ -534,6 +552,8 @@ void setup() {
         AppConfig c = gConfigStore.getConfig();
         c.acAutoOn = acOn;
         gConfigStore.saveConfig(c);
+        gDisplay.setAcAutoOn(acOn);
+        gMqtt.syncRuntimeConfig(c.acAutoOn, c.display.offOnSec);
         gImmediateSync = true;
     };
     gMqtt.onDisplayCmd = [](bool on, uint8_t bri) {
@@ -580,6 +600,7 @@ void setup() {
         postAppEvent(ev);
     };
     gMqtt.begin(cfg.mqtt, deviceId);
+    gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec);
 
     // 8. Initialize Web Server (PROGMEM gzipped UI + REST + SSE + Web OTA)
     WebServerDeps webDeps;

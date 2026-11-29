@@ -290,6 +290,21 @@ enum class PendingAction : uint8_t {
     FACTORY_RESET
 };
 
+struct OtaRequestState {
+    bool ownsSession = false;
+    bool success     = false;
+    bool authFailed  = false;
+    bool busy        = false;
+    char error[96]   = "";
+};
+
+uint16_t clampU16(JsonVariantConst v) {
+    const long val = v.as<long>();
+    if (val <= 0L) return 0u;
+    if (val > 65535L) return 65535u;
+    return static_cast<uint16_t>(val);
+}
+
 }  // namespace
 
 struct WebServer::Impl {
@@ -305,11 +320,8 @@ struct WebServer::Impl {
     PendingAction    pendingAction     = PendingAction::NONE;
     uint32_t         pendingActionAtMs = 0;
 
-    // Web OTA streaming state
+    // Web OTA exclusive session lock (per-request state lives in req->_tempObject)
     bool             otaActive         = false;
-    bool             otaSuccess        = false;
-    bool             otaAuthFailed     = false;
-    char             otaError[96]      = "";
 
     Impl() {
         mutex = xSemaphoreCreateRecursiveMutex();
@@ -463,9 +475,9 @@ struct WebServer::Impl {
                 int v = d["brightness"].as<int>();
                 cfg.display.brightness = static_cast<uint8_t>(std::max(0, std::min(100, v)));
             }
-            if (!d["dimSec"].isNull())     cfg.display.dimSec      = d["dimSec"].as<uint16_t>();
-            if (!d["offOnSec"].isNull())   cfg.display.offOnSec    = d["offOnSec"].as<uint16_t>();
-            if (!d["offStbSec"].isNull())  cfg.display.offStbSec   = d["offStbSec"].as<uint16_t>();
+            if (!d["dimSec"].isNull())     cfg.display.dimSec      = clampU16(d["dimSec"]);
+            if (!d["offOnSec"].isNull())   cfg.display.offOnSec    = clampU16(d["offOnSec"]);
+            if (!d["offStbSec"].isNull())  cfg.display.offStbSec   = clampU16(d["offStbSec"]);
             if (!d["screensaver"].isNull()) cfg.display.screensaver = d["screensaver"].as<bool>();
             if (!d["wakeOnLoad"].isNull()) cfg.display.wakeOnLoad  = d["wakeOnLoad"].as<bool>();
             if (!d["loadDeltaW"].isNull()) cfg.display.loadDeltaW  = d["loadDeltaW"].as<float>();
@@ -536,7 +548,7 @@ struct WebServer::Impl {
                 }
             }
             if (!w["apAutoOffSec"].isNull()) {
-                cfg.wifi.apAutoOffSec = w["apAutoOffSec"].as<uint16_t>();
+                cfg.wifi.apAutoOffSec = clampU16(w["apAutoOffSec"]);
             }
             if (w["hostname"].is<const char*>()) {
                 const char* h = w["hostname"].as<const char*>();
@@ -565,7 +577,7 @@ struct WebServer::Impl {
             if (m["host"].is<const char*>()) {
                 copyStr(cfg.mqtt.host, sizeof(cfg.mqtt.host), m["host"].as<const char*>());
             }
-            if (!m["port"].isNull()) cfg.mqtt.port = m["port"].as<uint16_t>();
+            if (!m["port"].isNull()) cfg.mqtt.port = clampU16(m["port"]);
             if (m["user"].is<const char*>()) {
                 copyStr(cfg.mqtt.user, sizeof(cfg.mqtt.user), m["user"].as<const char*>());
             }
@@ -588,9 +600,9 @@ struct WebServer::Impl {
                 }
             }
             if (!m["intervalSec"].isNull()) {
-                cfg.mqtt.publishIntervalSec = m["intervalSec"].as<uint16_t>();
+                cfg.mqtt.publishIntervalSec = clampU16(m["intervalSec"]);
             } else if (!m["publishIntervalSec"].isNull()) {
-                cfg.mqtt.publishIntervalSec = m["publishIntervalSec"].as<uint16_t>();
+                cfg.mqtt.publishIntervalSec = clampU16(m["publishIntervalSec"]);
             }
         }
 
@@ -842,82 +854,112 @@ struct WebServer::Impl {
                          bool final) {
         if (index == 0) {
             LockGuard lock(mutex);
-            otaSuccess    = false;
-            otaAuthFailed = false;
-            otaError[0]   = '\0';
+
+            auto* st = static_cast<OtaRequestState*>(req->_tempObject);
+            if (st) {
+                // Ignore any extra multipart file parts on the same request.
+                return;
+            }
+
+            st = new (std::nothrow) OtaRequestState();
+            if (!st) {
+                return;
+            }
+            req->_tempObject = st;
+            req->onDisconnect([this, req]() {
+                LockGuard l(mutex);
+                auto* s = static_cast<OtaRequestState*>(req->_tempObject);
+                if (s) {
+                    if (s->ownsSession && otaActive && !s->success) {
+                        Update.abort();
+                        otaActive = false;
+                        Serial.println("[WebServer] OTA aborted on client disconnect");
+                    }
+                    s->ownsSession   = false;
+                    req->_tempObject = nullptr;
+                    delete s;
+                }
+            });
 
             const AuthConfig a = auth;
             if (a.enabled && a.user[0] != '\0' && !req->authenticate(a.user, a.pass)) {
-                otaAuthFailed = true;
-                copyStr(otaError, sizeof(otaError), "Unauthorized");
+                st->authFailed = true;
+                copyStr(st->error, sizeof(st->error), "Unauthorized");
                 return;
             }
             if (otaActive) {
-                copyStr(otaError, sizeof(otaError), "OTA already in progress");
+                // Reject only this concurrent request without touching the in-flight OTA.
+                st->busy = true;
+                copyStr(st->error, sizeof(st->error), "OTA already in progress");
                 return;
             }
             if (len > 0 && data[0] != 0xE9) {
-                copyStr(otaError, sizeof(otaError), "Invalid ESP32 firmware image header");
+                copyStr(st->error, sizeof(st->error), "Invalid ESP32 firmware image header");
                 return;
             }
 
             Serial.printf("[WebServer] OTA start: %s\n", filename.c_str());
             if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
-                copyStr(otaError, sizeof(otaError), Update.errorString());
-                Serial.printf("[WebServer] Update.begin failed: %s\n", otaError);
+                copyStr(st->error, sizeof(st->error), Update.errorString());
+                Serial.printf("[WebServer] Update.begin failed: %s\n", st->error);
                 return;
             }
 
-            otaActive = true;
-            req->onDisconnect([this]() {
-                LockGuard l(mutex);
-                if (otaActive && !otaSuccess) {
-                    Update.abort();
-                    otaActive = false;
-                    Serial.println("[WebServer] OTA aborted on client disconnect");
-                }
-            });
+            otaActive       = true;
+            st->ownsSession = true;
         }
 
         LockGuard lock(mutex);
-        if (otaError[0] != '\0' || !otaActive) return;
+        auto* st = static_cast<OtaRequestState*>(req->_tempObject);
+        if (!st || !st->ownsSession || st->error[0] != '\0' || !otaActive) return;
 
         if (len > 0) {
             if (Update.write(data, len) != len) {
-                copyStr(otaError, sizeof(otaError), Update.errorString());
+                copyStr(st->error, sizeof(st->error), Update.errorString());
                 Update.abort();
-                otaActive = false;
-                Serial.printf("[WebServer] Update.write failed: %s\n", otaError);
+                otaActive       = false;
+                st->ownsSession = false;
+                Serial.printf("[WebServer] Update.write failed: %s\n", st->error);
                 return;
             }
         }
 
         if (final) {
             if (Update.end(true)) {
-                otaSuccess = true;
-                otaActive  = false;
+                st->success     = true;
+                otaActive       = false;
+                st->ownsSession = false;
                 Serial.printf("[WebServer] OTA success (%u bytes)\n",
                               static_cast<unsigned>(index + len));
             } else {
-                copyStr(otaError, sizeof(otaError), Update.errorString());
-                otaActive = false;
-                Serial.printf("[WebServer] Update.end failed: %s\n", otaError);
+                copyStr(st->error, sizeof(st->error), Update.errorString());
+                otaActive       = false;
+                st->ownsSession = false;
+                Serial.printf("[WebServer] Update.end failed: %s\n", st->error);
             }
         }
     }
 
     void handleOtaComplete(AsyncWebServerRequest* req) {
-        bool ok        = false;
-        bool authFail  = false;
+        bool ok         = false;
+        bool authFail   = false;
+        bool busy       = false;
         char errMsg[96] = "";
         {
             LockGuard lock(mutex);
-            ok       = otaSuccess;
-            authFail = otaAuthFailed;
-            copyStr(errMsg, sizeof(errMsg), otaError);
-            if (!ok && otaActive) {
-                Update.abort();
-                otaActive = false;
+            auto* st = static_cast<OtaRequestState*>(req->_tempObject);
+            if (st) {
+                ok       = st->success;
+                authFail = st->authFailed;
+                busy     = st->busy;
+                copyStr(errMsg, sizeof(errMsg), st->error);
+                if (st->ownsSession && !ok && otaActive) {
+                    Update.abort();
+                    otaActive = false;
+                }
+                st->ownsSession  = false;
+                req->_tempObject = nullptr;
+                delete st;
             }
         }
 
@@ -934,6 +976,8 @@ struct WebServer::Impl {
             resp->addHeader("Cache-Control", "no-store");
             req->send(resp);
             scheduleAction(PendingAction::REBOOT, OTA_REBOOT_DELAY_MS);
+        } else if (busy) {
+            sendError(req, 409, errMsg[0] ? errMsg : "OTA already in progress");
         } else {
             sendError(req, 400, errMsg[0] ? errMsg : "OTA failed");
         }
