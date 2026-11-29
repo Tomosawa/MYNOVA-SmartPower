@@ -281,7 +281,7 @@
   const startPoll = () => { if (!S.pT) { pollOnce(); S.pT = setInterval(pollOnce, 3000); } };
   const closeSSE = () => { if (S.es) { try { S.es.close(); } catch {} S.es = null; } if (S.sT) { clearTimeout(S.sT); S.sT = 0; } };
   function connectSSE() {
-    closeSSE(); if (D.hidden) return;
+    closeSSE(); if (D.hidden || S.ota.run) return;
     if (typeof EventSource === 'undefined') { startPoll(); return; }
     try {
       const es = new EventSource('/api/events'); S.es = es;
@@ -512,11 +512,13 @@
 
       const btn = $('btn-ota'), bar = $('ota-bar'), len = bytes.length, totK = kb(len), pct = (x) => M.round((x * 100) / len);
       const o = S.ota = { run: 1, pause: 0, abort: 0, ac: null, wake: null };
+      closeSSE(); stopPoll();
       btn.disabled = fi.disabled = true;
       hide('ota-resume', 1); hide('ota-prog', 0); hide('ota-ctl', 0);
       txt('btn-ota-pause', L('暂停', 'Pause')); txt('ota-pct', '0%'); bar.style.width = '0%'; txt('ota-meta', `0 / ${totK} KB · -- KB/s`);
 
-      const doneUI = (keep) => { o.run = o.pause = 0; o.ac = o.wake = null; btn.disabled = fi.disabled = false; hide('ota-ctl', 1); if (!keep) hide('ota-prog', 1); };
+      const doneUI = (keep) => { o.run = o.pause = 0; o.ac = o.wake = null; btn.disabled = fi.disabled = false; hide('ota-ctl', 1); if (!keep) hide('ota-prog', 1); if (!D.hidden) { S.retry = 2000; connectSSE(); } };
+      const fatalErr = (m) => { const er = new Error(m); er.fatal = 1; return er; };
       const prog = (off, spd) => { const p = M.min(100, M.floor((off * 100) / len)); txt('ota-pct', `${p}%`); bar.style.width = `${p}%`; txt('ota-meta', `${kb(off)} / ${totK} KB · ${spd > 0 ? spd.toFixed(1) : '--'} KB/s`); };
 
       try {
@@ -547,12 +549,12 @@
                 off = fin(r.d.received) ? +r.d.received : end; rs = 0;
                 prog(off, ema || (sent / 1024 / M.max(0.1, (Date.now() - tStart) / 1000))); okC = 1; break;
               }
-              if (r.status === 409 && fin(r.d.expected)) { off = clamp(+r.d.expected, 0, len); prog(off, ema); syn = 1; if (++rs > 8) throw new Error('Resync'); break; }
-              if (r.status === 401 || r.status === 403 || (r.status === 400 && r.d.error && !/crc/i.test(r.d.error))) throw new Error(r.d.error || `HTTP ${r.status}`);
+              if (r.status === 409 && fin(r.d.expected)) { off = clamp(+r.d.expected, 0, len); prog(off, ema); syn = 1; if (++rs > 8) throw fatalErr('Resync'); break; }
+              if (r.status === 401 || r.status === 403 || (r.status === 400 && r.d.error && !/crc/i.test(r.d.error))) throw fatalErr(r.d.error || `HTTP ${r.status}`);
               lErr = r.d.error || r.d.message || `HTTP ${r.status}`;
             } catch (e) {
               if (o.abort) break;
-              if (e && /HTTP 40[13]|Resync/i.test(e.message)) throw e;
+              if (e && e.fatal) throw e;
               lErr = (e && e.name === 'AbortError') ? 'Timeout' : (e ? e.message : 'Network');
             }
           }

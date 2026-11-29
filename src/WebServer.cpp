@@ -57,8 +57,10 @@ constexpr size_t   MIN_OTA_FW_SIZE     = 4096;
 constexpr size_t   FLASH_SECTOR_SIZE   = 4096;
 constexpr size_t   MAX_SSE_CLIENTS     = 4;
 constexpr size_t   MAX_SSE_QUEUE_DEPTH = 4;
-constexpr uint32_t OTA_REBOOT_DELAY_MS = 1000UL;
-constexpr uint32_t ACTION_DELAY_MS     = 400UL;
+constexpr uint32_t OTA_REBOOT_DELAY_MS         = 1000UL;
+constexpr uint32_t OTA_SESSION_IDLE_TIMEOUT_MS = 600000UL;  // 10 min idle expiry
+constexpr uint32_t OTA_ACTIVE_HIJACK_GUARD_MS  = 30000UL;   // 30s concurrent-begin guard
+constexpr uint32_t ACTION_DELAY_MS             = 400UL;
 constexpr const char* AUTH_REALM       = "MYNOVA SmartPower";
 
 struct LockGuard {
@@ -392,6 +394,8 @@ struct OtaChunkBuffer {
     bool     allocErr     = false;
     bool     authFailed   = false;
     bool     originFailed = false;
+    bool     noSession    = false;
+    bool     verifying    = false;
 
     ~OtaChunkBuffer() {
         delete[] data;
@@ -1338,6 +1342,12 @@ struct WebServer::Impl {
         uint32_t curChunkSize  = clampedChunk;
         {
             LockGuard lock(mutex);
+            const uint32_t nowMs = millis();
+            if (chunkOta.active && !chunkOta.verifying &&
+                (nowMs - chunkOta.lastActivityMs) >= OTA_SESSION_IDLE_TIMEOUT_MS) {
+                chunkOta.reset();
+                Serial.println("[WebServer] Expired idle chunked OTA session before begin");
+            }
             if (otaActive || chunkOta.verifying) {
                 sendError(req, 409, "OTA already in progress");
                 return;
@@ -1353,14 +1363,23 @@ struct WebServer::Impl {
                 return;
             }
 
-            if (chunkOta.active &&
+            const bool sameSession =
+                chunkOta.active &&
                 chunkOta.part != nullptr &&
                 chunkOta.part == nextPart &&
                 chunkOta.totalSize == fwSize &&
-                strcasecmp(chunkOta.expectedSha256, shaLower) == 0) {
+                strcasecmp(chunkOta.expectedSha256, shaLower) == 0;
+
+            if (chunkOta.active && !sameSession &&
+                (nowMs - chunkOta.lastActivityMs) < OTA_ACTIVE_HIJACK_GUARD_MS) {
+                sendError(req, 409, "Another OTA upload is actively in progress");
+                return;
+            }
+
+            if (sameSession) {
                 // Resume existing upload without re-erasing written sectors
                 chunkOta.chunkSize      = clampedChunk;
-                chunkOta.lastActivityMs = millis();
+                chunkOta.lastActivityMs = nowMs;
                 resumed                 = true;
                 curReceived             = chunkOta.received;
                 curChunkSize            = chunkOta.chunkSize;
@@ -1377,7 +1396,7 @@ struct WebServer::Impl {
                 chunkOta.erasedUpTo     = 0;
                 chunkOta.chunkSize      = clampedChunk;
                 copyStr(chunkOta.expectedSha256, sizeof(chunkOta.expectedSha256), shaLower);
-                chunkOta.lastActivityMs = millis();
+                chunkOta.lastActivityMs = nowMs;
                 resumed                 = false;
                 curReceived             = 0;
                 curChunkSize            = chunkOta.chunkSize;
@@ -1419,6 +1438,19 @@ struct WebServer::Impl {
                 return;
             }
 
+            // Reject before heap allocation if no active chunked OTA session is ready
+            {
+                LockGuard lock(mutex);
+                if (!chunkOta.active || !chunkOta.part) {
+                    buf->noSession = true;
+                    return;
+                }
+                if (chunkOta.verifying) {
+                    buf->verifying = true;
+                    return;
+                }
+            }
+
             if (total > MAX_OTA_CHUNK_BYTES) {
                 buf->overflow = true;
                 return;
@@ -1434,7 +1466,10 @@ struct WebServer::Impl {
         }
 
         auto* buf = static_cast<OtaChunkBuffer*>(req->_tempObject);
-        if (!buf || buf->originFailed || buf->authFailed || buf->overflow || buf->allocErr || !buf->data) return;
+        if (!buf || buf->originFailed || buf->authFailed || buf->noSession || buf->verifying ||
+            buf->overflow || buf->allocErr || !buf->data) {
+            return;
+        }
 
         if (index > buf->capacity || len > buf->capacity - index) {
             buf->overflow = true;
@@ -1462,6 +1497,14 @@ struct WebServer::Impl {
             if (buf && buf->authFailed) {
                 req->requestAuthentication(AsyncAuthType::AUTH_BASIC, AUTH_REALM);
             }
+            return;
+        }
+        if (buf && buf->noSession) {
+            sendError(req, 400, "No active OTA session");
+            return;
+        }
+        if (buf && buf->verifying) {
+            sendError(req, 409, "OTA verification in progress");
             return;
         }
 
@@ -2101,13 +2144,23 @@ void WebServer::loop() {
     if (!_impl->started) return;
 
     PendingAction actionToRun = PendingAction::NONE;
+    bool          otaExpired  = false;
     {
         LockGuard lock(_impl->mutex);
+        const uint32_t nowMs = millis();
         if (_impl->pendingAction != PendingAction::NONE &&
-            static_cast<int32_t>(millis() - _impl->pendingActionAtMs) >= 0) {
+            static_cast<int32_t>(nowMs - _impl->pendingActionAtMs) >= 0) {
             actionToRun = _impl->pendingAction;
             _impl->pendingAction = PendingAction::NONE;
         }
+        if (_impl->chunkOta.active && !_impl->chunkOta.verifying &&
+            (nowMs - _impl->chunkOta.lastActivityMs) >= OTA_SESSION_IDLE_TIMEOUT_MS) {
+            _impl->chunkOta.reset();
+            otaExpired = true;
+        }
+    }
+    if (otaExpired) {
+        Serial.println("[WebServer] Chunked OTA session expired after 10 min idle");
     }
 
     if (actionToRun == PendingAction::REBOOT) {
