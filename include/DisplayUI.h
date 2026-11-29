@@ -1,0 +1,62 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include "AppTypes.h"
+
+namespace mynova {
+
+// Display UI module contract (implemented in src/DisplayUI.cpp by oled-ui).
+// Owns SSD1306 128x64 monochrome OLED on Wire (GPIO3 SDA, GPIO2 SCL @ 400kHz).
+// Implements 4-state display power FSM (ACTIVE -> DIM -> SCREENSAVER -> SLEEP),
+// night mode, 1-pixel anti-burn-in orbiting, eased page transitions, and 2-button menu.
+class DisplayUI {
+public:
+    DisplayUI();
+    ~DisplayUI();
+
+    // Initialize I2C0 (Wire) and SSD1306 OLED with initial DisplayConfig.
+    bool begin(const DisplayConfig& cfg);
+
+    // Apply updated display configuration (brightness, timeouts, screensaver, night mode).
+    void applyConfig(const DisplayConfig& cfg);
+
+    // Direct display controls (from Web UI, HA/MQTT, or button menu).
+    void setBrightness(uint8_t pct);  // 0..100
+    void setScreenOn(bool on);        // true = wake to ACTIVE, false = force SLEEP
+    void wake();                      // Reset inactivity timer & exit DIM/SCREENSAVER/SLEEP
+    void toggleSleep();               // Toggle between ACTIVE and SLEEP
+
+    // Input & system notifications.
+    void handleButton(const ButtonEvent& ev,
+                      const PsuTelemetry& telem,
+                      const WifiStatus& wifi,
+                      const MqttStatus& mqtt);
+    void notifyPowerChange(bool powerOn);
+    void notifyAlert(const char* title, const char* detail);
+    void showToast(const char* msg, uint16_t durationMs = 2000);
+
+    // Main loop tick (~60 Hz during animation, dirty/1-2 Hz idle, 0 Hz I2C in SLEEP).
+    void update(const PsuTelemetry& telem,
+                const WifiStatus& wifi,
+                const MqttStatus& mqtt,
+                uint32_t countdownSec,
+                bool timeSynced);
+
+    // Thread-safe snapshot of display state (for telemetry JSON & MQTT).
+    DisplayStatus getStatus() const;
+
+    // Action callbacks wired by main.cpp to keep hardware/config access centralized.
+    std::function<void(bool powerOn)>     onPowerRequest;
+    std::function<void(uint8_t pct)>      onBrightnessCommit;
+    std::function<void(bool acAutoOn)>    onAcAutoOnCommit;
+    std::function<void(bool apEnabled)>   onApToggleRequest;
+    std::function<void()>                 onFaultClearRequest;
+    std::function<void()>                 onRebootRequest;
+
+private:
+    struct Impl;
+    Impl* _impl = nullptr;
+};
+
+}  // namespace mynova

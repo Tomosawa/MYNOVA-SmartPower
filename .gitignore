@@ -33,4 +33,5 @@
 *.bin
 /MYNOVA_POWER/.vscode
 /MYNOVA_POWER/build
+.pio/
 .DS_Store
