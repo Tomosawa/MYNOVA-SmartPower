@@ -47,6 +47,7 @@ constexpr size_t   AUTO_OFF_COUNT     = sizeof(AUTO_OFF_PRESETS) / sizeof(AUTO_O
 
 enum MenuItem : uint8_t {
     MENU_POWER = 0,
+    MENU_UNLATCH_SAFETY,
     MENU_FAN_SPEED,
     MENU_BRIGHTNESS,
     MENU_AUTO_OFF,
@@ -181,6 +182,18 @@ void formatCountdownBadge(uint32_t sec, char* out, size_t outSize) {
     }
 }
 
+void formatArmCountdownBadge(uint32_t sec, char* out, size_t outSize) {
+    if (sec >= 3600UL) {
+        const unsigned hrs = static_cast<unsigned>((sec + 1800UL) / 3600UL);
+        std::snprintf(out, outSize, "A-%uh", hrs);
+    } else if (sec >= 60UL) {
+        const unsigned mins = static_cast<unsigned>((sec + 30UL) / 60UL);
+        std::snprintf(out, outSize, "A-%um", mins);
+    } else {
+        std::snprintf(out, outSize, "A-%us", static_cast<unsigned>(sec));
+    }
+}
+
 void formatRuntime(uint32_t sec, char* out, size_t outSize) {
     const unsigned hrs  = static_cast<unsigned>(sec / 3600UL);
     const unsigned mins = static_cast<unsigned>((sec % 3600UL) / 60UL);
@@ -204,6 +217,7 @@ struct DeferredAction {
         STA_TOGGLE,
         AP_TOGGLE,
         FAULT_CLEAR,
+        SAFETY_UNLATCH,
         REBOOT
     };
     Type     type   = Type::NONE;
@@ -225,6 +239,12 @@ struct DisplayUI::Impl {
     bool          staEnabled   = false;
     uint8_t       fanTargetPct = 0;
     int16_t       tzOffsetMin  = 480;
+
+    // v2.1 Safety latch & Arm-then-Cutoff UI state
+    bool     safetyLatched        = false;
+    char     safetyTripReason[48] = "";
+    ArmState armState             = ArmState::OFF;
+    uint32_t armCutoffRemainSec   = 0;
 
     // Power FSM & anti-burn-in state
     uint32_t lastActivityMs   = 0;
@@ -273,15 +293,20 @@ struct DisplayUI::Impl {
     float    peakWout                = 0.0f;
 
     // Cached snapshot fingerprint for dirty-driven idle redraws
-    uint32_t lastTelemMs    = 0;
-    bool     lastOnline     = false;
-    bool     lastPowerOn    = false;
-    uint16_t lastFaultMask  = 0;
-    uint32_t lastCountdown  = 0;
-    bool     lastStaConn    = false;
-    bool     lastApActive   = false;
-    int8_t   lastRssi       = 0;
-    bool     lastMqttConn   = false;
+    uint32_t lastTelemMs      = 0;
+    bool     lastOnline       = false;
+    bool     lastPowerOn      = false;
+    uint16_t lastFaultMask    = 0;
+    uint16_t lastRatedPowerW  = 0;
+    uint32_t lastCountdown    = 0;
+    ArmState lastArmState     = ArmState::OFF;
+    uint32_t lastArmRemain    = 0;
+    bool     lastStaConn      = false;
+    bool     lastApActive     = false;
+    int8_t   lastRssi         = 0;
+    uint8_t  lastChannel      = 0;
+    char     lastBssid[18]    = "";
+    bool     lastMqttConn     = false;
 
     // Toast & Alert overlays
     char     toastMsg[40]     = "";
@@ -615,10 +640,15 @@ struct DisplayUI::Impl {
         u8g2.setFontMode(1);
         u8g2.setFont(u8g2_font_5x7_tf);
 
-        // Left: Power state pill or Countdown badge (1px outline)
+        // Left: Countdown / Arm-Cutoff / Power state pill (1px outline)
+        const bool hasFault = (telem.activeFaults != 0 || telem.alertOverTemp || telem.alertFanStall);
         char leftBadge[16];
         if (countdownSec > 0) {
             formatCountdownBadge(countdownSec, leftBadge, sizeof(leftBadge));
+        } else if (armState == ArmState::COUNTING) {
+            formatArmCountdownBadge(armCutoffRemainSec, leftBadge, sizeof(leftBadge));
+        } else if (armState == ArmState::ARMED && telem.online && telem.powerOn && !safetyLatched && !hasFault) {
+            copyStr(leftBadge, sizeof(leftBadge), "ARM");
         } else if (!telem.online) {
             copyStr(leftBadge, sizeof(leftBadge), "N/C");
         } else if (telem.powerOn) {
@@ -635,9 +665,17 @@ struct DisplayUI::Impl {
             u8g2.drawStr(4 + badgeW + ox, 8 + oy, "N");
         }
 
-        // Center: Blinking FAULT outline or 4 compact page indicator dots
-        const bool hasFault = (telem.activeFaults != 0 || telem.alertOverTemp || telem.alertFanStall);
-        if (hasFault) {
+        // Center: Blinking LOCK (safety latch) / FAULT outline, or 4 compact page indicator dots
+        if (safetyLatched) {
+            const bool blinkOn = ((nowMs / 500UL) & 1UL) == 0;
+            if (blinkOn) {
+                const int16_t lw = static_cast<int16_t>(u8g2.getStrWidth("LOCK"));
+                const int16_t fw = static_cast<int16_t>(lw + 6);
+                const int16_t fx = static_cast<int16_t>((DISP_W - fw) / 2 + ox);
+                u8g2.drawRFrame(fx, 1 + oy, fw, 9, 2);
+                u8g2.drawStr(fx + 3, 8 + oy, "LOCK");
+            }
+        } else if (hasFault) {
             const bool blinkOn = ((nowMs / 500UL) & 1UL) == 0;
             if (blinkOn) {
                 u8g2.drawRFrame(48 + ox, 1 + oy, 31, 9, 2);
@@ -694,6 +732,40 @@ struct DisplayUI::Impl {
         }
 
         if (!telem.powerOn) {
+            if (safetyLatched) {
+                // Crisp 1px-outlined Safety Latch banner + truncated trip reason
+                const int16_t boxX = baseX + 2;
+                const int16_t boxY = 15 + oy;
+                const int16_t boxW = 124;
+                const int16_t boxH = 32;
+                u8g2.drawRFrame(boxX, boxY, boxW, boxH, 3);
+
+                u8g2.setFont(u8g2_font_6x10_tf);
+                const char* title = "SAFETY LATCH";
+                const int16_t tw  = static_cast<int16_t>(u8g2.getStrWidth(title));
+                u8g2.drawStr(baseX + (DISP_W - tw) / 2, 27 + oy, title);
+
+                u8g2.setFont(u8g2_font_5x7_tf);
+                const char* rawReason = (safetyTripReason[0] != '\0')
+                                            ? safetyTripReason
+                                            : ((telem.safetyTripReason[0] != '\0')
+                                                   ? telem.safetyTripReason
+                                                   : "Protection Tripped");
+                char reasonBuf[26];
+                copyStr(reasonBuf, sizeof(reasonBuf), rawReason);
+                size_t rLen = std::strlen(reasonBuf);
+                while (rLen > 3 && u8g2.getStrWidth(reasonBuf) > (boxW - 6)) {
+                    reasonBuf[--rLen] = '\0';
+                }
+                const int16_t rw = static_cast<int16_t>(u8g2.getStrWidth(reasonBuf));
+                u8g2.drawStr(baseX + (DISP_W - rw) / 2, 41 + oy, reasonBuf);
+
+                const char* hint = "Hold SET: Unlatch";
+                const int16_t hw = static_cast<int16_t>(u8g2.getStrWidth(hint));
+                u8g2.drawStr(baseX + (DISP_W - hw) / 2, 59 + oy, hint);
+                return;
+            }
+
             // Ultra-clean anti-burn-in Standby layout
             u8g2.setFont(u8g2_font_7x13B_tr);
             const char* lbl = "OFF";
@@ -713,6 +785,8 @@ struct DisplayUI::Impl {
                 char cd[16];
                 formatRuntime(countdownSec, cd, sizeof(cd));
                 std::snprintf(hint, sizeof(hint), "Timer: %s", cd);
+            } else if (telem.ratedPowerW > 0) {
+                std::snprintf(hint, sizeof(hint), "%uW  SET:On Hold:Menu", static_cast<unsigned>(telem.ratedPowerW));
             } else {
                 copyStr(hint, sizeof(hint), "SET:Power  Hold:Menu");
             }
@@ -762,14 +836,15 @@ struct DisplayUI::Impl {
         u8g2.drawStr(baseX + 2, 47 + oy, iBuf);
         u8g2.drawStr(baseX + 125 - eW, 47 + oy, eBuf);
 
-        // Bottom thin load progress bar (low pixel duty, smooth easing)
-        const int16_t barX = baseX + 2;
-        const int16_t barY = 54 + oy;
-        const int16_t barW = 123;
-        const int16_t barH = 6;
+        // Bottom thin load progress bar (real ratedPowerW scale + load % when known)
+        const bool    hasRated = (telem.ratedPowerW > 0);
+        const int16_t barX     = baseX + 2;
+        const int16_t barY     = 54 + oy;
+        const int16_t barW     = hasRated ? 99 : 123;
+        const int16_t barH     = 6;
         u8g2.drawRFrame(barX, barY, barW, barH, 1);
 
-        // Quarter scale ticks along bottom edge
+        // Quarter scale ticks along top edge of bar
         for (int16_t q = 1; q <= 3; ++q) {
             u8g2.drawPixel(barX + (barW * q) / 4, barY - 1);
         }
@@ -778,6 +853,16 @@ struct DisplayUI::Impl {
         const int16_t fillW    = clampi16(static_cast<int16_t>(std::lround(dispLoadRatio * innerMax)), 0, innerMax);
         if (fillW > 0) {
             u8g2.drawBox(barX + 2, barY + 2, fillW, 2);
+        }
+
+        if (hasRated) {
+            const float rawPct = (dispWout / static_cast<float>(telem.ratedPowerW)) * 100.0f;
+            const int   loadPct = static_cast<int>(std::lround(clampf(rawPct, 0.0f, 999.0f)));
+            char pctBuf[10];
+            std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", loadPct);
+            u8g2.setFont(u8g2_font_5x7_tf);
+            const int16_t pw = static_cast<int16_t>(u8g2.getStrWidth(pctBuf));
+            u8g2.drawStr(baseX + 125 - pw, 60 + oy, pctBuf);
         }
     }
 
@@ -799,12 +884,22 @@ struct DisplayUI::Impl {
         }
         const float yMax = std::max(10.0f, std::ceil((winPeak * 1.15f) / 10.0f) * 10.0f);
 
-        // Top row: live W & rolling peak W
+        // Top row: live W & session peak W (v2.1 telem.peakW with 60s window fallback)
         u8g2.setFont(u8g2_font_6x10_tf);
         char curBuf[24];
         char pkBuf[24];
-        std::snprintf(curBuf, sizeof(curBuf), "%.1fW", telem.powerOn ? telem.wout : 0.0f);
-        std::snprintf(pkBuf, sizeof(pkBuf), "PK:%.0fW", winPeak);
+        const float liveW    = telem.powerOn ? std::max(0.0f, telem.wout) : 0.0f;
+        const float sessPeak = (telem.peakW > 0.0f) ? telem.peakW : winPeak;
+        if (liveW >= 1000.0f) {
+            std::snprintf(curBuf, sizeof(curBuf), "%.0fW", liveW);
+        } else {
+            std::snprintf(curBuf, sizeof(curBuf), "%.1fW", liveW);
+        }
+        if (sessPeak > 0.0f && sessPeak < 10.0f) {
+            std::snprintf(pkBuf, sizeof(pkBuf), "PK:%.1fW", sessPeak);
+        } else {
+            std::snprintf(pkBuf, sizeof(pkBuf), "PK:%.0fW", sessPeak);
+        }
         const int16_t pkW = static_cast<int16_t>(u8g2.getStrWidth(pkBuf));
         u8g2.drawStr(baseX + 2, 21 + oy, curBuf);
         u8g2.drawStr(baseX + 125 - pkW, 21 + oy, pkBuf);
@@ -851,17 +946,30 @@ struct DisplayUI::Impl {
             }
         }
 
-        // Bottom row: Session kWh + time window
-        char kwhBuf[32];
-        if (telem.kwhOut < 10.0) {
-            std::snprintf(kwhBuf, sizeof(kwhBuf), "Out: %.3f kWh", telem.kwhOut);
-        } else if (telem.kwhOut < 100.0) {
-            std::snprintf(kwhBuf, sizeof(kwhBuf), "Out: %.2f kWh", telem.kwhOut);
+        // Bottom row: Session Wh (v2.1) + cumulative kWh
+        char sesBuf[24];
+        const float sesWh = std::max(0.0f, telem.sessionWh);
+        if (sesWh >= 10000.0f) {
+            std::snprintf(sesBuf, sizeof(sesBuf), "Ses:%.1fkWh", sesWh / 1000.0f);
+        } else if (sesWh >= 1000.0f) {
+            std::snprintf(sesBuf, sizeof(sesBuf), "Ses:%.2fkWh", sesWh / 1000.0f);
+        } else if (sesWh >= 100.0f) {
+            std::snprintf(sesBuf, sizeof(sesBuf), "Ses:%.0fWh", sesWh);
         } else {
-            std::snprintf(kwhBuf, sizeof(kwhBuf), "Out: %.1f kWh", telem.kwhOut);
+            std::snprintf(sesBuf, sizeof(sesBuf), "Ses:%.1fWh", sesWh);
         }
-        u8g2.drawStr(baseX + 2, 60 + oy, kwhBuf);
-        u8g2.drawStr(baseX + 109, 60 + oy, "60s");
+        u8g2.drawStr(baseX + 2, 60 + oy, sesBuf);
+
+        char kwhBuf[24];
+        if (telem.kwhOut < 10.0) {
+            std::snprintf(kwhBuf, sizeof(kwhBuf), "Tot:%.3fkWh", telem.kwhOut);
+        } else if (telem.kwhOut < 100.0) {
+            std::snprintf(kwhBuf, sizeof(kwhBuf), "Tot:%.2fkWh", telem.kwhOut);
+        } else {
+            std::snprintf(kwhBuf, sizeof(kwhBuf), "Tot:%.1fkWh", telem.kwhOut);
+        }
+        const int16_t kw = static_cast<int16_t>(u8g2.getStrWidth(kwhBuf));
+        u8g2.drawStr(baseX + 125 - kw, 60 + oy, kwhBuf);
     }
 
     // ------------------------------------------------------------------------
@@ -925,8 +1033,9 @@ struct DisplayUI::Impl {
         char tRow1[32];
         char tRow2[32];
         std::snprintf(tRow1, sizeof(tRow1), "T1:%2.0fC T2:%2.0fC", telem.temp[0], telem.temp[1]);
-        if (telem.fanPct > 0.5f) {
-            std::snprintf(tRow2, sizeof(tRow2), "T3:%2.0fC  F:%.0f%%", telem.temp[2], telem.fanPct);
+        const float dispFanPct = (telem.fanPct > 0.5f) ? telem.fanPct : static_cast<float>(telem.appliedFanPct);
+        if (dispFanPct > 0.5f) {
+            std::snprintf(tRow2, sizeof(tRow2), "T3:%2.0fC  F:%.0f%%", telem.temp[2], dispFanPct);
         } else {
             std::snprintf(tRow2, sizeof(tRow2), "T3:%2.0fC  Auto", telem.temp[2]);
         }
@@ -960,24 +1069,31 @@ struct DisplayUI::Impl {
         u8g2.setDrawColor(1);
         u8g2.setFontMode(1);
 
-        // Row 1: STA SSID + RSSI
+        const bool hasMeshInfo = wifi.staConnected && (wifi.bssid[0] != '\0');
+
+        // Row 1: STA SSID (+ RSSI when no separate Mesh line)
         u8g2.setFont(u8g2_font_6x10_tf);
         char row1[32];
         if (wifi.staConnected) {
-            std::snprintf(row1, sizeof(row1), "STA:%.11s", wifi.ssid[0] ? wifi.ssid : "Connected");
+            if (hasMeshInfo) {
+                std::snprintf(row1, sizeof(row1), "STA:%.16s", wifi.ssid[0] ? wifi.ssid : "Connected");
+            } else {
+                std::snprintf(row1, sizeof(row1), "STA:%.11s", wifi.ssid[0] ? wifi.ssid : "Connected");
+            }
         } else if (wifi.staEnabled) {
             copyStr(row1, sizeof(row1), "STA:Connecting");
         } else {
             copyStr(row1, sizeof(row1), "STA:Disabled");
         }
-        u8g2.drawStr(baseX + 2, 22 + oy, row1);
+        const int16_t row1Y = hasMeshInfo ? static_cast<int16_t>(21 + oy) : static_cast<int16_t>(22 + oy);
+        u8g2.drawStr(baseX + 2, row1Y, row1);
 
-        if (wifi.staConnected) {
+        if (wifi.staConnected && !hasMeshInfo) {
             u8g2.setFont(u8g2_font_5x7_tf);
             char rssiBuf[16];
             std::snprintf(rssiBuf, sizeof(rssiBuf), "%ddB", static_cast<int>(wifi.rssi));
             const int16_t rw = static_cast<int16_t>(u8g2.getStrWidth(rssiBuf));
-            u8g2.drawStr(baseX + 125 - rw, 22 + oy, rssiBuf);
+            u8g2.drawStr(baseX + 125 - rw, row1Y, rssiBuf);
         }
 
         // Row 2: Active IP
@@ -990,10 +1106,31 @@ struct DisplayUI::Impl {
         } else {
             copyStr(row2, sizeof(row2), "IP:0.0.0.0");
         }
-        u8g2.drawStr(baseX + 2, 34 + oy, row2);
+        const int16_t row2Y = hasMeshInfo ? static_cast<int16_t>(31 + oy) : static_cast<int16_t>(34 + oy);
+        u8g2.drawStr(baseX + 2, row2Y, row2);
 
-        // Row 3: AP status/SSID + MQTT/HA status (uses pre-populated WifiStatus::apSsid, zero heap alloc)
+        // Optional Row 3 (v2.1): Mesh Node Channel + BSSID tail + RSSI (zero heap alloc)
         u8g2.setFont(u8g2_font_5x7_tf);
+        if (hasMeshInfo) {
+            const size_t bLen      = std::strlen(wifi.bssid);
+            const char*  bssidTail = (bLen >= 8) ? (wifi.bssid + bLen - 8) : wifi.bssid;
+            char meshBuf[28];
+            if (wifi.channel > 0) {
+                std::snprintf(meshBuf, sizeof(meshBuf), "Ch%u ..%.8s",
+                              static_cast<unsigned>(wifi.channel), bssidTail);
+            } else {
+                std::snprintf(meshBuf, sizeof(meshBuf), "AP ..%.8s", bssidTail);
+            }
+            u8g2.drawStr(baseX + 2, 40 + oy, meshBuf);
+
+            char rssiBuf[16];
+            std::snprintf(rssiBuf, sizeof(rssiBuf), "%ddB", static_cast<int>(wifi.rssi));
+            const int16_t rw = static_cast<int16_t>(u8g2.getStrWidth(rssiBuf));
+            u8g2.drawStr(baseX + 125 - rw, 40 + oy, rssiBuf);
+        }
+
+        // AP status/SSID + MQTT/HA status (uses pre-populated WifiStatus::apSsid, zero heap alloc)
+        const int16_t apRowY = hasMeshInfo ? static_cast<int16_t>(49 + oy) : static_cast<int16_t>(46 + oy);
         char apBuf[28];
         if (wifi.apActive) {
             if (wifi.apSsid[0] != '\0') {
@@ -1004,22 +1141,24 @@ struct DisplayUI::Impl {
         } else {
             copyStr(apBuf, sizeof(apBuf), "AP:OFF");
         }
-        u8g2.drawStr(baseX + 2, 46 + oy, apBuf);
+        u8g2.drawStr(baseX + 2, apRowY, apBuf);
 
         const char* haStr = mqtt.connected ? "HA:OK" : (mqtt.enabled ? "HA:WAIT" : "HA:OFF");
         const int16_t haw = static_cast<int16_t>(u8g2.getStrWidth(haStr));
-        u8g2.drawStr(baseX + 125 - haw, 46 + oy, haStr);
+        u8g2.drawStr(baseX + 125 - haw, apRowY, haStr);
 
-        drawDottedHLine(baseX + 2, baseX + 125, 50 + oy);
+        const int16_t divY = hasMeshInfo ? static_cast<int16_t>(52 + oy) : static_cast<int16_t>(50 + oy);
+        drawDottedHLine(baseX + 2, baseX + 125, divY);
 
-        // Row 4: FW version, Flash MB & NTP status
+        // Bottom Row: FW version, Flash MB & NTP status
+        const int16_t fwRowY = hasMeshInfo ? static_cast<int16_t>(61 + oy) : static_cast<int16_t>(60 + oy);
         char fwBuf[32];
         std::snprintf(fwBuf, sizeof(fwBuf), "v%s %dMB", MYNOVA_FW_VERSION, static_cast<int>(MYNOVA_FLASH_MB));
-        u8g2.drawStr(baseX + 2, 60 + oy, fwBuf);
+        u8g2.drawStr(baseX + 2, fwRowY, fwBuf);
 
         const char* ntpStr = timeSynced ? "NTP:OK" : "NTP:--";
         const int16_t nw   = static_cast<int16_t>(u8g2.getStrWidth(ntpStr));
-        u8g2.drawStr(baseX + 125 - nw, 60 + oy, ntpStr);
+        u8g2.drawStr(baseX + 125 - nw, fwRowY, ntpStr);
     }
 
     // ------------------------------------------------------------------------
@@ -1032,7 +1171,14 @@ struct DisplayUI::Impl {
                          size_t outSize) const {
         switch (idx) {
             case MENU_POWER:
-                std::snprintf(out, outSize, "Power 12V: %s", telem.powerOn ? "ON" : "OFF");
+                if (safetyLatched && !telem.powerOn) {
+                    copyStr(out, outSize, "Power 12V: LOCK");
+                } else {
+                    std::snprintf(out, outSize, "Power 12V: %s", telem.powerOn ? "ON" : "OFF");
+                }
+                break;
+            case MENU_UNLATCH_SAFETY:
+                copyStr(out, outSize, safetyLatched ? "Unlatch Safety!" : "Unlatch Safety");
                 break;
             case MENU_FAN_SPEED:
                 if (fanTargetPct == 0) {
@@ -1430,6 +1576,7 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
     std::function<void(bool)>     cbStaToggle;
     std::function<void(bool)>     cbApToggle;
     std::function<void()>         cbFaultClear;
+    std::function<void()>         cbSafetyUnlatch;
     std::function<void()>         cbReboot;
 
     {
@@ -1486,16 +1633,25 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                 _impl->rebootConfirmUntilMs = 0;
                 _impl->menuOpen             = true;
             } else if (ev.id == ButtonId::LEFT && ev.action == ButtonAction::DOUBLE_CLICK) {
-                // Quick power toggle shortcut
+                // Quick power toggle shortcut (blocked if safety latched)
                 _impl->powerConfirmUntilMs = 0;
-                action.type = DeferredAction::Type::POWER;
-                action.bVal = !telem.powerOn;
-                cbPower     = onPowerRequest;
-                _impl->showToastLocked(action.bVal ? "Powering ON..." : "Powering OFF...", 1500, nowMs);
+                const bool isLatched = _impl->safetyLatched || telem.safetyLatched;
+                if (!telem.powerOn && isLatched) {
+                    _impl->showToastLocked("Latched! Unlatch first", 2200, nowMs);
+                } else {
+                    action.type = DeferredAction::Type::POWER;
+                    action.bVal = !telem.powerOn;
+                    cbPower     = onPowerRequest;
+                    _impl->showToastLocked(action.bVal ? "Powering ON..." : "Powering OFF...", 1500, nowMs);
+                }
             } else if (ev.id == ButtonId::LEFT && ev.action == ButtonAction::SINGLE_CLICK) {
-                // Safe 2-step power toggle confirmation
-                if (_impl->powerConfirmUntilMs != 0 &&
-                    static_cast<int32_t>(_impl->powerConfirmUntilMs - nowMs) > 0) {
+                // Safe 2-step power toggle confirmation (blocked if safety latched)
+                const bool isLatched = _impl->safetyLatched || telem.safetyLatched;
+                if (!telem.powerOn && isLatched) {
+                    _impl->powerConfirmUntilMs = 0;
+                    _impl->showToastLocked("Latched! Unlatch first", 2200, nowMs);
+                } else if (_impl->powerConfirmUntilMs != 0 &&
+                           static_cast<int32_t>(_impl->powerConfirmUntilMs - nowMs) > 0) {
                     _impl->powerConfirmUntilMs = 0;
                     action.type = DeferredAction::Type::POWER;
                     action.bVal = !telem.powerOn;
@@ -1526,10 +1682,23 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                        (ev.action == ButtonAction::SINGLE_CLICK || ev.action == ButtonAction::DOUBLE_CLICK)) {
                 switch (_impl->menuIdx) {
                     case MENU_POWER:
-                        action.type = DeferredAction::Type::POWER;
-                        action.bVal = !telem.powerOn;
-                        cbPower     = onPowerRequest;
-                        _impl->showToastLocked(action.bVal ? "Power ON" : "Power OFF", 1500, nowMs);
+                        if (!telem.powerOn && (_impl->safetyLatched || telem.safetyLatched)) {
+                            _impl->showToastLocked("Latched! Unlatch first", 2200, nowMs);
+                        } else {
+                            action.type = DeferredAction::Type::POWER;
+                            action.bVal = !telem.powerOn;
+                            cbPower     = onPowerRequest;
+                            _impl->showToastLocked(action.bVal ? "Power ON" : "Power OFF", 1500, nowMs);
+                        }
+                        break;
+
+                    case MENU_UNLATCH_SAFETY:
+                        action.type     = DeferredAction::Type::SAFETY_UNLATCH;
+                        cbSafetyUnlatch = onSafetyUnlatchRequest;
+                        _impl->showToastLocked((_impl->safetyLatched || telem.safetyLatched) ? "Unlatching..."
+                                                                                             : "Clearing Latch...",
+                                               1500,
+                                               nowMs);
                         break;
 
                     case MENU_FAN_SPEED: {
@@ -1667,6 +1836,9 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
         case DeferredAction::Type::FAULT_CLEAR:
             if (cbFaultClear) cbFaultClear();
             break;
+        case DeferredAction::Type::SAFETY_UNLATCH:
+            if (cbSafetyUnlatch) cbSafetyUnlatch();
+            break;
         case DeferredAction::Type::REBOOT:
             if (cbReboot) cbReboot();
             break;
@@ -1676,13 +1848,28 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
 }
 
 void DisplayUI::setSafetyLatched(bool latched, const char* reason) {
-    (void)latched;
-    (void)reason;  // Stage 2 (v21-oled) implements safety latch banner & menu indicator
+    RecursiveLock lock(_impl->mutex);
+    const char* safeReason = (latched && reason) ? reason : "";
+    const bool  rising     = (!_impl->safetyLatched && latched);
+    const bool  changed    = (_impl->safetyLatched != latched) ||
+                             (std::strcmp(_impl->safetyTripReason, safeReason) != 0);
+    _impl->safetyLatched = latched;
+    copyStr(_impl->safetyTripReason, sizeof(_impl->safetyTripReason), safeReason);
+    if (changed) {
+        _impl->dirty = true;
+    }
+    if (rising) {
+        _impl->wakeLocked(millis());
+    }
 }
 
 void DisplayUI::setArmState(ArmState state, uint32_t remainSec) {
-    (void)state;
-    (void)remainSec;  // Stage 2 (v21-oled) implements Arm-Cutoff status badge
+    RecursiveLock lock(_impl->mutex);
+    if (_impl->armState != state || _impl->armCutoffRemainSec != remainSec) {
+        _impl->armState           = state;
+        _impl->armCutoffRemainSec = remainSec;
+        _impl->dirty              = true;
+    }
 }
 
 void DisplayUI::update(const PsuTelemetry& telem,
@@ -1692,8 +1879,6 @@ void DisplayUI::update(const PsuTelemetry& telem,
                        bool timeSynced,
                        ArmState armState,
                        uint32_t armCutoffRemainSec) {
-    (void)armState;
-    (void)armCutoffRemainSec;
     RecursiveLock lock(_impl->mutex);
     if (!_impl->initialized) {
         return;
@@ -1702,6 +1887,33 @@ void DisplayUI::update(const PsuTelemetry& telem,
     const uint32_t nowMs = millis();
     const float    dt    = clampf(static_cast<float>(nowMs - _impl->lastTickMs) / 1000.0f, 0.005f, 0.1f);
     _impl->lastTickMs    = nowMs;
+
+    // 0. Sync v2.1 safety latch & Arm-then-Cutoff state from authoritative telemetry / scheduler args
+    if (telem.safetyLatched != _impl->safetyLatched) {
+        const bool rising = (!_impl->safetyLatched && telem.safetyLatched);
+        _impl->safetyLatched = telem.safetyLatched;
+        if (telem.safetyLatched) {
+            if (telem.safetyTripReason[0] != '\0') {
+                copyStr(_impl->safetyTripReason, sizeof(_impl->safetyTripReason), telem.safetyTripReason);
+            }
+        } else {
+            _impl->safetyTripReason[0] = '\0';
+        }
+        _impl->dirty = true;
+        if (rising) {
+            _impl->wakeLocked(nowMs);
+        }
+    } else if (telem.safetyLatched && telem.safetyTripReason[0] != '\0' &&
+               std::strcmp(_impl->safetyTripReason, telem.safetyTripReason) != 0) {
+        copyStr(_impl->safetyTripReason, sizeof(_impl->safetyTripReason), telem.safetyTripReason);
+        _impl->dirty = true;
+    }
+
+    if (armState != _impl->armState || armCutoffRemainSec != _impl->armCutoffRemainSec) {
+        _impl->armState           = armState;
+        _impl->armCutoffRemainSec = armCutoffRemainSec;
+        _impl->dirty              = true;
+    }
 
     // 1. Always sample 1 Hz rolling power sparkline (even while sleeping, pure RAM, zero I2C)
     if ((nowMs - _impl->lastSparkMs) >= HIST_SAMPLE_MS) {
@@ -1794,9 +2006,13 @@ void DisplayUI::update(const PsuTelemetry& telem,
         animating = true;
     }
 
-    // 6d. Smooth numeric & load bar telemetry easing
-    const float scaleW    = choosePowerScale(std::max(telem.wout, _impl->peakWout));
-    const float tgtLoad   = (telem.online && telem.powerOn) ? clampf(telem.wout / scaleW, 0.0f, 1.0f) : 0.0f;
+    // 6d. Smooth numeric & load bar telemetry easing (real ratedPowerW scale when > 0)
+    const float scaleW    = (telem.ratedPowerW > 0)
+                                ? static_cast<float>(telem.ratedPowerW)
+                                : choosePowerScale(std::max(telem.wout, _impl->peakWout));
+    const float tgtLoad   = (telem.online && telem.powerOn && scaleW > 0.0f)
+                                ? clampf(telem.wout / scaleW, 0.0f, 1.0f)
+                                : 0.0f;
     if (!_impl->telemSmoothInit || !telem.online || !telem.powerOn) {
         _impl->dispVout        = telem.vout;
         _impl->dispIout        = telem.iout;
@@ -1830,26 +2046,36 @@ void DisplayUI::update(const PsuTelemetry& telem,
         telem.online != _impl->lastOnline ||
         telem.powerOn != _impl->lastPowerOn ||
         faultMask != _impl->lastFaultMask ||
+        telem.ratedPowerW != _impl->lastRatedPowerW ||
         countdownSec != _impl->lastCountdown ||
+        _impl->armState != _impl->lastArmState ||
+        _impl->armCutoffRemainSec != _impl->lastArmRemain ||
         wifi.staConnected != _impl->lastStaConn ||
         wifi.apActive != _impl->lastApActive ||
         std::abs(static_cast<int>(wifi.rssi) - static_cast<int>(_impl->lastRssi)) >= 4 ||
+        wifi.channel != _impl->lastChannel ||
+        std::strcmp(wifi.bssid, _impl->lastBssid) != 0 ||
         mqtt.connected != _impl->lastMqttConn) {
-        _impl->lastTelemMs   = telem.lastUpdateMs;
-        _impl->lastOnline    = telem.online;
-        _impl->lastPowerOn   = telem.powerOn;
-        _impl->lastFaultMask = faultMask;
-        _impl->lastCountdown = countdownSec;
-        _impl->lastStaConn   = wifi.staConnected;
-        _impl->lastApActive  = wifi.apActive;
-        _impl->lastRssi      = wifi.rssi;
-        _impl->lastMqttConn  = mqtt.connected;
-        _impl->dirty         = true;
+        _impl->lastTelemMs     = telem.lastUpdateMs;
+        _impl->lastOnline      = telem.online;
+        _impl->lastPowerOn     = telem.powerOn;
+        _impl->lastFaultMask   = faultMask;
+        _impl->lastRatedPowerW = telem.ratedPowerW;
+        _impl->lastCountdown   = countdownSec;
+        _impl->lastArmState    = _impl->armState;
+        _impl->lastArmRemain   = _impl->armCutoffRemainSec;
+        _impl->lastStaConn     = wifi.staConnected;
+        _impl->lastApActive    = wifi.apActive;
+        _impl->lastRssi        = wifi.rssi;
+        _impl->lastChannel     = wifi.channel;
+        copyStr(_impl->lastBssid, sizeof(_impl->lastBssid), wifi.bssid);
+        _impl->lastMqttConn    = mqtt.connected;
+        _impl->dirty           = true;
     }
 
     // 8. Adaptive frame cadence: 60 FPS animating, ~12.5 FPS fan icon, 1-2 Hz idle dirty redraw
     const uint32_t elapsed = nowMs - _impl->lastDrawMs;
-    const bool     hasFaultBlink = (faultMask != 0);
+    const bool     hasFaultBlink = (faultMask != 0) || _impl->safetyLatched;
     bool           shouldDraw    = false;
 
     if (animating) {
