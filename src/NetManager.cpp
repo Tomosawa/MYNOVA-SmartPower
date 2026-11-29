@@ -105,6 +105,7 @@ struct NetManager::Impl {
     bool     mdnsNeedsStart     = false;
     bool     mdnsNeedsStop      = false;
     bool     sntpNeedsRestart   = false;
+    bool     sntpManualTrigger  = false;
 
     // Periodic timers
     uint32_t lastRssiMs         = 0;
@@ -232,7 +233,7 @@ struct NetManager::Impl {
                       wifiCfg.staSsid, static_cast<int>(wifiCfg.txPowerDbm));
     }
 
-    void configureSntpLocked() {
+    void configureSntpLocked(bool forceEnable = false) {
         char tzBuf[24];
         buildPosixTz(ntpCfg.tzOffsetMin, tzBuf, sizeof(tzBuf));
         setenv("TZ", tzBuf, 1);
@@ -243,7 +244,7 @@ struct NetManager::Impl {
         }
         sntpStarted = false;
 
-        if (!ntpCfg.enabled) {
+        if (!ntpCfg.enabled && !forceEnable) {
             return;
         }
 
@@ -646,9 +647,11 @@ void NetManager::loop() {
         }
         if (_impl->sntpNeedsRestart) {
             _impl->sntpNeedsRestart = false;
-            if (_impl->ntpCfg.enabled) {
+            const bool manual = _impl->sntpManualTrigger;
+            _impl->sntpManualTrigger = false;
+            if (_impl->ntpCfg.enabled || manual) {
                 if (!esp_sntp_enabled()) {
-                    _impl->configureSntpLocked();
+                    _impl->configureSntpLocked(manual);
                 } else {
                     esp_sntp_restart();
                 }
@@ -734,6 +737,37 @@ WifiStatus NetManager::getStatus() const {
 bool NetManager::isTimeSynced() const {
     LockGuard lock(_impl->mutex);
     return _impl->timeSynced;
+}
+
+void NetManager::triggerTimeSync() {
+    LockGuard lock(_impl->mutex);
+    _impl->sntpNeedsRestart  = true;
+    _impl->sntpManualTrigger = true;
+    _impl->lastTimeCheckMs   = 0;
+}
+
+void NetManager::getFormattedTime(char* buf, size_t len) const {
+    if (!buf || len == 0) return;
+    buf[0] = '\0';
+    if (!isTimeSynced()) {
+        return;
+    }
+    time_t nowSec = 0;
+    time(&nowSec);
+    if (nowSec < VALID_EPOCH_2024) {
+        return;
+    }
+    struct tm tmBuf {};
+    if (!localtime_r(&nowSec, &tmBuf)) {
+        return;
+    }
+    std::snprintf(buf, len, "%04d-%02d-%02d %02d:%02d:%02d",
+                  tmBuf.tm_year + 1900,
+                  tmBuf.tm_mon + 1,
+                  tmBuf.tm_mday,
+                  tmBuf.tm_hour,
+                  tmBuf.tm_min,
+                  tmBuf.tm_sec);
 }
 
 String NetManager::scanNetworksJson() {

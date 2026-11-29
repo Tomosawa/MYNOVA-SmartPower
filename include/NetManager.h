@@ -37,6 +37,12 @@ public:
     // True once SNTP has synced a valid epoch timestamp (> 2023-01-01).
     bool isTimeSynced() const;
 
+    // Trigger a non-blocking SNTP time sync (safe on weak WiFi, never blocks loop()).
+    void triggerTimeSync();
+
+    // Format current local time as "YYYY-MM-DD HH:MM:SS" if synced, else "".
+    void getFormattedTime(char* buf, size_t len) const;
+
     // Scan nearby WiFi networks and return JSON array string:
     // [{"ssid":"...","rssi":-65,"enc":true,"ch":6}, ...]
     // Must always call WiFi.scanDelete() to avoid SRAM leaks.

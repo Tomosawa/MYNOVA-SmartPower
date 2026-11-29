@@ -5,14 +5,28 @@
 #include <ESPAsyncWebServer.h>
 #include <Update.h>
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_rom_crc.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <mbedtls/build_info.h>
+#if MBEDTLS_VERSION_MAJOR >= 4
+#include <psa/crypto.h>
+#else
+#include <mbedtls/sha256.h>
+#endif
+#include <memory>
 #include <new>
+#include <strings.h>
 
 #include "ConfigStore.h"
 #include "DisplayUI.h"
@@ -36,6 +50,11 @@ namespace mynova {
 namespace {
 
 constexpr size_t   MAX_JSON_BODY_BYTES = 8192;
+constexpr size_t   MIN_OTA_CHUNK_BYTES = 4096;
+constexpr size_t   MAX_OTA_CHUNK_BYTES = 32768;
+constexpr size_t   DEFAULT_OTA_CHUNK   = 16384;
+constexpr size_t   MIN_OTA_FW_SIZE     = 4096;
+constexpr size_t   FLASH_SECTOR_SIZE   = 4096;
 constexpr size_t   MAX_SSE_CLIENTS     = 4;
 constexpr size_t   MAX_SSE_QUEUE_DEPTH = 4;
 constexpr uint32_t OTA_REBOOT_DELAY_MS = 1000UL;
@@ -188,7 +207,9 @@ void buildTelemetryJson(JsonDocument& doc,
                         const DisplayStatus& disp,
                         const WifiStatus& wifi,
                         const MqttStatus& mqtt,
-                        uint32_t countdownSec) {
+                        uint32_t countdownSec,
+                        bool timeSynced,
+                        const char* timeStr) {
     const bool hasFault =
         telem.online && (telem.activeFaults != 0 || telem.alertOverTemp || telem.alertFanStall);
 
@@ -215,6 +236,8 @@ void buildTelemetryJson(JsonDocument& doc,
     doc["faultText"]    = hasFault ? telem.faultText : "";
     doc["runSec"]       = telem.runSec;
     doc["countdownSec"] = countdownSec;
+    doc["timeSynced"]   = timeSynced;
+    doc["timeStr"]      = (timeSynced && timeStr) ? timeStr : "";
 
     JsonObject dObj = doc["display"].to<JsonObject>();
     dObj["state"]      = displayStateToStr(disp.state);
@@ -298,6 +321,157 @@ struct OtaRequestState {
     char error[96]   = "";
 };
 
+struct OtaChunkBuffer {
+    uint8_t* data       = nullptr;
+    size_t   capacity   = 0;
+    size_t   length     = 0;
+    bool     exactSize  = true;
+    bool     overflow   = false;
+    bool     allocErr   = false;
+    bool     authFailed = false;
+
+    ~OtaChunkBuffer() {
+        delete[] data;
+        data = nullptr;
+    }
+};
+
+void cleanupOtaChunkBuffer(AsyncWebServerRequest* req) {
+    if (!req || !req->_tempObject) return;
+    auto* buf = static_cast<OtaChunkBuffer*>(req->_tempObject);
+    req->_tempObject = nullptr;
+    delete buf;
+}
+
+bool isValidHexString(const char* s, size_t expectedLen) {
+    if (!s) return false;
+    size_t len = 0;
+    while (s[len] != '\0') {
+        if (len >= expectedLen) return false;
+        if (!std::isxdigit(static_cast<unsigned char>(s[len]))) return false;
+        ++len;
+    }
+    return len == expectedLen;
+}
+
+void toLowerHex64(const char* src, char dst[65]) {
+    for (size_t i = 0; i < 64; ++i) {
+        dst[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(src[i])));
+    }
+    dst[64] = '\0';
+}
+
+bool parseHexU32(const char* s, uint32_t& out) {
+    if (!s || s[0] == '\0') return false;
+    size_t len = 0;
+    uint32_t val = 0;
+    while (s[len] != '\0') {
+        if (len >= 8) return false;
+        const unsigned char c = static_cast<unsigned char>(s[len]);
+        uint32_t nib = 0;
+        if (c >= '0' && c <= '9') {
+            nib = static_cast<uint32_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            nib = static_cast<uint32_t>(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            nib = static_cast<uint32_t>(c - 'A' + 10);
+        } else {
+            return false;
+        }
+        val = (val << 4) | nib;
+        ++len;
+    }
+    out = val;
+    return len > 0;
+}
+
+bool parseSizeStrict(const char* s, size_t& out) {
+    if (!s || s[0] == '\0') return false;
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+    }
+    errno = 0;
+    char* endPtr = nullptr;
+    const unsigned long val = std::strtoul(s, &endPtr, 10);
+    if (errno == ERANGE || !endPtr || *endPtr != '\0') return false;
+    out = static_cast<size_t>(val);
+    return true;
+}
+
+bool computePartitionSha256(const esp_partition_t* part, size_t totalSize, char outHex[65]) {
+    if (!part || totalSize == 0 || !outHex) return false;
+    outHex[0] = '\0';
+
+    std::unique_ptr<uint8_t[]> readBuf(new (std::nothrow) uint8_t[FLASH_SECTOR_SIZE]);
+    if (!readBuf) {
+        return false;
+    }
+
+    uint8_t digest[32] = {};
+#if MBEDTLS_VERSION_MAJOR >= 4
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        return false;
+    }
+    psa_hash_operation_t op = psa_hash_operation_init();
+    if (psa_hash_setup(&op, PSA_ALG_SHA_256) != PSA_SUCCESS) {
+        psa_hash_abort(&op);
+        return false;
+    }
+    size_t offset = 0;
+    while (offset < totalSize) {
+        const size_t n = std::min(FLASH_SECTOR_SIZE, totalSize - offset);
+        if (esp_partition_read(part, offset, readBuf.get(), n) != ESP_OK) {
+            psa_hash_abort(&op);
+            return false;
+        }
+        if (psa_hash_update(&op, readBuf.get(), n) != PSA_SUCCESS) {
+            psa_hash_abort(&op);
+            return false;
+        }
+        offset += n;
+    }
+    size_t hashLen = 0;
+    const psa_status_t fin = psa_hash_finish(&op, digest, sizeof(digest), &hashLen);
+    if (fin != PSA_SUCCESS || hashLen != sizeof(digest)) {
+        psa_hash_abort(&op);
+        return false;
+    }
+#else
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    if (mbedtls_sha256_starts(&ctx, 0) != 0) {
+        mbedtls_sha256_free(&ctx);
+        return false;
+    }
+    size_t offset = 0;
+    while (offset < totalSize) {
+        const size_t n = std::min(FLASH_SECTOR_SIZE, totalSize - offset);
+        if (esp_partition_read(part, offset, readBuf.get(), n) != ESP_OK) {
+            mbedtls_sha256_free(&ctx);
+            return false;
+        }
+        if (mbedtls_sha256_update(&ctx, readBuf.get(), n) != 0) {
+            mbedtls_sha256_free(&ctx);
+            return false;
+        }
+        offset += n;
+    }
+    if (mbedtls_sha256_finish(&ctx, digest) != 0) {
+        mbedtls_sha256_free(&ctx);
+        return false;
+    }
+    mbedtls_sha256_free(&ctx);
+#endif
+
+    static constexpr char HEX_DIGITS[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        outHex[i * 2]     = HEX_DIGITS[(digest[i] >> 4) & 0x0F];
+        outHex[i * 2 + 1] = HEX_DIGITS[digest[i] & 0x0F];
+    }
+    outHex[64] = '\0';
+    return true;
+}
+
 uint16_t clampU16(JsonVariantConst v) {
     const long val = v.as<long>();
     if (val <= 0L) return 0u;
@@ -322,6 +496,32 @@ struct WebServer::Impl {
 
     // Web OTA exclusive session lock (per-request state lives in req->_tempObject)
     bool             otaActive         = false;
+
+    // Resumable chunked Web OTA session state (guarded by mutex)
+    struct ChunkedOtaSession {
+        bool                   active             = false;
+        bool                   verifying          = false;
+        const esp_partition_t* part               = nullptr;
+        size_t                 totalSize          = 0;
+        size_t                 received           = 0;
+        size_t                 erasedUpTo         = 0;
+        uint32_t               chunkSize          = DEFAULT_OTA_CHUNK;
+        char                   expectedSha256[65] = "";
+        uint32_t               lastActivityMs     = 0;
+
+        void reset() {
+            active            = false;
+            verifying         = false;
+            part              = nullptr;
+            totalSize         = 0;
+            received          = 0;
+            erasedUpTo        = 0;
+            chunkSize         = DEFAULT_OTA_CHUNK;
+            expectedSha256[0] = '\0';
+            lastActivityMs    = 0;
+        }
+    };
+    ChunkedOtaSession chunkOta;
 
     Impl() {
         mutex = xSemaphoreCreateRecursiveMutex();
@@ -370,16 +570,24 @@ struct WebServer::Impl {
         DisplayStatus disp;
         WifiStatus    wifi;
         MqttStatus    mqtt;
-        uint32_t      cd = 0;
+        uint32_t      cd         = 0;
+        bool          timeSynced = false;
+        char          timeStr[24] = "";
 
         if (deps.pmbus)      telem = deps.pmbus->getTelemetry();
         if (deps.displayUI)  disp  = deps.displayUI->getStatus();
-        if (deps.netManager) wifi  = deps.netManager->getStatus();
+        if (deps.netManager) {
+            wifi       = deps.netManager->getStatus();
+            timeSynced = deps.netManager->isTimeSynced();
+            if (timeSynced) {
+                deps.netManager->getFormattedTime(timeStr, sizeof(timeStr));
+            }
+        }
         if (deps.mqttHa)     mqtt  = deps.mqttHa->getStatus();
         if (deps.scheduler)  cd    = deps.scheduler->getCountdownRemaining();
 
         JsonDocument doc;
-        buildTelemetryJson(doc, telem, disp, wifi, mqtt, cd);
+        buildTelemetryJson(doc, telem, disp, wifi, mqtt, cd, timeSynced, timeStr);
         String out;
         serializeJson(doc, out);
         return out;
@@ -887,7 +1095,7 @@ struct WebServer::Impl {
                 copyStr(st->error, sizeof(st->error), "Unauthorized");
                 return;
             }
-            if (otaActive) {
+            if (otaActive || chunkOta.active || chunkOta.verifying) {
                 // Reject only this concurrent request without touching the in-flight OTA.
                 st->busy = true;
                 copyStr(st->error, sizeof(st->error), "OTA already in progress");
@@ -981,6 +1189,397 @@ struct WebServer::Impl {
         } else {
             sendError(req, 400, errMsg[0] ? errMsg : "OTA failed");
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // Weak-WiFi Resumable Chunked Web OTA (/api/ota/*)
+    // ------------------------------------------------------------------------
+    void handleOtaStatus(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) return;
+        JsonDocument doc;
+        {
+            LockGuard lock(mutex);
+            doc["active"]    = chunkOta.active;
+            doc["size"]      = chunkOta.totalSize;
+            doc["received"]  = chunkOta.received;
+            doc["sha256"]    = chunkOta.expectedSha256;
+            doc["chunkSize"] = chunkOta.chunkSize;
+        }
+        sendJson(req, 200, doc);
+    }
+
+    void handleOtaBegin(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) {
+            cleanupBodyBuffer(req);
+            return;
+        }
+        JsonDocument doc;
+        if (!parseRequestJson(req, doc)) return;
+
+        if (doc["size"].isNull() || !doc["sha256"].is<const char*>()) {
+            sendError(req, 400, "Missing size or sha256");
+            return;
+        }
+
+        const long long rawSize = doc["size"].as<long long>();
+        if (rawSize < static_cast<long long>(MIN_OTA_FW_SIZE)) {
+            sendError(req, 400, "Firmware size must be >= 4096 bytes");
+            return;
+        }
+        const size_t fwSize = static_cast<size_t>(rawSize);
+
+        const char* rawSha = doc["sha256"].as<const char*>();
+        if (!isValidHexString(rawSha, 64)) {
+            sendError(req, 400, "Invalid sha256 (expected 64 hex chars)");
+            return;
+        }
+        char shaLower[65];
+        toLowerHex64(rawSha, shaLower);
+
+        long reqChunk = doc["chunkSize"] | static_cast<long>(DEFAULT_OTA_CHUNK);
+        if (reqChunk < static_cast<long>(MIN_OTA_CHUNK_BYTES)) {
+            reqChunk = static_cast<long>(MIN_OTA_CHUNK_BYTES);
+        } else if (reqChunk > static_cast<long>(MAX_OTA_CHUNK_BYTES)) {
+            reqChunk = static_cast<long>(MAX_OTA_CHUNK_BYTES);
+        }
+        const uint32_t clampedChunk = static_cast<uint32_t>(reqChunk);
+
+        bool     resumed       = false;
+        size_t   curReceived   = 0;
+        uint32_t curChunkSize  = clampedChunk;
+        {
+            LockGuard lock(mutex);
+            if (otaActive || chunkOta.verifying) {
+                sendError(req, 409, "OTA already in progress");
+                return;
+            }
+
+            const esp_partition_t* nextPart = esp_ota_get_next_update_partition(nullptr);
+            if (!nextPart) {
+                sendError(req, 500, "No OTA update partition available");
+                return;
+            }
+            if (fwSize > nextPart->size) {
+                sendError(req, 400, "Firmware exceeds OTA partition size");
+                return;
+            }
+
+            if (chunkOta.active &&
+                chunkOta.part != nullptr &&
+                chunkOta.part == nextPart &&
+                chunkOta.totalSize == fwSize &&
+                strcasecmp(chunkOta.expectedSha256, shaLower) == 0) {
+                // Resume existing upload without re-erasing written sectors
+                chunkOta.chunkSize      = clampedChunk;
+                chunkOta.lastActivityMs = millis();
+                resumed                 = true;
+                curReceived             = chunkOta.received;
+                curChunkSize            = chunkOta.chunkSize;
+                Serial.printf("[WebServer] Chunked OTA resumed: %u/%u bytes\n",
+                              static_cast<unsigned>(curReceived),
+                              static_cast<unsigned>(fwSize));
+            } else {
+                // Fresh session: zero upfront erase (sectors erased lazily during chunk writes)
+                chunkOta.reset();
+                chunkOta.active         = true;
+                chunkOta.part           = nextPart;
+                chunkOta.totalSize      = fwSize;
+                chunkOta.received       = 0;
+                chunkOta.erasedUpTo     = 0;
+                chunkOta.chunkSize      = clampedChunk;
+                copyStr(chunkOta.expectedSha256, sizeof(chunkOta.expectedSha256), shaLower);
+                chunkOta.lastActivityMs = millis();
+                resumed                 = false;
+                curReceived             = 0;
+                curChunkSize            = chunkOta.chunkSize;
+                Serial.printf("[WebServer] Chunked OTA begin: size=%u part=%s chunk=%u\n",
+                              static_cast<unsigned>(fwSize),
+                              nextPart->label,
+                              static_cast<unsigned>(curChunkSize));
+            }
+        }
+
+        JsonDocument resp;
+        resp["ok"]        = true;
+        resp["resumed"]   = resumed;
+        resp["received"]  = curReceived;
+        resp["chunkSize"] = curChunkSize;
+        sendJson(req, 200, resp);
+    }
+
+    void handleOtaChunkBody(AsyncWebServerRequest* req,
+                            uint8_t* data,
+                            size_t len,
+                            size_t index,
+                            size_t total) {
+        if (index == 0) {
+            cleanupOtaChunkBuffer(req);
+            auto* buf = new (std::nothrow) OtaChunkBuffer();
+            if (!buf) return;
+            req->_tempObject = buf;
+            req->onDisconnect([req]() { cleanupOtaChunkBuffer(req); });
+
+            // Avoid allocating up to 32KB heap for unauthenticated requests
+            const AuthConfig a = getAuthSnapshot();
+            if (a.enabled && a.user[0] != '\0' && !req->authenticate(a.user, a.pass)) {
+                buf->authFailed = true;
+                return;
+            }
+
+            if (total > MAX_OTA_CHUNK_BYTES) {
+                buf->overflow = true;
+                return;
+            }
+            const size_t allocSize = (total > 0) ? total : MAX_OTA_CHUNK_BYTES;
+            buf->exactSize = (total > 0);
+            buf->capacity  = allocSize;
+            buf->data      = new (std::nothrow) uint8_t[allocSize];
+            if (!buf->data) {
+                buf->allocErr = true;
+                return;
+            }
+        }
+
+        auto* buf = static_cast<OtaChunkBuffer*>(req->_tempObject);
+        if (!buf || buf->authFailed || buf->overflow || buf->allocErr || !buf->data) return;
+
+        if (index > buf->capacity || len > buf->capacity - index) {
+            buf->overflow = true;
+            return;
+        }
+        if (len > 0) {
+            std::memcpy(buf->data + index, data, len);
+            if (index + len > buf->length) {
+                buf->length = index + len;
+            }
+        }
+    }
+
+    void handleOtaChunk(AsyncWebServerRequest* req) {
+        // Take ownership immediately so onDisconnect cannot double-free
+        auto* rawBuf = static_cast<OtaChunkBuffer*>(req->_tempObject);
+        req->_tempObject = nullptr;
+        std::unique_ptr<OtaChunkBuffer> buf(rawBuf);
+
+        if ((buf && buf->authFailed) || !checkAuth(req)) {
+            if (buf && buf->authFailed) {
+                req->requestAuthentication(AsyncAuthType::AUTH_BASIC, AUTH_REALM);
+            }
+            return;
+        }
+
+        if (!buf || buf->length == 0) {
+            sendError(req, 400, "Empty chunk body");
+            return;
+        }
+        if (buf->overflow) {
+            sendError(req, 413, "Chunk too large");
+            return;
+        }
+        if (buf->allocErr || !buf->data) {
+            sendError(req, 500, "Out of memory");
+            return;
+        }
+        if (buf->exactSize && buf->length != buf->capacity) {
+            sendError(req, 400, "Incomplete chunk body");
+            return;
+        }
+
+        if (!req->hasParam("offset") || !req->hasParam("crc32")) {
+            sendError(req, 400, "Missing offset or crc32");
+            return;
+        }
+        size_t offset = 0;
+        uint32_t expectedCrc = 0;
+        if (!parseSizeStrict(req->getParam("offset")->value().c_str(), offset) ||
+            !parseHexU32(req->getParam("crc32")->value().c_str(), expectedCrc)) {
+            sendError(req, 400, "Invalid offset or crc32");
+            return;
+        }
+
+        const uint32_t actualCrc = esp_rom_crc32_le(0, buf->data, static_cast<uint32_t>(buf->length));
+
+        LockGuard lock(mutex);
+        if (!chunkOta.active || !chunkOta.part) {
+            sendError(req, 400, "No active OTA session");
+            return;
+        }
+        if (chunkOta.verifying) {
+            sendError(req, 409, "OTA verification in progress");
+            return;
+        }
+
+        if (offset > chunkOta.received) {
+            JsonDocument errDoc;
+            errDoc["ok"]       = false;
+            errDoc["error"]    = "offset mismatch";
+            errDoc["expected"] = chunkOta.received;
+            sendJson(req, 409, errDoc);
+            return;
+        }
+
+        if (actualCrc != expectedCrc) {
+            JsonDocument errDoc;
+            errDoc["ok"]       = false;
+            errDoc["error"]    = "crc mismatch";
+            errDoc["expected"] = chunkOta.received;
+            sendJson(req, 400, errDoc);
+            return;
+        }
+
+        if (offset < chunkOta.received) {
+            if (buf->length <= chunkOta.received - offset) {
+                // Idempotent retry after ACK was lost on weak WiFi
+                chunkOta.lastActivityMs = millis();
+                JsonDocument dupDoc;
+                dupDoc["ok"]        = true;
+                dupDoc["received"]  = chunkOta.received;
+                dupDoc["duplicate"] = true;
+                sendJson(req, 200, dupDoc);
+                return;
+            }
+            JsonDocument errDoc;
+            errDoc["ok"]       = false;
+            errDoc["error"]    = "offset mismatch";
+            errDoc["expected"] = chunkOta.received;
+            sendJson(req, 409, errDoc);
+            return;
+        }
+
+        // offset == chunkOta.received
+        if (offset == 0 && (buf->length < 1 || buf->data[0] != 0xE9)) {
+            chunkOta.reset();
+            sendError(req, 400, "Invalid ESP32 firmware image header");
+            return;
+        }
+
+        if (offset > chunkOta.totalSize || buf->length > chunkOta.totalSize - offset) {
+            sendError(req, 400, "Chunk exceeds firmware size");
+            return;
+        }
+
+        const size_t writeEnd = offset + buf->length;
+        if (writeEnd > chunkOta.erasedUpTo) {
+            const size_t eraseStart = chunkOta.erasedUpTo;
+            const size_t eraseEnd   = (writeEnd + FLASH_SECTOR_SIZE - 1) & ~(FLASH_SECTOR_SIZE - 1);
+            if (eraseEnd > chunkOta.part->size) {
+                chunkOta.reset();
+                sendError(req, 400, "Erase exceeds OTA partition size");
+                return;
+            }
+            const size_t eraseLen = eraseEnd - eraseStart;
+            const esp_err_t err   = esp_partition_erase_range(chunkOta.part, eraseStart, eraseLen);
+            if (err != ESP_OK) {
+                Serial.printf("[WebServer] Chunked OTA erase failed at 0x%x (err=%d)\n",
+                              static_cast<unsigned>(eraseStart), static_cast<int>(err));
+                sendError(req, 500, "Flash erase failed");
+                return;
+            }
+            chunkOta.erasedUpTo = eraseEnd;
+        }
+
+        const esp_err_t wErr = esp_partition_write(chunkOta.part, offset, buf->data, buf->length);
+        if (wErr != ESP_OK) {
+            Serial.printf("[WebServer] Chunked OTA write failed at 0x%x (err=%d)\n",
+                          static_cast<unsigned>(offset), static_cast<int>(wErr));
+            chunkOta.reset();
+            sendError(req, 500, "Flash write failed");
+            return;
+        }
+
+        chunkOta.received       = writeEnd;
+        chunkOta.lastActivityMs = millis();
+
+        JsonDocument okDoc;
+        okDoc["ok"]       = true;
+        okDoc["received"] = chunkOta.received;
+        sendJson(req, 200, okDoc);
+    }
+
+    void handleOtaFinish(AsyncWebServerRequest* req) {
+        cleanupBodyBuffer(req);
+        if (!checkAuth(req)) return;
+
+        const esp_partition_t* part = nullptr;
+        size_t                 totalSize = 0;
+        char                   expectedSha[65] = "";
+        {
+            LockGuard lock(mutex);
+            if (!chunkOta.active || !chunkOta.part) {
+                sendError(req, 400, "No active OTA session");
+                return;
+            }
+            if (chunkOta.verifying) {
+                sendError(req, 409, "OTA verification already in progress");
+                return;
+            }
+            if (chunkOta.received != chunkOta.totalSize) {
+                JsonDocument errDoc;
+                errDoc["ok"]       = false;
+                errDoc["error"]    = "Upload incomplete";
+                errDoc["received"] = chunkOta.received;
+                errDoc["size"]     = chunkOta.totalSize;
+                sendJson(req, 400, errDoc);
+                return;
+            }
+            chunkOta.verifying = true;
+            part               = chunkOta.part;
+            totalSize          = chunkOta.totalSize;
+            copyStr(expectedSha, sizeof(expectedSha), chunkOta.expectedSha256);
+        }
+
+        // Read back full flash image & compute SHA-256 outside mutex (~120ms for 1.4MB)
+        char actualSha[65] = "";
+        const bool hashed = computePartitionSha256(part, totalSize, actualSha);
+
+        {
+            LockGuard lock(mutex);
+            if (!hashed) {
+                chunkOta.reset();
+                sendError(req, 500, "Failed to read flash for SHA-256 verification");
+                return;
+            }
+            if (strcasecmp(actualSha, expectedSha) != 0) {
+                Serial.printf("[WebServer] Chunked OTA SHA-256 mismatch: got=%.16s... exp=%.16s...\n",
+                              actualSha, expectedSha);
+                chunkOta.reset();
+                sendError(req, 400, "sha256 mismatch");
+                return;
+            }
+
+            const esp_err_t bootErr = esp_ota_set_boot_partition(part);
+            chunkOta.reset();
+            if (bootErr != ESP_OK) {
+                Serial.printf("[WebServer] esp_ota_set_boot_partition failed (err=%d)\n",
+                              static_cast<int>(bootErr));
+                sendError(req, 500, "Failed to activate OTA boot partition");
+                return;
+            }
+        }
+
+        Serial.printf("[WebServer] Chunked OTA verified (SHA-256 OK, %u bytes) -> rebooting\n",
+                      static_cast<unsigned>(totalSize));
+        auto* resp = req->beginResponse(200, "application/json; charset=utf-8",
+                                        "{\"ok\":true,\"rebooting\":true}");
+        resp->addHeader("Connection", "close");
+        resp->addHeader("Cache-Control", "no-store");
+        req->send(resp);
+        scheduleAction(PendingAction::REBOOT, OTA_REBOOT_DELAY_MS);
+    }
+
+    void handleOtaAbort(AsyncWebServerRequest* req) {
+        cleanupBodyBuffer(req);
+        if (!checkAuth(req)) return;
+        {
+            LockGuard lock(mutex);
+            if (chunkOta.verifying) {
+                sendError(req, 409, "OTA verification in progress");
+                return;
+            }
+            chunkOta.reset();
+        }
+        Serial.println("[WebServer] Chunked OTA session aborted");
+        sendOk(req);
     }
 };
 
@@ -1221,6 +1820,30 @@ bool WebServer::begin(const WebServerDeps& deps) {
         req->send(resp);
     });
 
+    // POST /api/time/sync
+    _impl->server.on(
+        "/api/time/sync", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            cleanupBodyBuffer(req);
+            if (!_impl->checkAuth(req)) return;
+            if (!_impl->deps.netManager) {
+                sendError(req, 503, "NetManager unavailable");
+                return;
+            }
+            _impl->deps.netManager->triggerTimeSync();
+            const bool synced = _impl->deps.netManager->isTimeSynced();
+            char timeStr[24] = "";
+            if (synced) {
+                _impl->deps.netManager->getFormattedTime(timeStr, sizeof(timeStr));
+            }
+            JsonDocument doc;
+            doc["ok"]         = true;
+            doc["timeSynced"] = synced;
+            doc["timeStr"]    = synced ? timeStr : "";
+            sendJson(req, 200, doc);
+        },
+        nullptr, accumulateJsonBody);
+
     // GET / POST / DELETE /api/tasks
     _impl->server.on("/api/tasks", HTTP_GET, [this](AsyncWebServerRequest* req) {
         _impl->handleGetTasks(req);
@@ -1233,7 +1856,31 @@ bool WebServer::begin(const WebServerDeps& deps) {
         _impl->handleDeleteTasks(req);
     });
 
-    // POST /api/ota (multipart streaming firmware upload)
+    // Weak-WiFi Resumable Chunked Web OTA (/api/ota/*)
+    _impl->server.on("/api/ota/status", HTTP_GET, [this](AsyncWebServerRequest* req) {
+        _impl->handleOtaStatus(req);
+    });
+    _impl->server.on(
+        "/api/ota/begin", HTTP_POST,
+        [this](AsyncWebServerRequest* req) { _impl->handleOtaBegin(req); },
+        nullptr, accumulateJsonBody);
+    _impl->server.on(
+        "/api/ota/chunk", HTTP_POST,
+        [this](AsyncWebServerRequest* req) { _impl->handleOtaChunk(req); },
+        nullptr,
+        [this](AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
+            _impl->handleOtaChunkBody(req, data, len, index, total);
+        });
+    _impl->server.on(
+        "/api/ota/finish", HTTP_POST,
+        [this](AsyncWebServerRequest* req) { _impl->handleOtaFinish(req); },
+        nullptr, accumulateJsonBody);
+    _impl->server.on(
+        "/api/ota/abort", HTTP_POST,
+        [this](AsyncWebServerRequest* req) { _impl->handleOtaAbort(req); },
+        nullptr, accumulateJsonBody);
+
+    // POST /api/ota (legacy multipart streaming firmware upload for curl/direct upload)
     _impl->server.on(
         "/api/ota", HTTP_POST,
         [this](AsyncWebServerRequest* req) { _impl->handleOtaComplete(req); },
@@ -1311,8 +1958,17 @@ void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
         return;
     }
 
+    bool timeSynced = false;
+    char timeStr[24] = "";
+    if (_impl->deps.netManager) {
+        timeSynced = _impl->deps.netManager->isTimeSynced();
+        if (timeSynced) {
+            _impl->deps.netManager->getFormattedTime(timeStr, sizeof(timeStr));
+        }
+    }
+
     JsonDocument doc;
-    buildTelemetryJson(doc, telem, disp, wifi, mqtt, countdownSec);
+    buildTelemetryJson(doc, telem, disp, wifi, mqtt, countdownSec, timeSynced, timeStr);
     String payload;
     serializeJson(doc, payload);
     _impl->events.send(payload.c_str(), "telemetry", millis());

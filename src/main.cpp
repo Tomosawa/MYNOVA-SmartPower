@@ -279,6 +279,7 @@ void handleAppEvent(const AppEvent& ev) {
             AppConfig cfg = gConfigStore.getConfig();
             cfg.fanTargetPct = pct;
             gConfigStore.saveConfig(cfg);
+            gDisplay.setFanTargetPct(pct);
             gImmediateSync = true;
             break;
         }
@@ -312,6 +313,8 @@ void handleAppEvent(const AppEvent& ev) {
             const AppConfig cfg = gConfigStore.getConfig();
             gDisplay.applyConfig(cfg.display);
             gDisplay.setAcAutoOn(cfg.acAutoOn);
+            gDisplay.setStaEnabled(cfg.wifi.staEnabled);
+            gDisplay.setFanTargetPct(cfg.fanTargetPct);
             gNet.applyWifiConfig(cfg.wifi);
             gNet.applyNtpConfig(cfg.ntp);
             gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec);
@@ -455,6 +458,8 @@ void setup() {
     // 2. Initialize OLED display early for immediate visual feedback
     gDisplay.begin(cfg.display);
     gDisplay.setAcAutoOn(cfg.acAutoOn);
+    gDisplay.setStaEnabled(cfg.wifi.staEnabled);
+    gDisplay.setFanTargetPct(cfg.fanTargetPct);
 
     // 3. Initialize PMBus hardware & restore persisted energy counters
     gPmbus.begin(&Wire1, PIN_PMBUS_SDA, PIN_PMBUS_SCL, PIN_SW_PSON, PIN_SW_PSKILL, PMBUS_ADDR);
@@ -491,6 +496,15 @@ void setup() {
         ev.arg1 = on ? 1 : 0;
         postAppEvent(ev);
     };
+    gDisplay.onFanCommit = [](uint8_t pct) {
+        if (pct > 100) pct = 100;
+        gPmbus.setFanSpeedPct(pct);
+        AppConfig c = gConfigStore.getConfig();
+        c.fanTargetPct = pct;
+        gConfigStore.saveConfig(c);
+        gDisplay.setFanTargetPct(pct);
+        gImmediateSync = true;
+    };
     gDisplay.onBrightnessCommit = [](uint8_t pct) {
         AppEvent ev;
         ev.type = AppEventType::DISPLAY_SET;
@@ -510,6 +524,27 @@ void setup() {
         c.acAutoOn = acAutoOn;
         gConfigStore.saveConfig(c);
         gMqtt.syncRuntimeConfig(c.acAutoOn, c.display.offOnSec);
+        gImmediateSync = true;
+    };
+    gDisplay.onStaToggleRequest = [](bool staEn) {
+        AppConfig c = gConfigStore.getConfig();
+        c.wifi.staEnabled = staEn;
+        bool apForced = false;
+        if (!staEn && !c.wifi.apEnabled) {
+            c.wifi.apEnabled = true;
+            apForced = true;
+        }
+        gConfigStore.saveConfig(c);
+        gDisplay.setStaEnabled(c.wifi.staEnabled);
+        gNet.applyWifiConfig(c.wifi);
+        if (staEn) {
+            gDisplay.showToast(c.wifi.staSsid[0] != '\0' ? "WiFi STA: ON" : "STA ON (No SSID)", 1800);
+        } else if (apForced) {
+            gDisplay.showToast("STA OFF (AP ON)", 2000);
+        } else {
+            const bool apNow = gNet.getStatus().apActive;
+            gDisplay.showToast(apNow ? "STA OFF (AP Kept)" : "WiFi STA: OFF", 1800);
+        }
         gImmediateSync = true;
     };
     gDisplay.onApToggleRequest = [](bool apEn) {

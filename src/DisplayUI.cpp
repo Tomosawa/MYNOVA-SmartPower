@@ -48,9 +48,11 @@ constexpr size_t   AUTO_OFF_COUNT     = sizeof(AUTO_OFF_PRESETS) / sizeof(AUTO_O
 
 enum MenuItem : uint8_t {
     MENU_POWER = 0,
+    MENU_FAN_SPEED,
     MENU_BRIGHTNESS,
     MENU_AUTO_OFF,
     MENU_AC_AUTO_ON,
+    MENU_WIFI_STA,
     MENU_AP_HOTSPOT,
     MENU_CLEAR_FAULTS,
     MENU_SLEEP_NOW,
@@ -196,9 +198,11 @@ struct DeferredAction {
     enum class Type : uint8_t {
         NONE = 0,
         POWER,
+        FAN_SPEED,
         BRIGHTNESS,
         AUTO_OFF,
         AC_AUTO_ON,
+        STA_TOGGLE,
         AP_TOGGLE,
         FAULT_CLEAR,
         REBOOT
@@ -217,8 +221,10 @@ struct DisplayUI::Impl {
 
     DisplayConfig cfg;
     DisplayStatus status;
-    bool          initialized = false;
-    bool          acAutoOn    = false;
+    bool          initialized  = false;
+    bool          acAutoOn     = false;
+    bool          staEnabled   = false;
+    uint8_t       fanTargetPct = 0;
 
     // Power FSM & anti-burn-in state
     uint32_t lastActivityMs   = 0;
@@ -1029,6 +1035,13 @@ struct DisplayUI::Impl {
             case MENU_POWER:
                 std::snprintf(out, outSize, "Power 12V: %s", telem.powerOn ? "ON" : "OFF");
                 break;
+            case MENU_FAN_SPEED:
+                if (fanTargetPct == 0) {
+                    copyStr(out, outSize, "Fan Speed: Auto");
+                } else {
+                    std::snprintf(out, outSize, "Fan Speed: %u%%", static_cast<unsigned>(fanTargetPct));
+                }
+                break;
             case MENU_BRIGHTNESS:
                 std::snprintf(out, outSize, "Bright: %u%%", static_cast<unsigned>(status.brightness));
                 break;
@@ -1041,6 +1054,9 @@ struct DisplayUI::Impl {
                 break;
             case MENU_AC_AUTO_ON:
                 std::snprintf(out, outSize, "AC Auto: %s", acAutoOn ? "ON" : "OFF");
+                break;
+            case MENU_WIFI_STA:
+                std::snprintf(out, outSize, "WiFi STA: %s", staEnabled ? "ON" : "OFF");
                 break;
             case MENU_AP_HOTSPOT:
                 std::snprintf(out, outSize, "AP Mode: %s", wifi.apActive ? "ON" : "OFF");
@@ -1309,6 +1325,23 @@ void DisplayUI::setAcAutoOn(bool enabled) {
     }
 }
 
+void DisplayUI::setStaEnabled(bool enabled) {
+    RecursiveLock lock(_impl->mutex);
+    if (_impl->staEnabled != enabled) {
+        _impl->staEnabled = enabled;
+        _impl->dirty      = true;
+    }
+}
+
+void DisplayUI::setFanTargetPct(uint8_t pct) {
+    RecursiveLock lock(_impl->mutex);
+    if (pct > 100) pct = 100;
+    if (_impl->fanTargetPct != pct) {
+        _impl->fanTargetPct = pct;
+        _impl->dirty        = true;
+    }
+}
+
 void DisplayUI::setBrightness(uint8_t pct) {
     RecursiveLock lock(_impl->mutex);
     if (pct > 100) pct = 100;
@@ -1386,9 +1419,11 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
     (void)mqtt;
     DeferredAction action;
     std::function<void(bool)>     cbPower;
+    std::function<void(uint8_t)>  cbFan;
     std::function<void(uint8_t)>  cbBright;
     std::function<void(uint16_t)> cbAutoOff;
     std::function<void(bool)>     cbAcAuto;
+    std::function<void(bool)>     cbStaToggle;
     std::function<void(bool)>     cbApToggle;
     std::function<void()>         cbFaultClear;
     std::function<void()>         cbReboot;
@@ -1493,6 +1528,24 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                         _impl->showToastLocked(action.bVal ? "Power ON" : "Power OFF", 1500, nowMs);
                         break;
 
+                    case MENU_FAN_SPEED: {
+                        // Step 10% across 0..100%, wrapping 100 -> 0 (0 = PSU Auto)
+                        const uint8_t cur   = _impl->fanTargetPct;
+                        const uint8_t next  = (cur >= 100) ? 0 : static_cast<uint8_t>(((cur / 10) + 1) * 10);
+                        _impl->fanTargetPct = next;
+                        action.type         = DeferredAction::Type::FAN_SPEED;
+                        action.u8Val        = next;
+                        cbFan               = onFanCommit;
+                        char msg[32];
+                        if (next == 0) {
+                            copyStr(msg, sizeof(msg), "Fan: Auto (0%)");
+                        } else {
+                            std::snprintf(msg, sizeof(msg), "Fan Speed: %u%%", static_cast<unsigned>(next));
+                        }
+                        _impl->showToastLocked(msg, 1500, nowMs);
+                        break;
+                    }
+
                     case MENU_BRIGHTNESS: {
                         // Step 10% across 0..100% with live preview
                         const uint8_t cur  = _impl->status.brightness;
@@ -1542,6 +1595,12 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                         _impl->showToastLocked(_impl->acAutoOn ? "AC Auto-On: ON" : "AC Auto-On: OFF", 1500, nowMs);
                         break;
 
+                    case MENU_WIFI_STA:
+                        action.type = DeferredAction::Type::STA_TOGGLE;
+                        action.bVal = !_impl->staEnabled;
+                        cbStaToggle = onStaToggleRequest;
+                        break;
+
                     case MENU_AP_HOTSPOT:
                         action.type = DeferredAction::Type::AP_TOGGLE;
                         action.bVal = !wifi.apActive;
@@ -1583,6 +1642,9 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
         case DeferredAction::Type::POWER:
             if (cbPower) cbPower(action.bVal);
             break;
+        case DeferredAction::Type::FAN_SPEED:
+            if (cbFan) cbFan(action.u8Val);
+            break;
         case DeferredAction::Type::BRIGHTNESS:
             if (cbBright) cbBright(action.u8Val);
             break;
@@ -1591,6 +1653,9 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
             break;
         case DeferredAction::Type::AC_AUTO_ON:
             if (cbAcAuto) cbAcAuto(action.bVal);
+            break;
+        case DeferredAction::Type::STA_TOGGLE:
+            if (cbStaToggle) cbStaToggle(action.bVal);
             break;
         case DeferredAction::Type::AP_TOGGLE:
             if (cbApToggle) cbApToggle(action.bVal);

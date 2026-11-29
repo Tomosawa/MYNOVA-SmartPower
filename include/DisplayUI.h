@@ -21,8 +21,10 @@ public:
     // Apply updated display configuration (brightness, timeouts, screensaver, night mode).
     void applyConfig(const DisplayConfig& cfg);
 
-    // Sync AC Auto Power-On state shown in the OLED settings menu.
+    // Sync AC Auto Power-On, WiFi STA, and Fan target % states shown in OLED settings menu.
     void setAcAutoOn(bool enabled);
+    void setStaEnabled(bool enabled);
+    void setFanTargetPct(uint8_t pct);
 
     // Direct display controls (from Web UI, HA/MQTT, or button menu).
     void setBrightness(uint8_t pct);  // 0..100
@@ -51,9 +53,11 @@ public:
 
     // Action callbacks wired by main.cpp to keep hardware/config access centralized.
     std::function<void(bool powerOn)>     onPowerRequest;
+    std::function<void(uint8_t pct)>      onFanCommit;
     std::function<void(uint8_t pct)>      onBrightnessCommit;
     std::function<void(uint16_t sec)>     onAutoOffCommit;
     std::function<void(bool acAutoOn)>    onAcAutoOnCommit;
+    std::function<void(bool staEnabled)>  onStaToggleRequest;
     std::function<void(bool apEnabled)>   onApToggleRequest;
     std::function<void()>                 onFaultClearRequest;
     std::function<void()>                 onRebootRequest;
