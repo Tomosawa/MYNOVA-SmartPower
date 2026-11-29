@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT / "web"
 INDEX_HTML = WEB_DIR / "index.html"
 OUT_HEADER = ROOT / "include" / "WebAssets.h"
-MAX_GZIP_BYTES = 20 * 1024  # Hard cap 20 KB (target <= 18 KB)
+MAX_GZIP_BYTES = 26 * 1024  # Hard cap 26 KB (v2.1 target <= 25 KB)
 
 
 def minify_css(css: str) -> str:
