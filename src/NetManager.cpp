@@ -6,6 +6,7 @@
 #include <ESPmDNS.h>
 #include <WiFi.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -53,17 +54,18 @@ wifi_power_t mapTxPower(int8_t dbm) {
     return WIFI_POWER_8_5dBm;
 }
 
-void buildPosixTz(int16_t tzOffsetMin, char* out, size_t outSize) {
-    // POSIX TZ sign is inverted relative to UTC offset: UTC+8 (+480m) -> "UTC-8:00"
-    const int posixMin = -static_cast<int>(tzOffsetMin);
-    const char sign = (posixMin >= 0) ? '+' : '-';
-    const int absMin = std::abs(posixMin);
-    std::snprintf(out, outSize, "UTC%c%d:%02d", sign, absMin / 60, absMin % 60);
-}
-
 bool parseIpStrict(const char* str, IPAddress& out) {
     if (!str || str[0] == '\0') return false;
     return out.fromString(str);
+}
+
+void formatIpv4(uint32_t addr, char* out, size_t outSize) {
+    const IPAddress ip(addr);
+    std::snprintf(out, outSize, "%u.%u.%u.%u",
+                  static_cast<unsigned>(ip[0]),
+                  static_cast<unsigned>(ip[1]),
+                  static_cast<unsigned>(ip[2]),
+                  static_cast<unsigned>(ip[3]));
 }
 
 }  // namespace
@@ -78,14 +80,17 @@ struct NetManager::Impl {
     DNSServer       dnsServer;
     wifi_event_id_t eventId = 0;
 
-    bool     started            = false;
+    std::atomic<bool>    started{false};
+    std::atomic<bool>    timeSynced{false};
+    std::atomic<int16_t> tzOffsetMin{480};
+
+    // loopTask-owned subsystem state (accessed only on loopTask; no mutex held during I/O)
     bool     dnsRunning         = false;
     bool     mdnsRunning        = false;
     bool     sntpStarted        = false;
-    bool     timeSynced         = false;
     bool     timeSyncNotified   = false;
 
-    // STA reconnect & backoff state
+    // STA reconnect & backoff state (guarded by mutex)
     bool     staWanted          = false;
     bool     reconnectScheduled = false;
     uint32_t backoffMs          = BACKOFF_INITIAL_MS;
@@ -93,13 +98,13 @@ struct NetManager::Impl {
     uint32_t staWaitStartMs     = 0;
     uint32_t staConnectedAtMs   = 0;
 
-    // AP fallback & recovery state
+    // AP fallback & recovery state (guarded by mutex)
     bool     apRecoveryForced   = false;
     bool     apFallbackActive   = false;
     bool     apManualOverride   = false;
     bool     apManualDesired    = false;
 
-    // Deferred actions from WiFi event callback (processed in loop() on main task)
+    // Deferred actions from WiFi event callback / async_tcp (guarded by mutex, executed on loopTask)
     bool     staEventPending    = false;
     bool     staEventConnected  = false;
     bool     mdnsNeedsStart     = false;
@@ -107,14 +112,15 @@ struct NetManager::Impl {
     bool     sntpNeedsRestart   = false;
     bool     sntpManualTrigger  = false;
 
-    // Periodic timers
+    // Periodic timers (guarded by mutex where shared with event handler)
     uint32_t lastRssiMs         = 0;
     uint32_t lastTimeCheckMs    = 0;
 
-    // Persistent SNTP server string (lwIP retains pointer)
+    // Persistent SNTP server string (lwIP retains pointer; only modified on loopTask)
     char     sntpServer[64]     = "pool.ntp.org";
 
-    // Async WiFi scan state
+    // Async WiFi scan state (guarded by mutex; radio APIs executed ONLY on loopTask outside mutex)
+    bool     scanRequested      = false;
     bool     scanInProgress     = false;
     bool     scanForcedStaMode  = false;
     uint32_t scanStartedMs      = 0;
@@ -133,30 +139,48 @@ struct NetManager::Impl {
         }
     }
 
-    void applyRadioTuningLocked() {
+    // Must be called WITHOUT holding mutex
+    static void applyRadioTuning(int8_t txPowerDbm) {
         WiFi.setSleep(false);
         esp_wifi_set_ps(WIFI_PS_NONE);
-        WiFi.setTxPower(mapTxPower(wifiCfg.txPowerDbm));
+        WiFi.setTxPower(mapTxPower(txPowerDbm));
     }
 
-    void stopDnsLocked() {
+    // Must be called on loopTask WITHOUT holding mutex
+    void stopDns() {
         if (dnsRunning) {
             dnsServer.stop();
             dnsRunning = false;
         }
     }
 
-    void startDnsLocked() {
+    // Must be called on loopTask WITHOUT holding mutex
+    void startDns(const IPAddress& apIp) {
         if (!dnsRunning) {
             dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
-            if (dnsServer.start(DNS_PORT, "*", WiFi.softAPIP())) {
+            if (dnsServer.start(DNS_PORT, "*", apIp)) {
                 dnsRunning = true;
             }
         }
     }
 
-    void startApLocked() {
-        const wifi_mode_t targetMode = staWanted ? WIFI_AP_STA : WIFI_AP;
+    // Must be called on loopTask WITHOUT holding mutex
+    void startAp() {
+        bool   wantSta      = false;
+        bool   staConn      = false;
+        int8_t txPowerDbm   = 19;
+        char   apSsid[33]   = "MYNOVA";
+        char   apPass[65]   = "";
+        {
+            LockGuard lock(mutex);
+            wantSta    = staWanted;
+            staConn    = status.staConnected;
+            txPowerDbm = wifiCfg.txPowerDbm;
+            copyStr(apSsid, sizeof(apSsid), (wifiCfg.apSsid[0] != '\0') ? wifiCfg.apSsid : "MYNOVA");
+            copyStr(apPass, sizeof(apPass), wifiCfg.apPass);
+        }
+
+        const wifi_mode_t targetMode = wantSta ? WIFI_AP_STA : WIFI_AP;
         if (WiFi.getMode() != targetMode) {
             WiFi.mode(targetMode);
         }
@@ -166,52 +190,98 @@ struct NetManager::Impl {
         const IPAddress apSub(255, 255, 255, 0);
         WiFi.softAPConfig(apIp, apGw, apSub);
 
-        const char* ssid = (wifiCfg.apSsid[0] != '\0') ? wifiCfg.apSsid : "MYNOVA";
-        const char* pass = (std::strlen(wifiCfg.apPass) >= 8) ? wifiCfg.apPass : nullptr;
-        const bool ok = WiFi.softAP(ssid, pass, 1, 0, 4);
+        // Match STA operating channel when STA is connected to prevent single-radio channel conflicts.
+        int ch = 1;
+        if (staConn) {
+            const int staCh = WiFi.channel();
+            if (staCh >= 1 && staCh <= 13) {
+                ch = staCh;
+            }
+        }
 
-        applyRadioTuningLocked();
+        const char* pass = (std::strlen(apPass) >= 8) ? apPass : nullptr;
+        const bool ok = WiFi.softAP(apSsid, pass, ch, 0, 4);
+
+        applyRadioTuning(txPowerDbm);
 
         if (ok) {
-            status.apActive = true;
-            String ipStr = WiFi.softAPIP().toString();
-            copyStr(status.apIp, sizeof(status.apIp), ipStr.c_str());
-            startDnsLocked();
-            Serial.printf("[NetManager] SoftAP started: SSID=%s IP=%s\n", ssid, status.apIp);
+            const IPAddress actualIp = WiFi.softAPIP();
+            char ipBuf[16];
+            std::snprintf(ipBuf, sizeof(ipBuf), "%u.%u.%u.%u",
+                          static_cast<unsigned>(actualIp[0]),
+                          static_cast<unsigned>(actualIp[1]),
+                          static_cast<unsigned>(actualIp[2]),
+                          static_cast<unsigned>(actualIp[3]));
+            startDns(actualIp);
+
+            {
+                LockGuard lock(mutex);
+                status.apActive = true;
+                copyStr(status.apIp, sizeof(status.apIp), ipBuf);
+                copyStr(status.apSsid, sizeof(status.apSsid), apSsid);
+            }
+            Serial.printf("[NetManager] SoftAP started: SSID=%s IP=%s ch=%d\n", apSsid, ipBuf, ch);
         } else {
             Serial.println("[NetManager] SoftAP start failed");
         }
     }
 
-    void stopApLocked() {
-        stopDnsLocked();
-        if (status.apActive || (WiFi.getMode() & WIFI_AP)) {
-            WiFi.softAPdisconnect(true);
-            status.apActive = false;
+    // Must be called on loopTask WITHOUT holding mutex
+    void stopAp() {
+        stopDns();
+
+        bool   wantSta    = false;
+        bool   apActive   = false;
+        int8_t txPowerDbm = 19;
+        {
+            LockGuard lock(mutex);
+            wantSta    = staWanted;
+            apActive   = status.apActive;
+            txPowerDbm = wifiCfg.txPowerDbm;
         }
-        apFallbackActive = false;
-        apRecoveryForced = false;
-        if (staWanted) {
+
+        if (apActive || (WiFi.getMode() & WIFI_AP)) {
+            WiFi.softAPdisconnect(true);
+        }
+
+        {
+            LockGuard lock(mutex);
+            status.apActive    = false;
+            status.apSsid[0]   = '\0';
+            apFallbackActive   = false;
+            apRecoveryForced   = false;
+        }
+
+        if (wantSta) {
             if (WiFi.getMode() != WIFI_STA) {
                 WiFi.mode(WIFI_STA);
             }
-            applyRadioTuningLocked();
+            applyRadioTuning(txPowerDbm);
             Serial.println("[NetManager] SoftAP stopped -> pure WIFI_STA");
         }
     }
 
-    void startStaLocked() {
-        if (!staWanted) return;
+    // Must be called on loopTask WITHOUT holding mutex
+    void startSta() {
+        WifiConfig cfg;
+        {
+            LockGuard lock(mutex);
+            if (!staWanted) return;
+            cfg                = wifiCfg;
+            backoffMs          = BACKOFF_INITIAL_MS;
+            reconnectScheduled = false;
+            staWaitStartMs     = millis();
+        }
 
-        const char* host = (wifiCfg.hostname[0] != '\0') ? wifiCfg.hostname : "mynova";
+        const char* host = (cfg.hostname[0] != '\0') ? cfg.hostname : "mynova";
         WiFi.setHostname(host);
 
-        if (wifiCfg.useStaticIp) {
+        if (cfg.useStaticIp) {
             IPAddress ip, gw, sn, dns;
-            if (parseIpStrict(wifiCfg.staticIp, ip) &&
-                parseIpStrict(wifiCfg.gateway, gw) &&
-                parseIpStrict(wifiCfg.subnet, sn)) {
-                if (!parseIpStrict(wifiCfg.dns, dns)) {
+            if (parseIpStrict(cfg.staticIp, ip) &&
+                parseIpStrict(cfg.gateway, gw) &&
+                parseIpStrict(cfg.subnet, sn)) {
+                if (!parseIpStrict(cfg.dns, dns)) {
                     dns = gw;
                 }
                 WiFi.config(ip, gw, sn, dns);
@@ -223,43 +293,46 @@ struct NetManager::Impl {
             WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, INADDR_NONE);
         }
 
-        backoffMs          = BACKOFF_INITIAL_MS;
-        reconnectScheduled = false;
-        staWaitStartMs     = millis();
-
-        WiFi.begin(wifiCfg.staSsid, wifiCfg.staPass);
-        applyRadioTuningLocked();
+        WiFi.begin(cfg.staSsid, cfg.staPass);
+        applyRadioTuning(cfg.txPowerDbm);
         Serial.printf("[NetManager] Connecting STA to SSID=%s (TX=%d dBm)\n",
-                      wifiCfg.staSsid, static_cast<int>(wifiCfg.txPowerDbm));
+                      cfg.staSsid, static_cast<int>(cfg.txPowerDbm));
     }
 
-    void configureSntpLocked(bool forceEnable = false) {
-        char tzBuf[24];
-        buildPosixTz(ntpCfg.tzOffsetMin, tzBuf, sizeof(tzBuf));
-        setenv("TZ", tzBuf, 1);
-        tzset();
+    // Must be called on loopTask WITHOUT holding mutex
+    void configureSntp(bool forceEnable = false) {
+        NtpConfig cfg;
+        {
+            LockGuard lock(mutex);
+            cfg = ntpCfg;
+        }
+
+        // Update atomic offset only; never call setenv("TZ")/tzset() at runtime (thread-unsafe with localtime_r).
+        tzOffsetMin.store(cfg.tzOffsetMin, std::memory_order_relaxed);
 
         if (esp_sntp_enabled()) {
             esp_sntp_stop();
         }
         sntpStarted = false;
 
-        if (!ntpCfg.enabled && !forceEnable) {
+        if (!cfg.enabled && !forceEnable) {
             return;
         }
 
         copyStr(sntpServer, sizeof(sntpServer),
-                (ntpCfg.server[0] != '\0') ? ntpCfg.server : "pool.ntp.org");
+                (cfg.server[0] != '\0') ? cfg.server : "pool.ntp.org");
 
         esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
         esp_sntp_setservername(0, sntpServer);
         esp_sntp_setservername(1, "time.cloudflare.com");
         esp_sntp_init();
         sntpStarted = true;
-        Serial.printf("[NetManager] SNTP started: server=%s TZ=%s\n", sntpServer, tzBuf);
+        Serial.printf("[NetManager] SNTP started: server=%s tzOffsetMin=%d\n",
+                      sntpServer, static_cast<int>(cfg.tzOffsetMin));
     }
 
-    void harvestScanResultsLocked(int16_t count) {
+    // Must be called on loopTask WITHOUT holding mutex
+    void harvestScanResults(int16_t count) {
         struct ScannedNet {
             String  ssid;
             int32_t rssi;
@@ -299,14 +372,22 @@ struct NetManager::Impl {
 
         // Always delete scan results from WiFi driver RAM
         WiFi.scanDelete();
-        scanInProgress = false;
 
-        if (scanForcedStaMode) {
-            scanForcedStaMode = false;
-            if (!staWanted && status.apActive) {
-                WiFi.mode(WIFI_AP);
-                applyRadioTuningLocked();
+        bool   restoreAp  = false;
+        int8_t txPowerDbm = 19;
+        {
+            LockGuard lock(mutex);
+            if (scanForcedStaMode) {
+                scanForcedStaMode = false;
+                if (!staWanted && status.apActive) {
+                    restoreAp  = true;
+                    txPowerDbm = wifiCfg.txPowerDbm;
+                }
             }
+        }
+        if (restoreAp) {
+            WiFi.mode(WIFI_AP);
+            applyRadioTuning(txPowerDbm);
         }
 
         std::sort(nets.begin(), nets.end(), [](const ScannedNet& a, const ScannedNet& b) {
@@ -327,73 +408,96 @@ struct NetManager::Impl {
             o["ch"]   = n.ch;
         }
 
-        cachedScanJson = "";
-        serializeJson(doc, cachedScanJson);
-        cachedScanMs       = millis();
-        cachedScanConsumed = false;
+        String jsonOut;
+        serializeJson(doc, jsonOut);
+
+        {
+            LockGuard lock(mutex);
+            scanInProgress     = false;
+            cachedScanJson     = std::move(jsonOut);
+            cachedScanMs       = millis();
+            cachedScanConsumed = false;
+        }
     }
 
+    // Runs on Arduino Core 3.x network_event task: MUST ONLY touch RAM under mutex (never call blocking WiFi APIs)
     void handleWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
-        LockGuard lock(mutex);
         switch (event) {
             case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
-                const bool wasConnected = status.staConnected;
-                status.staConnected = true;
-                String ipStr = WiFi.localIP().toString();
-                copyStr(status.ip, sizeof(status.ip), ipStr.c_str());
-                status.rssi = static_cast<int8_t>(WiFi.RSSI());
-                copyStr(status.ssid, sizeof(status.ssid), wifiCfg.staSsid);
+                char ipBuf[16];
+                formatIpv4(info.got_ip.ip_info.ip.addr, ipBuf, sizeof(ipBuf));
+                {
+                    LockGuard lock(mutex);
+                    const bool wasConnected = status.staConnected;
+                    status.staConnected = true;
+                    copyStr(status.ip, sizeof(status.ip), ipBuf);
+                    copyStr(status.ssid, sizeof(status.ssid), wifiCfg.staSsid);
 
-                backoffMs          = BACKOFF_INITIAL_MS;
-                reconnectScheduled = false;
-                staConnectedAtMs   = millis();
-                mdnsNeedsStart     = true;
-                mdnsNeedsStop      = false;
-                sntpNeedsRestart   = true;
+                    backoffMs          = BACKOFF_INITIAL_MS;
+                    reconnectScheduled = false;
+                    staConnectedAtMs   = millis();
+                    lastRssiMs         = 0;  // Prompt loop() to refresh RSSI immediately
+                    mdnsNeedsStart     = true;
+                    mdnsNeedsStop      = false;
+                    sntpNeedsRestart   = true;
 
-                if (!wasConnected) {
-                    staEventPending   = true;
-                    staEventConnected = true;
+                    if (!wasConnected) {
+                        staEventPending   = true;
+                        staEventConnected = true;
+                    }
                 }
-                Serial.printf("[NetManager] STA connected: IP=%s RSSI=%d dBm\n",
-                              status.ip, static_cast<int>(status.rssi));
+                Serial.printf("[NetManager] STA connected: IP=%s\n", ipBuf);
                 break;
             }
 
             case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
-                const bool wasConnected = status.staConnected;
-                status.staConnected = false;
-                copyStr(status.ip, sizeof(status.ip), "0.0.0.0");
-                status.rssi = 0;
+                bool     willRetry = false;
+                uint32_t retryInMs = 0;
+                {
+                    LockGuard lock(mutex);
+                    const bool wasConnected = status.staConnected;
+                    status.staConnected = false;
+                    copyStr(status.ip, sizeof(status.ip), "0.0.0.0");
+                    status.rssi = 0;
 
-                if (wasConnected) {
-                    mdnsNeedsStop     = true;
-                    mdnsNeedsStart    = false;
-                    staEventPending   = true;
-                    staEventConnected = false;
-                    staWaitStartMs    = millis();
+                    if (wasConnected) {
+                        mdnsNeedsStop     = true;
+                        mdnsNeedsStart    = false;
+                        staEventPending   = true;
+                        staEventConnected = false;
+                        staWaitStartMs    = millis();
+                    }
+
+                    if (staWanted) {
+                        willRetry          = true;
+                        retryInMs          = backoffMs;
+                        reconnectScheduled = true;
+                        nextReconnectMs    = millis() + backoffMs;
+                        backoffMs          = std::min(backoffMs * 2UL, BACKOFF_MAX_MS);
+                    }
                 }
-
-                if (staWanted) {
-                    reconnectScheduled = true;
-                    nextReconnectMs    = millis() + backoffMs;
+                if (willRetry) {
                     Serial.printf("[NetManager] STA disconnected (reason=%u), retry in %lu ms\n",
                                   static_cast<unsigned>(info.wifi_sta_disconnected.reason),
-                                  static_cast<unsigned long>(backoffMs));
-                    backoffMs = std::min(backoffMs * 2UL, BACKOFF_MAX_MS);
+                                  static_cast<unsigned long>(retryInMs));
                 }
                 break;
             }
 
             case ARDUINO_EVENT_WIFI_AP_START: {
+                LockGuard lock(mutex);
                 status.apActive = true;
-                String ipStr = WiFi.softAPIP().toString();
-                copyStr(status.apIp, sizeof(status.apIp), ipStr.c_str());
+                if (status.apSsid[0] == '\0') {
+                    copyStr(status.apSsid, sizeof(status.apSsid),
+                            (wifiCfg.apSsid[0] != '\0') ? wifiCfg.apSsid : "MYNOVA");
+                }
                 break;
             }
 
             case ARDUINO_EVENT_WIFI_AP_STOP: {
-                status.apActive = false;
+                LockGuard lock(mutex);
+                status.apActive  = false;
+                status.apSsid[0] = '\0';
                 break;
             }
 
@@ -402,54 +506,67 @@ struct NetManager::Impl {
         }
     }
 
-    void reconfigureNetworkLocked() {
-        staWanted = wifiCfg.staEnabled && (wifiCfg.staSsid[0] != '\0');
-        status.staEnabled = staWanted;
-        copyStr(status.ssid, sizeof(status.ssid), wifiCfg.staSsid);
+    // Must be called on loopTask WITHOUT holding mutex
+    void reconfigureNetwork() {
+        bool wantSta    = false;
+        bool wantAp     = false;
+        bool cancelScan = false;
+        {
+            LockGuard lock(mutex);
+            staWanted         = wifiCfg.staEnabled && (wifiCfg.staSsid[0] != '\0');
+            status.staEnabled = staWanted;
+            copyStr(status.ssid, sizeof(status.ssid), wifiCfg.staSsid);
 
-        // Cancel any pending scan cleanly
-        if (scanInProgress) {
-            WiFi.scanDelete();
-            scanInProgress    = false;
-            scanForcedStaMode = false;
+            if (scanInProgress) {
+                cancelScan        = true;
+                scanInProgress    = false;
+                scanForcedStaMode = false;
+            }
+            scanRequested = false;
+
+            wantSta = staWanted;
+            if (!staWanted) {
+                wantAp = true;
+            } else if (apRecoveryForced) {
+                wantAp = true;
+            } else if (apManualOverride) {
+                wantAp = apManualDesired;
+            } else if (wifiCfg.apEnabled) {
+                wantAp = true;
+            }
         }
 
-        // Determine if AP should be active right now
-        bool wantAp = false;
-        if (!staWanted) {
-            wantAp = true;
-        } else if (apRecoveryForced) {
-            wantAp = true;
-        } else if (apManualOverride) {
-            wantAp = apManualDesired;
-        } else if (wifiCfg.apEnabled) {
-            wantAp = true;
+        if (cancelScan) {
+            WiFi.scanDelete();
         }
 
         // Apply radio mode cleanly (prefer pure WIFI_STA when AP is not needed)
-        if (staWanted && wantAp) {
+        if (wantSta && wantAp) {
             WiFi.mode(WIFI_AP_STA);
-            startApLocked();
-            startStaLocked();
-        } else if (staWanted && !wantAp) {
-            stopApLocked();
+            startAp();
+            startSta();
+        } else if (wantSta && !wantAp) {
+            stopAp();
             WiFi.mode(WIFI_STA);
-            startStaLocked();
+            startSta();
         } else {
             // Pure AP mode (STA disabled or SSID empty)
-            const bool wasConnected = status.staConnected;
             WiFi.disconnect(false, false);
-            status.staConnected = false;
-            copyStr(status.ip, sizeof(status.ip), "0.0.0.0");
-            status.rssi = 0;
-            reconnectScheduled = false;
-            if (wasConnected) {
-                mdnsNeedsStop     = true;
-                staEventPending   = true;
-                staEventConnected = false;
+            {
+                LockGuard lock(mutex);
+                const bool wasConnected = status.staConnected;
+                status.staConnected = false;
+                copyStr(status.ip, sizeof(status.ip), "0.0.0.0");
+                status.rssi        = 0;
+                reconnectScheduled = false;
+                if (wasConnected) {
+                    mdnsNeedsStop     = true;
+                    staEventPending   = true;
+                    staEventConnected = false;
+                }
             }
             WiFi.mode(WIFI_AP);
-            startApLocked();
+            startAp();
         }
     }
 };
@@ -462,7 +579,7 @@ NetManager::~NetManager() {
             WiFi.removeEvent(_impl->eventId);
             _impl->eventId = 0;
         }
-        _impl->stopDnsLocked();
+        _impl->stopDns();
         if (_impl->mdnsRunning) {
             MDNS.end();
             _impl->mdnsRunning = false;
@@ -479,9 +596,12 @@ NetManager::~NetManager() {
 }
 
 bool NetManager::begin(const WifiConfig& wifiCfg, const NtpConfig& ntpCfg) {
-    LockGuard lock(_impl->mutex);
-    _impl->wifiCfg = wifiCfg;
-    _impl->ntpCfg  = ntpCfg;
+    {
+        LockGuard lock(_impl->mutex);
+        _impl->wifiCfg = wifiCfg;
+        _impl->ntpCfg  = ntpCfg;
+    }
+    _impl->tzOffsetMin.store(ntpCfg.tzOffsetMin, std::memory_order_relaxed);
 
     WiFi.persistent(false);
     WiFi.setAutoReconnect(false);
@@ -494,34 +614,47 @@ bool NetManager::begin(const WifiConfig& wifiCfg, const NtpConfig& ntpCfg) {
         });
     }
 
-    // Initialize radio to read MAC address cleanly
+    // Initialize radio to read MAC address cleanly (outside mutex)
     WiFi.mode(WIFI_STA);
-    _impl->applyRadioTuningLocked();
+    Impl::applyRadioTuning(wifiCfg.txPowerDbm);
     String mac = WiFi.macAddress();
-    copyStr(_impl->status.mac, sizeof(_impl->status.mac), mac.c_str());
+    {
+        LockGuard lock(_impl->mutex);
+        copyStr(_impl->status.mac, sizeof(_impl->status.mac), mac.c_str());
+    }
 
-    _impl->configureSntpLocked();
-    _impl->reconfigureNetworkLocked();
-    _impl->started = true;
+    _impl->configureSntp();
+    _impl->reconfigureNetwork();
+    _impl->started.store(true, std::memory_order_release);
 
+    const WifiStatus st = getStatus();
     Serial.printf("[NetManager] Ready (MAC=%s, STA=%d, AP=%d)\n",
-                  _impl->status.mac,
-                  _impl->staWanted ? 1 : 0,
-                  _impl->status.apActive ? 1 : 0);
+                  st.mac, st.staEnabled ? 1 : 0, st.apActive ? 1 : 0);
     return true;
 }
 
 void NetManager::applyWifiConfig(const WifiConfig& wifiCfg) {
-    LockGuard lock(_impl->mutex);
-    if (wifiCfg == _impl->wifiCfg && !_impl->apRecoveryForced && !_impl->apManualOverride) {
-        return;
-    }
+    WifiConfig prev;
+    bool staWantedNow = false;
+    bool staConnNow   = false;
+    bool apActiveNow  = false;
+    {
+        LockGuard lock(_impl->mutex);
+        // Return early when WiFi config is unchanged so unrelated config saves
+        // (Display/NTP/MQTT/Auth) never clear rescue/manual AP flags.
+        if (wifiCfg == _impl->wifiCfg) {
+            return;
+        }
 
-    const WifiConfig prev = _impl->wifiCfg;
-    _impl->wifiCfg = wifiCfg;
-    _impl->apRecoveryForced = false;
-    _impl->apManualOverride = false;
-    _impl->apFallbackActive = false;
+        prev                    = _impl->wifiCfg;
+        _impl->wifiCfg          = wifiCfg;
+        _impl->apRecoveryForced = false;
+        _impl->apManualOverride = false;
+        _impl->apFallbackActive = false;
+        staWantedNow            = _impl->staWanted;
+        staConnNow              = _impl->status.staConnected;
+        apActiveNow             = _impl->status.apActive;
+    }
 
     const bool staCredsChanged =
         prev.staEnabled != wifiCfg.staEnabled ||
@@ -540,145 +673,150 @@ void NetManager::applyWifiConfig(const WifiConfig& wifiCfg) {
         std::strcmp(prev.apPass, wifiCfg.apPass) != 0;
 
     if (staCredsChanged) {
-        _impl->reconfigureNetworkLocked();
+        _impl->reconfigureNetwork();
     } else {
-        _impl->applyRadioTuningLocked();
+        Impl::applyRadioTuning(wifiCfg.txPowerDbm);
         if (apChanged) {
-            if (wifiCfg.apEnabled || !_impl->staWanted) {
-                _impl->startApLocked();
+            if (wifiCfg.apEnabled || !staWantedNow) {
+                _impl->startAp();
             } else {
-                _impl->stopApLocked();
+                _impl->stopAp();
             }
         }
         // Reset auto-off countdown if user changed apAutoOffSec while connected
-        if (_impl->status.staConnected && _impl->status.apActive) {
+        if (staConnNow && apActiveNow) {
+            LockGuard lock(_impl->mutex);
             _impl->staConnectedAtMs = millis();
         }
     }
 }
 
 void NetManager::applyNtpConfig(const NtpConfig& ntpCfg) {
-    LockGuard lock(_impl->mutex);
-    if (ntpCfg == _impl->ntpCfg) return;
-    _impl->ntpCfg = ntpCfg;
-    _impl->configureSntpLocked();
+    {
+        LockGuard lock(_impl->mutex);
+        if (ntpCfg == _impl->ntpCfg) return;
+        _impl->ntpCfg = ntpCfg;
+    }
+    _impl->configureSntp();
 }
 
 void NetManager::startApRecovery() {
-    LockGuard lock(_impl->mutex);
-    _impl->apRecoveryForced = true;
-    _impl->apManualOverride = false;
-    _impl->startApLocked();
+    {
+        LockGuard lock(_impl->mutex);
+        _impl->apRecoveryForced = true;
+        _impl->apManualOverride = false;
+    }
+    _impl->startAp();
     Serial.println("[NetManager] AP rescue mode activated");
 }
 
 void NetManager::setApEnabled(bool enabled) {
-    LockGuard lock(_impl->mutex);
-    _impl->apManualOverride = true;
-    _impl->apManualDesired  = enabled;
+    bool wantSta = false;
+    {
+        LockGuard lock(_impl->mutex);
+        _impl->apManualOverride = true;
+        _impl->apManualDesired  = enabled;
+        if (enabled) {
+            _impl->apRecoveryForced = false;
+        }
+        wantSta = _impl->staWanted;
+    }
     if (enabled) {
-        _impl->apRecoveryForced = false;
-        _impl->startApLocked();
+        _impl->startAp();
     } else {
         // Never disable AP if STA isn't configured (would make device unreachable)
-        if (!_impl->staWanted) {
+        if (!wantSta) {
             Serial.println("[NetManager] Keeping AP active (no STA SSID configured)");
             return;
         }
-        _impl->stopApLocked();
+        _impl->stopAp();
     }
 }
 
 void NetManager::loop() {
-    if (!_impl->started) return;
+    if (!_impl->started.load(std::memory_order_acquire)) return;
 
     const uint32_t nowMs = millis();
-    bool fireStaCb     = false;
-    bool staCbVal      = false;
-    bool fireTimeCb    = false;
+
+    // 1. Service captive portal DNS outside mutex
+    if (_impl->dnsRunning) {
+        _impl->dnsServer.processNextRequest();
+    }
+
+    // 2. Snapshot deferred flags & timers under a brief mutex lock
+    bool     doStartScan        = false;
+    bool     doPollScan         = false;
+    uint32_t scanStartedMs      = 0;
+    bool     doMdnsStop         = false;
+    bool     doMdnsStart        = false;
+    char     mdnsHost[33]       = "mynova";
+    bool     doSntpRestart      = false;
+    bool     sntpManual         = false;
+    bool     ntpEnabled         = false;
+    bool     doReconnect        = false;
+    char     reconnSsid[33]     = "";
+    char     reconnPass[65]     = "";
+    int8_t   txPowerDbm         = 19;
+    bool     doFallbackAp       = false;
+    bool     doAutoOffAp        = false;
+    bool     doRssiRefresh      = false;
+    bool     doTimeCheck        = false;
+    bool     fireStaCb          = false;
+    bool     staCbVal           = false;
+    bool     fireTimeCb         = false;
 
     {
         LockGuard lock(_impl->mutex);
 
-        // 1. Service captive portal DNS (no-op on AsyncUDP DNSServer, kept for compatibility)
-        if (_impl->dnsRunning) {
-            _impl->dnsServer.processNextRequest();
+        txPowerDbm = _impl->wifiCfg.txPowerDbm;
+
+        if (_impl->scanRequested && !_impl->scanInProgress) {
+            _impl->scanRequested = false;
+            doStartScan          = true;
+        } else if (_impl->scanInProgress) {
+            doPollScan    = true;
+            scanStartedMs = _impl->scanStartedMs;
         }
 
-        // 2. Harvest async WiFi scan results promptly so driver RAM never leaks
-        if (_impl->scanInProgress) {
-            const int16_t n = WiFi.scanComplete();
-            if (n >= 0) {
-                _impl->harvestScanResultsLocked(n);
-            } else if (n == WIFI_SCAN_FAILED || (nowMs - _impl->scanStartedMs) >= SCAN_TIMEOUT_MS) {
-                WiFi.scanDelete();
-                _impl->scanInProgress = false;
-                if (_impl->scanForcedStaMode) {
-                    _impl->scanForcedStaMode = false;
-                    if (!_impl->staWanted && _impl->status.apActive) {
-                        WiFi.mode(WIFI_AP);
-                        _impl->applyRadioTuningLocked();
-                    }
-                }
-            }
-        }
-
-        // 3. Deferred mDNS & SNTP actions from WiFi events
         if (_impl->mdnsNeedsStop) {
             _impl->mdnsNeedsStop = false;
-            if (_impl->mdnsRunning) {
-                MDNS.end();
-                _impl->mdnsRunning = false;
-            }
+            doMdnsStop           = true;
         }
         if (_impl->mdnsNeedsStart) {
             _impl->mdnsNeedsStart = false;
-            if (_impl->mdnsRunning) {
-                MDNS.end();
-                _impl->mdnsRunning = false;
-            }
-            const char* host = (_impl->wifiCfg.hostname[0] != '\0') ? _impl->wifiCfg.hostname : "mynova";
-            if (MDNS.begin(host)) {
-                MDNS.setInstanceName("MYNOVA SmartPower");
-                MDNS.addService("http", "tcp", 80);
-                _impl->mdnsRunning = true;
-                Serial.printf("[NetManager] mDNS started: http://%s.local\n", host);
-            }
+            doMdnsStart           = true;
+            copyStr(mdnsHost, sizeof(mdnsHost),
+                    (_impl->wifiCfg.hostname[0] != '\0') ? _impl->wifiCfg.hostname : "mynova");
         }
         if (_impl->sntpNeedsRestart) {
-            _impl->sntpNeedsRestart = false;
-            const bool manual = _impl->sntpManualTrigger;
+            _impl->sntpNeedsRestart  = false;
+            doSntpRestart            = true;
+            sntpManual               = _impl->sntpManualTrigger;
             _impl->sntpManualTrigger = false;
-            if (_impl->ntpCfg.enabled || manual) {
-                if (!esp_sntp_enabled()) {
-                    _impl->configureSntpLocked(manual);
-                } else {
-                    esp_sntp_restart();
-                }
-            }
+            ntpEnabled               = _impl->ntpCfg.enabled;
         }
 
-        // 4. Deterministic exponential-backoff STA reconnect (don't disturb an active scan)
+        // Deterministic exponential-backoff STA reconnect (don't disturb an active scan)
         if (_impl->staWanted && !_impl->status.staConnected &&
-            _impl->reconnectScheduled && !_impl->scanInProgress) {
+            _impl->reconnectScheduled && !_impl->scanInProgress && !doStartScan) {
             if (static_cast<int32_t>(nowMs - _impl->nextReconnectMs) >= 0) {
                 _impl->reconnectScheduled = false;
-                _impl->applyRadioTuningLocked();
-                WiFi.begin(_impl->wifiCfg.staSsid, _impl->wifiCfg.staPass);
+                doReconnect               = true;
+                copyStr(reconnSsid, sizeof(reconnSsid), _impl->wifiCfg.staSsid);
+                copyStr(reconnPass, sizeof(reconnPass), _impl->wifiCfg.staPass);
             }
         }
 
-        // 5. Boot/disconnect AP fallback: if STA fails for >30s and AP is off, start rescue AP
+        // Boot/disconnect AP fallback: if STA fails for >30s and AP is off, start rescue AP
         if (_impl->staWanted && !_impl->status.staConnected &&
             !_impl->status.apActive && !_impl->apManualOverride) {
             if ((nowMs - _impl->staWaitStartMs) >= BOOT_AP_FALLBACK_MS) {
                 _impl->apFallbackActive = true;
-                _impl->startApLocked();
-                Serial.println("[NetManager] STA offline >30s -> fallback SoftAP started");
+                doFallbackAp            = true;
             }
         }
 
-        // 6. Auto-disable AP after STA connects -> pure WIFI_STA (stops radio time-slicing!)
+        // Auto-disable AP after STA connects -> pure WIFI_STA (stops radio time-slicing!)
         if (_impl->staWanted && _impl->status.staConnected &&
             _impl->status.apActive && !_impl->apRecoveryForced && !_impl->apManualOverride) {
             uint32_t offDelayMs = 0;
@@ -688,39 +826,164 @@ void NetManager::loop() {
                 offDelayMs = FALLBACK_AP_OFF_MS;
             }
             if (offDelayMs > 0 && (nowMs - _impl->staConnectedAtMs) >= offDelayMs) {
-                _impl->stopApLocked();
+                doAutoOffAp = true;
             }
         }
 
-        // 7. Periodic RSSI refresh
-        if (_impl->status.staConnected && (nowMs - _impl->lastRssiMs) >= RSSI_REFRESH_MS) {
-            _impl->lastRssiMs = nowMs;
-            _impl->status.rssi = static_cast<int8_t>(WiFi.RSSI());
+        // Periodic RSSI refresh
+        if (_impl->status.staConnected &&
+            (_impl->lastRssiMs == 0 || (nowMs - _impl->lastRssiMs) >= RSSI_REFRESH_MS)) {
+            _impl->lastRssiMs = nowMs ? nowMs : 1UL;
+            doRssiRefresh     = true;
         }
 
-        // 8. Non-blocking SNTP sync check (>= 2024-01-01)
-        if ((nowMs - _impl->lastTimeCheckMs) >= TIME_CHECK_MS) {
-            _impl->lastTimeCheckMs = nowMs;
-            time_t nowSec = 0;
-            time(&nowSec);
-            if (nowSec >= VALID_EPOCH_2024) {
-                _impl->timeSynced = true;
-                if (!_impl->timeSyncNotified) {
-                    _impl->timeSyncNotified = true;
-                    fireTimeCb = true;
-                }
-            }
+        // Non-blocking SNTP sync check (>= 2024-01-01)
+        if (_impl->lastTimeCheckMs == 0 || (nowMs - _impl->lastTimeCheckMs) >= TIME_CHECK_MS) {
+            _impl->lastTimeCheckMs = nowMs ? nowMs : 1UL;
+            doTimeCheck            = true;
         }
 
-        // 9. Capture deferred STA state change callback
+        // Capture deferred STA state change callback
         if (_impl->staEventPending) {
             _impl->staEventPending = false;
-            fireStaCb = true;
-            staCbVal  = _impl->staEventConnected;
+            fireStaCb              = true;
+            staCbVal               = _impl->staEventConnected;
         }
     }
 
-    // Invoke user callbacks outside mutex
+    // 3. Execute deferred WiFi scan start/poll OUTSIDE mutex (never blocks network_event task)
+    if (doStartScan) {
+        bool forcedSta = false;
+        if (WiFi.getMode() == WIFI_AP) {
+            WiFi.mode(WIFI_AP_STA);
+            Impl::applyRadioTuning(txPowerDbm);
+            forcedSta = true;
+        }
+        const int16_t res = WiFi.scanNetworks(true, false);
+        if (res == WIFI_SCAN_RUNNING) {
+            LockGuard lock(_impl->mutex);
+            _impl->scanInProgress    = true;
+            _impl->scanForcedStaMode = forcedSta;
+            _impl->scanStartedMs     = nowMs;
+        } else if (res >= 0) {
+            {
+                LockGuard lock(_impl->mutex);
+                _impl->scanForcedStaMode = forcedSta;
+            }
+            _impl->harvestScanResults(res);
+        } else {
+            WiFi.scanDelete();
+            bool restoreAp = false;
+            {
+                LockGuard lock(_impl->mutex);
+                _impl->scanInProgress    = false;
+                _impl->scanForcedStaMode = false;
+                if (forcedSta && !_impl->staWanted && _impl->status.apActive) {
+                    restoreAp = true;
+                }
+                if (_impl->cachedScanJson.isEmpty()) {
+                    _impl->cachedScanJson = "{\"scanning\":false,\"networks\":[]}";
+                }
+                _impl->cachedScanMs       = nowMs;
+                _impl->cachedScanConsumed = false;
+            }
+            if (restoreAp) {
+                WiFi.mode(WIFI_AP);
+                Impl::applyRadioTuning(txPowerDbm);
+            }
+        }
+    } else if (doPollScan) {
+        const int16_t n = WiFi.scanComplete();
+        if (n >= 0) {
+            _impl->harvestScanResults(n);
+        } else if (n == WIFI_SCAN_FAILED || (nowMs - scanStartedMs) >= SCAN_TIMEOUT_MS) {
+            WiFi.scanDelete();
+            bool restoreAp = false;
+            {
+                LockGuard lock(_impl->mutex);
+                _impl->scanInProgress = false;
+                if (_impl->scanForcedStaMode) {
+                    _impl->scanForcedStaMode = false;
+                    if (!_impl->staWanted && _impl->status.apActive) {
+                        restoreAp = true;
+                    }
+                }
+                if (_impl->cachedScanJson.isEmpty()) {
+                    _impl->cachedScanJson = "{\"scanning\":false,\"networks\":[]}";
+                }
+                _impl->cachedScanMs       = nowMs;
+                _impl->cachedScanConsumed = false;
+            }
+            if (restoreAp) {
+                WiFi.mode(WIFI_AP);
+                Impl::applyRadioTuning(txPowerDbm);
+            }
+        }
+    }
+
+    // 4. Deferred mDNS & SNTP actions OUTSIDE mutex
+    if (doMdnsStop && _impl->mdnsRunning) {
+        MDNS.end();
+        _impl->mdnsRunning = false;
+    }
+    if (doMdnsStart) {
+        if (_impl->mdnsRunning) {
+            MDNS.end();
+            _impl->mdnsRunning = false;
+        }
+        if (MDNS.begin(mdnsHost)) {
+            MDNS.setInstanceName("MYNOVA SmartPower");
+            MDNS.addService("http", "tcp", 80);
+            _impl->mdnsRunning = true;
+            Serial.printf("[NetManager] mDNS started: http://%s.local\n", mdnsHost);
+        }
+    }
+    if (doSntpRestart && (ntpEnabled || sntpManual)) {
+        if (!esp_sntp_enabled()) {
+            _impl->configureSntp(sntpManual);
+        } else {
+            esp_sntp_restart();
+        }
+    }
+
+    // 5. STA reconnect OUTSIDE mutex
+    if (doReconnect) {
+        Impl::applyRadioTuning(txPowerDbm);
+        WiFi.begin(reconnSsid, reconnPass);
+    }
+
+    // 6. Fallback SoftAP & Auto-off AP OUTSIDE mutex
+    if (doFallbackAp) {
+        _impl->startAp();
+        Serial.println("[NetManager] STA offline >30s -> fallback SoftAP started");
+    }
+    if (doAutoOffAp) {
+        _impl->stopAp();
+    }
+
+    // 7. RSSI refresh OUTSIDE mutex, commit under lock
+    if (doRssiRefresh) {
+        const int8_t rssi = static_cast<int8_t>(WiFi.RSSI());
+        LockGuard lock(_impl->mutex);
+        if (_impl->status.staConnected) {
+            _impl->status.rssi = rssi;
+        }
+    }
+
+    // 8. SNTP sync check
+    if (doTimeCheck) {
+        time_t nowSec = 0;
+        time(&nowSec);
+        if (nowSec >= VALID_EPOCH_2024) {
+            _impl->timeSynced.store(true, std::memory_order_release);
+            if (!_impl->timeSyncNotified) {
+                _impl->timeSyncNotified = true;
+                fireTimeCb              = true;
+            }
+        }
+    }
+
+    // 9. Invoke user callbacks OUTSIDE mutex
     if (fireStaCb && onStaStateChange) {
         onStaStateChange(staCbVal);
     }
@@ -735,8 +998,11 @@ WifiStatus NetManager::getStatus() const {
 }
 
 bool NetManager::isTimeSynced() const {
-    LockGuard lock(_impl->mutex);
-    return _impl->timeSynced;
+    return _impl->timeSynced.load(std::memory_order_acquire);
+}
+
+int16_t NetManager::getTzOffsetMin() const {
+    return _impl->tzOffsetMin.load(std::memory_order_relaxed);
 }
 
 void NetManager::triggerTimeSync() {
@@ -758,7 +1024,7 @@ void NetManager::getFormattedTime(char* buf, size_t len) const {
         return;
     }
     struct tm tmBuf {};
-    if (!localtime_r(&nowSec, &tmBuf)) {
+    if (!getLocalTm(nowSec, getTzOffsetMin(), &tmBuf)) {
         return;
     }
     std::snprintf(buf, len, "%04d-%02d-%02d %02d:%02d:%02d",
@@ -771,23 +1037,13 @@ void NetManager::getFormattedTime(char* buf, size_t len) const {
 }
 
 String NetManager::scanNetworksJson() {
+    // Runs on async_tcp: NEVER call WiFi.mode()/WiFi.scanNetworks() here.
+    // Defer radio scan execution to loopTask via scanRequested flag.
     LockGuard lock(_impl->mutex);
     const uint32_t nowMs = millis();
 
-    // Check if an in-progress async scan has finished
-    if (_impl->scanInProgress) {
-        const int16_t n = WiFi.scanComplete();
-        if (n >= 0) {
-            _impl->harvestScanResultsLocked(n);
-            _impl->cachedScanConsumed = true;
-            return _impl->cachedScanJson;
-        }
-        if (n == WIFI_SCAN_RUNNING) {
-            return "{\"scanning\":true,\"networks\":[]}";
-        }
-        // Scan failed
-        WiFi.scanDelete();
-        _impl->scanInProgress = false;
+    if (_impl->scanInProgress || _impl->scanRequested) {
+        return "{\"scanning\":true,\"networks\":[]}";
     }
 
     // If loop() harvested a fresh scan result not yet returned to caller, return it now
@@ -797,30 +1053,9 @@ String NetManager::scanNetworksJson() {
         return _impl->cachedScanJson;
     }
 
-    // Start a fresh non-blocking async scan
-    if (WiFi.getMode() == WIFI_AP) {
-        WiFi.mode(WIFI_AP_STA);
-        _impl->applyRadioTuningLocked();
-        _impl->scanForcedStaMode = true;
-    }
-
-    const int16_t res = WiFi.scanNetworks(true, false);
-    if (res == WIFI_SCAN_RUNNING) {
-        _impl->scanInProgress = true;
-        _impl->scanStartedMs  = nowMs;
-        return "{\"scanning\":true,\"networks\":[]}";
-    }
-    if (res >= 0) {
-        _impl->harvestScanResultsLocked(res);
-        _impl->cachedScanConsumed = true;
-        return _impl->cachedScanJson;
-    }
-
-    // Fallback: return last cached results if available, otherwise empty list
-    if (!_impl->cachedScanJson.isEmpty()) {
-        return _impl->cachedScanJson;
-    }
-    return "{\"scanning\":false,\"networks\":[]}";
+    // Queue a fresh non-blocking async scan on loopTask
+    _impl->scanRequested = true;
+    return "{\"scanning\":true,\"networks\":[]}";
 }
 
 }  // namespace mynova

@@ -2,7 +2,6 @@
 
 #include <Arduino.h>
 #include <U8g2lib.h>
-#include <WiFi.h>
 #include <Wire.h>
 #include <algorithm>
 #include <cmath>
@@ -124,7 +123,7 @@ uint8_t brightnessToContrast(uint8_t pct) {
     return static_cast<uint8_t>(val < 1 ? 1 : (val > 255 ? 255 : val));
 }
 
-bool isNightModeActive(const DisplayConfig& cfg, bool timeSynced) {
+bool isNightModeActive(const DisplayConfig& cfg, bool timeSynced, int16_t tzOffsetMin) {
     if (!cfg.nightMode || !timeSynced) {
         return false;
     }
@@ -133,7 +132,7 @@ bool isNightModeActive(const DisplayConfig& cfg, bool timeSynced) {
         return false;
     }
     struct tm tmBuf {};
-    if (!localtime_r(&now, &tmBuf)) {
+    if (!getLocalTm(now, tzOffsetMin, &tmBuf)) {
         return false;
     }
     const uint8_t hour  = static_cast<uint8_t>(tmBuf.tm_hour % 24);
@@ -225,6 +224,7 @@ struct DisplayUI::Impl {
     bool          acAutoOn     = false;
     bool          staEnabled   = false;
     uint8_t       fanTargetPct = 0;
+    int16_t       tzOffsetMin  = 480;
 
     // Power FSM & anti-burn-in state
     uint32_t lastActivityMs   = 0;
@@ -431,7 +431,7 @@ struct DisplayUI::Impl {
     // FSM Transition & Contrast Ramping
     // ------------------------------------------------------------------------
     bool updatePowerFsmLocked(uint32_t nowMs, float dt, bool powerOn, bool timeSynced) {
-        nightActive = isNightModeActive(cfg, timeSynced);
+        nightActive = isNightModeActive(cfg, timeSynced, tzOffsetMin);
 
         if (status.state == DisplayState::SLEEP || !status.screenOn) {
             return false;
@@ -992,13 +992,12 @@ struct DisplayUI::Impl {
         }
         u8g2.drawStr(baseX + 2, 34 + oy, row2);
 
-        // Row 3: AP status/SSID + MQTT/HA status
+        // Row 3: AP status/SSID + MQTT/HA status (uses pre-populated WifiStatus::apSsid, zero heap alloc)
         u8g2.setFont(u8g2_font_5x7_tf);
         char apBuf[28];
         if (wifi.apActive) {
-            String apSsid = WiFi.softAPSSID();
-            if (apSsid.length() > 0) {
-                std::snprintf(apBuf, sizeof(apBuf), "AP:%.11s", apSsid.c_str());
+            if (wifi.apSsid[0] != '\0') {
+                std::snprintf(apBuf, sizeof(apBuf), "AP:%.11s", wifi.apSsid);
             } else {
                 copyStr(apBuf, sizeof(apBuf), "AP:ON");
             }
@@ -1340,6 +1339,11 @@ void DisplayUI::setFanTargetPct(uint8_t pct) {
         _impl->fanTargetPct = pct;
         _impl->dirty        = true;
     }
+}
+
+void DisplayUI::setTzOffsetMin(int16_t tzOffsetMin) {
+    RecursiveLock lock(_impl->mutex);
+    _impl->tzOffsetMin = tzOffsetMin;
 }
 
 void DisplayUI::setBrightness(uint8_t pct) {

@@ -13,6 +13,7 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <mqtt_client.h>
+#include <new>
 #include <vector>
 
 namespace mynova {
@@ -22,6 +23,7 @@ namespace {
 constexpr uint8_t  TOTAL_DISCOVERY_ENTITIES = 28;
 constexpr uint8_t  DISCOVERY_BATCH_SIZE     = 3;
 constexpr uint32_t DISCOVERY_PACE_MS        = 60UL;
+constexpr uint32_t STATE_RETRY_BACKOFF_MS   = 1000UL;
 constexpr size_t   MAX_PENDING_CMDS         = 16;
 
 struct LockGuard {
@@ -78,6 +80,29 @@ void feedWatchdogIfSubscribed() {
     }
 }
 
+struct MqttCleanupCtx {
+    esp_mqtt_client_handle_t client       = nullptr;
+    bool                     wasConnected = false;
+    char                     availTopic[96] = "";
+};
+
+// Detached short-lived cleanup task so esp_mqtt_client_stop() waiting on a blocked
+// getaddrinfo()/connect() can never stall loopTask and trip the 15s TWDT.
+void mqttCleanupTaskFunc(void* arg) {
+    auto* ctx = static_cast<MqttCleanupCtx*>(arg);
+    if (ctx && ctx->client) {
+        if (ctx->wasConnected && ctx->availTopic[0] != '\0') {
+            esp_mqtt_client_enqueue(ctx->client, ctx->availTopic, "offline", 7, 1, 1, true);
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        esp_mqtt_client_stop(ctx->client);
+        esp_mqtt_client_destroy(ctx->client);
+        Serial.println("[MqttHa] Retired client cleaned up asynchronously");
+    }
+    delete ctx;
+    vTaskDelete(nullptr);
+}
+
 }  // namespace
 
 struct MqttHa::Impl {
@@ -97,6 +122,8 @@ struct MqttHa::Impl {
     bool     clientStarted      = false;
     bool     staConnected       = false;
     bool     configDirty        = false;
+    bool     startPending       = false;
+    bool     reconnectPending   = false;
 
     // Discovery state machine (paced incremental publishing for weak WiFi)
     bool     discoveryPending   = false;
@@ -107,6 +134,7 @@ struct MqttHa::Impl {
 
     // Periodic state publish tracking
     uint32_t lastStatePubMs     = 0;
+    uint32_t lastStateFailMs    = 0;
     bool     immediatePubNeeded = false;
 
     // Cached NVS settings not carried in PsuTelemetry/DisplayStatus
@@ -171,11 +199,13 @@ struct MqttHa::Impl {
                 bool doDiscovery = false;
                 {
                     LockGuard lock(mutex);
+                    if (ev->client != client) return;
                     status.connected   = true;
                     doDiscovery        = cfg.haDiscovery;
                     discoveryPending   = doDiscovery;
                     discoveryIndex     = 0;
                     immediatePubNeeded = true;
+                    lastStateFailMs    = 0;
                     copyStr(avail, sizeof(avail), availTopic);
                     copyStr(wild, sizeof(wild), cmdWildcard);
                     copyStr(birth, sizeof(birth), haBirthTopic);
@@ -193,6 +223,7 @@ struct MqttHa::Impl {
 
             case MQTT_EVENT_DISCONNECTED: {
                 LockGuard lock(mutex);
+                if (ev->client != client) return;
                 status.connected = false;
                 Serial.println("[MqttHa] Disconnected from broker");
                 break;
@@ -218,6 +249,7 @@ struct MqttHa::Impl {
                 dataBuf[dLen] = '\0';
 
                 LockGuard lock(mutex);
+                if (ev->client != client) return;
                 // Home Assistant birth message -> re-publish all discovery configs + state
                 if (std::strcmp(topicBuf, haBirthTopic) == 0) {
                     if (strcasecmp(dataBuf, "online") == 0) {
@@ -258,35 +290,51 @@ struct MqttHa::Impl {
         }
     }
 
-    void stopClient() {
+    void stopClient(bool synchronous = false) {
         esp_mqtt_client_handle_t oldClient = nullptr;
         bool wasConnected = false;
         char avail[96];
         {
             LockGuard lock(mutex);
-            oldClient       = client;
-            wasConnected    = status.connected;
-            client          = nullptr;
-            clientStarted   = false;
+            oldClient        = client;
+            wasConnected     = status.connected;
+            client           = nullptr;
+            clientStarted    = false;
             status.connected = false;
             discoveryPending = false;
             discoveryIndex   = 0;
+            lastStateFailMs  = 0;
             copyStr(avail, sizeof(avail), availTopic);
         }
 
-        if (oldClient) {
-            if (wasConnected) {
-                // Non-blocking enqueue avoids stalling loopTask on half-open TCP links;
-                // broker LWT also guarantees "offline" if the TCP link is already dead.
-                esp_mqtt_client_enqueue(oldClient, avail, "offline", 7, 1, 1, true);
-                vTaskDelay(pdMS_TO_TICKS(50));
-            }
-            feedWatchdogIfSubscribed();
-            esp_mqtt_client_stop(oldClient);
-            feedWatchdogIfSubscribed();
-            esp_mqtt_client_destroy(oldClient);
-            Serial.println("[MqttHa] Client stopped");
+        if (!oldClient) {
+            return;
         }
+
+        if (!synchronous) {
+            auto* ctx = new (std::nothrow) MqttCleanupCtx();
+            if (ctx) {
+                ctx->client       = oldClient;
+                ctx->wasConnected = wasConnected;
+                copyStr(ctx->availTopic, sizeof(ctx->availTopic), avail);
+                if (xTaskCreate(mqttCleanupTaskFunc, "MqttCleanup", 3072, ctx, 1, nullptr) == pdPASS) {
+                    Serial.println("[MqttHa] Scheduled async client teardown");
+                    return;
+                }
+                delete ctx;
+            }
+        }
+
+        // Synchronous fallback (destructor or task-creation OOM)
+        if (wasConnected) {
+            esp_mqtt_client_enqueue(oldClient, avail, "offline", 7, 1, 1, true);
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        feedWatchdogIfSubscribed();
+        esp_mqtt_client_stop(oldClient);
+        feedWatchdogIfSubscribed();
+        esp_mqtt_client_destroy(oldClient);
+        Serial.println("[MqttHa] Client stopped");
     }
 
     void startClientIfReady() {
@@ -680,16 +728,30 @@ struct MqttHa::Impl {
         doc["fault"]      = hasFault ? "ON" : "OFF";
         doc["fault_text"] = hasFault ? telem.faultText : "OK";
 
-        String payload;
-        serializeJson(doc, payload);
-
-        const int res = esp_mqtt_client_enqueue(handle, statT, payload.c_str(),
-                                                static_cast<int>(payload.length()), 1, 1, true);
+        // Serialize into fixed stack buffer to avoid heap String reallocations on hot path.
+        // Use QoS 0 (retain=1) for periodic telemetry so stale snapshots cannot starve discovery/commands.
+        char payloadBuf[768];
+        const size_t n = serializeJson(doc, payloadBuf, sizeof(payloadBuf));
+        int res = -1;
+        if (n > 0 && n < sizeof(payloadBuf)) {
+            res = esp_mqtt_client_enqueue(handle, statT, payloadBuf, static_cast<int>(n), 0, 1, true);
+        } else {
+            String payload;
+            serializeJson(doc, payload);
+            res = esp_mqtt_client_enqueue(handle, statT, payload.c_str(),
+                                          static_cast<int>(payload.length()), 0, 1, true);
+        }
         if (res >= 0) {
             LockGuard lock(mutex);
             ++status.publishCount;
-            lastStatePubMs = millis();
+            lastStatePubMs  = millis();
+            lastStateFailMs = 0;
             return true;
+        }
+        {
+            LockGuard lock(mutex);
+            const uint32_t nowMs = millis();
+            lastStateFailMs = nowMs ? nowMs : 1UL;
         }
         return false;
     }
@@ -699,7 +761,7 @@ MqttHa::MqttHa() : _impl(new Impl()) {}
 
 MqttHa::~MqttHa() {
     if (_impl) {
-        _impl->stopClient();
+        _impl->stopClient(true);
         delete _impl;
         _impl = nullptr;
     }
@@ -743,9 +805,18 @@ void MqttHa::onNetworkStateChange(bool staConnected) {
     LockGuard lock(_impl->mutex);
     if (_impl->staConnected != staConnected) {
         _impl->staConnected = staConnected;
-        _impl->configDirty  = true;
         if (!staConnected) {
-            _impl->status.connected = false;
+            // Do NOT destroy/recreate esp_mqtt_client on transient WiFi drops;
+            // let its own task handle disconnect/reconnect without stalling loopTask.
+            _impl->status.connected  = false;
+            _impl->discoveryPending  = false;
+            _impl->reconnectPending  = false;
+        } else if (_impl->cfg.enabled && _impl->cfg.host[0] != '\0') {
+            if (_impl->client == nullptr) {
+                _impl->startPending = true;
+            } else {
+                _impl->reconnectPending = true;
+            }
         }
     }
 }
@@ -754,22 +825,38 @@ void MqttHa::loop(const PsuTelemetry& telem,
                   const DisplayStatus& disp,
                   const WifiStatus& wifi,
                   uint32_t countdownSec) {
-    // 1. Apply deferred start/stop/reconfig safely on main loop task
-    bool needRestart = false;
-    bool shouldRun   = false;
+    // 1. Apply deferred start/stop/reconfig/reconnect safely on main loop task
+    bool needRestart   = false;
+    bool shouldRun     = false;
+    bool needStart     = false;
+    esp_mqtt_client_handle_t reconnHandle = nullptr;
     {
         LockGuard lock(_impl->mutex);
         if (_impl->configDirty) {
-            _impl->configDirty = false;
-            needRestart = true;
-            shouldRun   = _impl->cfg.enabled && (_impl->cfg.host[0] != '\0') && _impl->staConnected;
+            _impl->configDirty      = false;
+            _impl->startPending     = false;
+            _impl->reconnectPending = false;
+            needRestart             = true;
+            shouldRun               = _impl->cfg.enabled && (_impl->cfg.host[0] != '\0') && _impl->staConnected;
+        } else if (_impl->startPending) {
+            _impl->startPending = false;
+            needStart           = _impl->cfg.enabled && (_impl->cfg.host[0] != '\0') && _impl->staConnected;
+        } else if (_impl->reconnectPending) {
+            _impl->reconnectPending = false;
+            if (_impl->client && !_impl->status.connected && _impl->staConnected) {
+                reconnHandle = _impl->client;
+            }
         }
     }
     if (needRestart) {
-        _impl->stopClient();
+        _impl->stopClient(false);
         if (shouldRun) {
             _impl->startClientIfReady();
         }
+    } else if (needStart) {
+        _impl->startClientIfReady();
+    } else if (reconnHandle) {
+        esp_mqtt_client_reconnect(reconnHandle);
     }
 
     // 2. Drain and dispatch queued incoming MQTT commands on main loop task
@@ -847,6 +934,7 @@ void MqttHa::loop(const PsuTelemetry& telem,
     bool immNeeded    = false;
     uint32_t intervalMs = 5000UL;
     uint32_t lastPubMs  = 0;
+    uint32_t lastFailMs = 0;
     uint32_t lastDiscMs = 0;
     {
         LockGuard lock(_impl->mutex);
@@ -867,6 +955,7 @@ void MqttHa::loop(const PsuTelemetry& telem,
         immNeeded   = _impl->immediatePubNeeded;
         intervalMs  = static_cast<uint32_t>(std::max<uint16_t>(1, _impl->cfg.publishIntervalSec)) * 1000UL;
         lastPubMs   = _impl->lastStatePubMs;
+        lastFailMs  = _impl->lastStateFailMs;
         lastDiscMs  = _impl->lastDiscoveryMs;
     }
 
@@ -912,8 +1001,9 @@ void MqttHa::loop(const PsuTelemetry& telem,
         }
     }
 
-    // 5. Periodic or immediate compact JSON state publication
-    if (immNeeded || (nowMs - lastPubMs) >= intervalMs) {
+    // 5. Periodic or immediate compact JSON state publication (rate-limited backoff on outbox full)
+    const bool backoffReady = (lastFailMs == 0) || (nowMs - lastFailMs) >= STATE_RETRY_BACKOFF_MS;
+    if (backoffReady && (immNeeded || (nowMs - lastPubMs) >= intervalMs)) {
         if (_impl->publishState(telem, disp, wifi, countdownSec)) {
             LockGuard lock(_impl->mutex);
             _impl->immediatePubNeeded = false;

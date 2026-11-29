@@ -9,6 +9,9 @@ namespace mynova {
 
 namespace {
 
+constexpr uint8_t  POWER_OFF_DEBOUNCE_POLLS = 3;
+constexpr uint32_t COUNTDOWN_GRACE_MS       = 5000UL;
+
 struct LockGuard {
     SemaphoreHandle_t m;
     explicit LockGuard(SemaphoreHandle_t mtx) : m(mtx) {
@@ -47,12 +50,15 @@ void Scheduler::begin(PowerActionCallback powerCb, TasksChangedCallback changedC
 void Scheduler::setCountdown(uint32_t seconds) {
     LockGuard lock(_mutex);
     if (seconds == 0) {
-        _countdownActive = false;
-        _countdownRemSec = 0;
+        _countdownActive  = false;
+        _countdownRemSec  = 0;
+        _countdownSetAtMs = 0;
         Serial.println("[Scheduler] Countdown cancelled");
     } else {
-        _countdownActive = true;
-        _countdownRemSec = seconds;
+        _countdownActive  = true;
+        _countdownRemSec  = seconds;
+        _countdownSetAtMs = millis();
+        _powerOffStreak   = 0;
         Serial.printf("[Scheduler] Countdown set: %lu s\n", static_cast<unsigned long>(seconds));
     }
 }
@@ -75,11 +81,18 @@ void Scheduler::loadTasks(const std::vector<PeriodTask>& periodTasks,
                           const std::vector<CondTask>& condTasks) {
     LockGuard lock(_mutex);
     _periodTasks = periodTasks;
-    _condTasks   = condTasks;
+    if (_periodTasks.size() > MAX_PERIOD_TASKS) {
+        _periodTasks.resize(MAX_PERIOD_TASKS);
+    }
+    _condTasks = condTasks;
+    if (_condTasks.size() > MAX_COND_TASKS) {
+        _condTasks.resize(MAX_COND_TASKS);
+    }
 
     uint32_t maxId = 0;
     for (auto& t : _periodTasks) {
         if (t.id > maxId) maxId = t.id;
+        t.started = false;
         // Defensive guard against legacy invalid WEEKLY tasks with weekDays == 0
         if (t.repeatType == RepeatType::WEEKLY && (t.weekDays & 0x7F) == 0) {
             t.enabled = false;
@@ -124,6 +137,10 @@ uint32_t Scheduler::addPeriodTask(TimeTaskType type,
     TasksChangedCallback cb;
     {
         LockGuard lock(_mutex);
+        if (_periodTasks.size() >= MAX_PERIOD_TASKS) {
+            Serial.println("[Scheduler] Rejected period task: limit reached");
+            return 0;
+        }
         id = nextTaskIdLocked();
         PeriodTask t;
         t.id          = id;
@@ -135,6 +152,7 @@ uint32_t Scheduler::addPeriodTask(TimeTaskType type,
         t.repeatType  = repeatType;
         t.weekDays    = static_cast<uint8_t>(weekDays & 0x7F);
         t.enabled     = enabled;
+        t.started     = false;
         _periodTasks.push_back(t);
         cb = _changedCb;
     }
@@ -170,6 +188,7 @@ bool Scheduler::togglePeriodTask(uint32_t id, bool enabled) {
                     return false;
                 }
                 t.enabled = enabled;
+                t.started = false;
                 updated = true;
                 cb = _changedCb;
                 break;
@@ -190,6 +209,10 @@ uint32_t Scheduler::addCondTask(CondSource source, CondMetric metric, CompareOp 
     TasksChangedCallback cb;
     {
         LockGuard lock(_mutex);
+        if (_condTasks.size() >= MAX_COND_TASKS) {
+            Serial.println("[Scheduler] Rejected cond task: limit reached");
+            return 0;
+        }
         id = nextTaskIdLocked();
         CondTask t;
         t.id            = id;
@@ -265,7 +288,7 @@ float Scheduler::extractMetricValue(const PsuTelemetry& telem,
     return (metric == CondMetric::CURRENT) ? telem.iout : telem.wout;
 }
 
-void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced) {
+void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffsetMin) {
     bool triggerPowerOn  = false;
     bool triggerPowerOff = false;
     bool tasksModified   = false;
@@ -280,17 +303,29 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced) {
         powerCb   = _powerCb;
         changedCb = _changedCb;
 
+        // Require >= 3 consecutive powerOn==false/offline polls before treating rail as off,
+        // so a single transient 1 Hz I2C glitch cannot wipe countdown or conditional timers.
+        if (telem.online && telem.powerOn) {
+            _powerOffStreak = 0;
+        } else if (_powerOffStreak < POWER_OFF_DEBOUNCE_POLLS) {
+            ++_powerOffStreak;
+        }
+        const bool confirmedPowerOff = (_powerOffStreak >= POWER_OFF_DEBOUNCE_POLLS);
+
         // 1. Countdown shutdown timer (offline — does not depend on NTP)
         if (_countdownActive) {
-            if (!telem.powerOn) {
-                // Already powered off
-                _countdownActive = false;
-                _countdownRemSec = 0;
-            } else if (_countdownRemSec > 0) {
+            const bool inGrace = (nowMs - _countdownSetAtMs) < COUNTDOWN_GRACE_MS;
+            if (!telem.powerOn && confirmedPowerOff && !inGrace) {
+                // Confirmed powered off
+                _countdownActive  = false;
+                _countdownRemSec  = 0;
+                _countdownSetAtMs = 0;
+            } else if (telem.powerOn && _countdownRemSec > 0) {
                 --_countdownRemSec;
                 if (_countdownRemSec == 0) {
-                    _countdownActive = false;
-                    triggerPowerOff = true;
+                    _countdownActive  = false;
+                    _countdownSetAtMs = 0;
+                    triggerPowerOff   = true;
                     Serial.println("[Scheduler] Countdown expired -> power OFF");
                 }
             }
@@ -298,8 +333,14 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced) {
 
         // 2. Conditional auto-off tasks (offline — runs without waiting for NTP)
         for (auto& task : _condTasks) {
-            if (!task.enabled || !telem.online || !telem.powerOn) {
+            if (!task.enabled) {
                 task.activeSinceMs = 0;
+                continue;
+            }
+            if (!telem.online || !telem.powerOn) {
+                if (confirmedPowerOff) {
+                    task.activeSinceMs = 0;
+                }
                 continue;
             }
 
@@ -331,10 +372,9 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced) {
             time_t nowSec = 0;
             time(&nowSec);
             struct tm tmNow {};
-            localtime_r(&nowSec, &tmNow);
-
-            if (tmNow.tm_year + 1900 >= 2023) {
-                const int64_t currentMinute = static_cast<int64_t>(nowSec / 60);
+            if (getLocalTm(nowSec, tzOffsetMin, &tmNow) && (tmNow.tm_year + 1900 >= 2023)) {
+                const int64_t currentMinute =
+                    static_cast<int64_t>((nowSec + static_cast<time_t>(tzOffsetMin) * 60) / 60);
                 if (currentMinute != _lastEvalMinute) {
                     _lastEvalMinute = currentMinute;
 
@@ -376,10 +416,16 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced) {
 
                             if (matchStart && weekdayMatches(task.repeatType, task.weekDays, tmNow.tm_wday)) {
                                 triggerPowerOn = true;
+                                task.started   = true;
                                 Serial.printf("[Scheduler] Period #%lu start -> power ON\n",
                                               static_cast<unsigned long>(task.id));
                             }
                             if (matchEnd) {
+                                // Gate ONCE PERIOD end on runtime started flag so a task created
+                                // before its start window doesn't trigger end & disable itself early.
+                                if (task.repeatType == RepeatType::ONCE && !task.started) {
+                                    continue;
+                                }
                                 const int endWday = spansMidnight ? ((tmNow.tm_wday + 6) % 7) : tmNow.tm_wday;
                                 if (weekdayMatches(task.repeatType, task.weekDays, endWday)) {
                                     triggerPowerOff = true;
@@ -387,6 +433,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced) {
                                                   static_cast<unsigned long>(task.id));
                                     if (task.repeatType == RepeatType::ONCE) {
                                         task.enabled = false;
+                                        task.started = false;
                                         tasksModified = true;
                                     }
                                 }

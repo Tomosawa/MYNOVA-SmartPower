@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 
 #ifndef MYNOVA_FW_VERSION
 #define MYNOVA_FW_VERSION "2.0.0"
@@ -24,6 +25,14 @@ inline void copyStr(char* dst, size_t dstSize, const char* src) {
     if (len >= dstSize) len = dstSize - 1;
     std::memcpy(dst, src, len);
     dst[len] = '\0';
+}
+
+// Thread-safe UTC-to-local calendar conversion using fixed minute offset.
+// Avoids runtime setenv("TZ") / tzset() races with concurrent localtime_r().
+inline bool getLocalTm(time_t utcSec, int16_t tzOffsetMin, struct tm* outTm) {
+    if (!outTm) return false;
+    const time_t localSec = utcSec + static_cast<time_t>(tzOffsetMin) * 60;
+    return gmtime_r(&localSec, outTm) != nullptr;
 }
 
 // ============================================================================
@@ -263,6 +272,7 @@ struct PeriodTask {
     RepeatType   repeatType  = RepeatType::DAILY;
     uint8_t      weekDays    = WDAY_ALL;  // Bitmask (bit 0 = Sun .. bit 6 = Sat)
     bool         enabled     = true;
+    bool         started     = false;     // Runtime-only (not persisted): tracks ONCE PERIOD start
 };
 
 struct CondTask {
@@ -312,6 +322,7 @@ struct WifiStatus {
     char   ip[16]       = "0.0.0.0";
     char   apIp[16]     = "10.0.10.1";
     char   ssid[33]     = "";
+    char   apSsid[33]   = "";
     char   mac[18]      = "";
 };
 

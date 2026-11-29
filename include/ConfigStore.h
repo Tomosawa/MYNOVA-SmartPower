@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <vector>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -9,6 +10,13 @@ namespace mynova {
 
 class ConfigStore {
 public:
+    // Lightweight snapshot for PmbusTask (avoids ~720B AppConfig stack copy every 1s)
+    struct PmbusRuntimeConfig {
+        bool    wakeOnLoad   = true;
+        float   loadDeltaW   = 15.0f;
+        uint8_t fanTargetPct = 0;
+    };
+
     ConfigStore();
     ~ConfigStore();
 
@@ -18,9 +26,16 @@ public:
     // Thread-safe snapshot of current AppConfig.
     AppConfig getConfig() const;
 
+    // Lightweight thread-safe getter for 1 Hz PmbusTask loop.
+    PmbusRuntimeConfig getPmbusRuntimeConfig() const;
+
     // Persist AppConfig with per-key dirty checking (avoids unnecessary NVS writes).
-    // Returns true if any keys were updated or config was already in sync.
+    // Returns true if all NVS writes succeeded (or config was already in sync).
     bool saveConfig(const AppConfig& cfg);
+
+    // Atomically mutate and persist AppConfig under internal mutex (prevents cross-core RMW races).
+    // If outCfg != nullptr, receives the resulting committed AppConfig snapshot.
+    bool updateConfig(const std::function<void(AppConfig&)>& mutator, AppConfig* outCfg = nullptr);
 
     // Load/save scheduled tasks as a single versioned JSON blob (no orphan NVS keys).
     bool loadTasks(std::vector<PeriodTask>& periodOut, std::vector<CondTask>& condOut) const;
@@ -39,6 +54,7 @@ public:
 
 private:
     bool loadFromNvsLocked();
+    bool saveConfigLocked(const AppConfig& newCfg);
 
     mutable SemaphoreHandle_t _mutex = nullptr;
     AppConfig   _cfg;

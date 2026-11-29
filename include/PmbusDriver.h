@@ -52,10 +52,11 @@ public:
     // Pure conversion helpers (public for unit-testing / diagnostics).
     static float    linear11ToFloat(uint16_t raw);
     static uint16_t floatToLinear11(float value);
-    static uint16_t dellConvertHex2Dec(uint16_t hexData);
-    static float    dellDecodeVout(uint16_t rawVout);
+    static float    linear16ToFloat(uint16_t rawVout, int8_t voutExp = -9);
+    static float    dellDecodeVout(uint16_t rawVout, int8_t voutExp = -9);
 
 private:
+    void recoverI2cBusLocked();
     bool checkOnlineLocked();
     bool readByteLocked(uint8_t reg, uint8_t& out);
     bool writeByteLocked(uint8_t reg, uint8_t value);
@@ -68,16 +69,27 @@ private:
     void formatFaultTextLocked();
 
     mutable SemaphoreHandle_t _mutex = nullptr;
-    TwoWire*     _wire             = nullptr;
-    uint8_t      _psonPin          = PIN_SW_PSON;
-    uint8_t      _pskillPin        = PIN_SW_PSKILL;
-    uint8_t      _addr             = PMBUS_ADDR;
-    bool         _fanRpmMode       = false;
-    bool         _fanConfigRead    = false;
-    bool         _prevPowerOn      = false;
-    uint32_t     _powerOnStartMs   = 0;
-    uint32_t     _lastIntegrateMs  = 0;
-    uint8_t      _fanStallStreak   = 0;
+    TwoWire*     _wire               = nullptr;
+    uint8_t      _sdaPin             = PIN_PMBUS_SDA;
+    uint8_t      _sclPin             = PIN_PMBUS_SCL;
+    uint8_t      _psonPin            = PIN_SW_PSON;
+    uint8_t      _pskillPin          = PIN_SW_PSKILL;
+    uint8_t      _addr               = PMBUS_ADDR;
+    bool         _fanRpmMode         = false;
+    bool         _fanConfigRead      = false;
+    bool         _voutModeRead       = false;
+    int8_t       _voutExp            = -9;
+    bool         _temp3Probed        = false;
+    bool         _temp3Supported     = true;
+    bool         _fanCmdProbed       = false;
+    bool         _fanCmdSupported    = true;
+    uint8_t      _offlineStreak      = 0;
+    bool         _prevPowerOn        = false;
+    bool         _hasPowerTransition = false;
+    uint32_t     _powerTransitionMs  = 0;
+    uint32_t     _powerOnStartMs     = 0;
+    uint32_t     _lastIntegrateMs    = 0;
+    uint8_t      _fanStallStreak     = 0;
     PsuTelemetry _telem;
 };
 

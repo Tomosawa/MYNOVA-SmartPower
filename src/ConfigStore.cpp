@@ -17,6 +17,8 @@ constexpr uint32_t    ENERGY_BLOB_MAGIC    = 0x4D594E45u;  // "MYNE"
 constexpr uint16_t    ENERGY_BLOB_VER      = 1;
 constexpr double      ENERGY_SAVE_DELTA    = 0.01;         // kWh
 constexpr uint32_t    ENERGY_SAVE_INT_MS   = 10UL * 60UL * 1000UL;  // 10 min
+constexpr size_t      MAX_PERSISTED_PERIOD = 16;
+constexpr size_t      MAX_PERSISTED_COND   = 16;
 
 struct EnergyBlob {
     uint32_t magic;
@@ -239,8 +241,34 @@ AppConfig ConfigStore::getConfig() const {
     return _cfg;
 }
 
+ConfigStore::PmbusRuntimeConfig ConfigStore::getPmbusRuntimeConfig() const {
+    LockGuard lock(_mutex);
+    PmbusRuntimeConfig rc;
+    rc.wakeOnLoad   = _cfg.display.wakeOnLoad;
+    rc.loadDeltaW   = _cfg.display.loadDeltaW;
+    rc.fanTargetPct = _cfg.fanTargetPct;
+    return rc;
+}
+
 bool ConfigStore::saveConfig(const AppConfig& newCfg) {
     LockGuard lock(_mutex);
+    return saveConfigLocked(newCfg);
+}
+
+bool ConfigStore::updateConfig(const std::function<void(AppConfig&)>& mutator, AppConfig* outCfg) {
+    LockGuard lock(_mutex);
+    AppConfig next = _cfg;
+    if (mutator) {
+        mutator(next);
+    }
+    const bool ok = saveConfigLocked(next);
+    if (outCfg) {
+        *outCfg = _cfg;
+    }
+    return ok;
+}
+
+bool ConfigStore::saveConfigLocked(const AppConfig& newCfg) {
     AppConfig clean = newCfg;
     sanitizeConfig(clean);
 
@@ -250,32 +278,90 @@ bool ConfigStore::saveConfig(const AppConfig& newCfg) {
     }
 
     const bool firstWrite = (prefs.getUShort("cfg_ver", 0) != CONFIG_SCHEMA_VER);
-    if (firstWrite) {
-        prefs.putUShort("cfg_ver", CONFIG_SCHEMA_VER);
-    }
 
     size_t writes = 0;
+    bool allOk = true;
 
     auto wBool = [&](const char* k, bool cur, bool prev) {
-        if (firstWrite || cur != prev) { prefs.putBool(k, cur); ++writes; }
+        if (!allOk) return;
+        if (firstWrite || cur != prev) {
+            if (prefs.putBool(k, cur) != 1) {
+                allOk = false;
+            } else {
+                ++writes;
+            }
+        }
     };
     auto wU8 = [&](const char* k, uint8_t cur, uint8_t prev) {
-        if (firstWrite || cur != prev) { prefs.putUChar(k, cur); ++writes; }
+        if (!allOk) return;
+        if (firstWrite || cur != prev) {
+            if (prefs.putUChar(k, cur) != 1) {
+                allOk = false;
+            } else {
+                ++writes;
+            }
+        }
     };
     auto wI8 = [&](const char* k, int8_t cur, int8_t prev) {
-        if (firstWrite || cur != prev) { prefs.putChar(k, cur); ++writes; }
+        if (!allOk) return;
+        if (firstWrite || cur != prev) {
+            if (prefs.putChar(k, cur) != 1) {
+                allOk = false;
+            } else {
+                ++writes;
+            }
+        }
     };
     auto wU16 = [&](const char* k, uint16_t cur, uint16_t prev) {
-        if (firstWrite || cur != prev) { prefs.putUShort(k, cur); ++writes; }
+        if (!allOk) return;
+        if (firstWrite || cur != prev) {
+            if (prefs.putUShort(k, cur) != sizeof(uint16_t)) {
+                allOk = false;
+            } else {
+                ++writes;
+            }
+        }
     };
     auto wI16 = [&](const char* k, int16_t cur, int16_t prev) {
-        if (firstWrite || cur != prev) { prefs.putShort(k, cur); ++writes; }
+        if (!allOk) return;
+        if (firstWrite || cur != prev) {
+            if (prefs.putShort(k, cur) != sizeof(int16_t)) {
+                allOk = false;
+            } else {
+                ++writes;
+            }
+        }
     };
     auto wF32 = [&](const char* k, float cur, float prev) {
-        if (firstWrite || cur != prev) { prefs.putFloat(k, cur); ++writes; }
+        if (!allOk) return;
+        if (firstWrite || cur != prev) {
+            if (prefs.putFloat(k, cur) != sizeof(float)) {
+                allOk = false;
+            } else {
+                ++writes;
+            }
+        }
     };
     auto wStr = [&](const char* k, const char* cur, const char* prev) {
-        if (firstWrite || std::strcmp(cur, prev) != 0) { prefs.putString(k, cur); ++writes; }
+        if (!allOk) return;
+        if (firstWrite || std::strcmp(cur, prev) != 0) {
+            const size_t expectedLen = std::strlen(cur);
+            if (expectedLen == 0) {
+                // Preferences::putString returns strlen(val)==0 even on success for empty strings.
+                prefs.putString(k, "");
+                if (!prefs.isKey(k) || prefs.getString(k, "_").length() != 0) {
+                    allOk = false;
+                } else {
+                    ++writes;
+                }
+            } else {
+                if (prefs.putString(k, cur) != expectedLen) {
+                    allOk = false;
+                } else {
+                    ++writes;
+                }
+            }
+        }
     };
 
     const AppConfig& p = _persistedCfg;
@@ -333,7 +419,21 @@ bool ConfigStore::saveConfig(const AppConfig& newCfg) {
     wBool("p_acon", clean.acAutoOn, p.acAutoOn);
     wU8("p_fan", clean.fanTargetPct, p.fanTargetPct);
 
+    // Write schema version LAST so a power loss mid-first-write never commits partial NVS state.
+    if (allOk && firstWrite) {
+        if (prefs.putUShort("cfg_ver", CONFIG_SCHEMA_VER) != sizeof(uint16_t)) {
+            allOk = false;
+        } else {
+            ++writes;
+        }
+    }
+
     prefs.end();
+
+    if (!allOk) {
+        Serial.println("[ConfigStore] NVS write failed; keeping previous persisted state");
+        return false;
+    }
 
     _cfg = clean;
     _persistedCfg = clean;
@@ -371,6 +471,7 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
 
     JsonArray pArr = doc["p"].as<JsonArray>();
     for (JsonObject obj : pArr) {
+        if (periodOut.size() >= MAX_PERSISTED_PERIOD) break;
         PeriodTask t;
         t.id          = obj["id"] | 0u;
         t.type        = static_cast<TimeTaskType>(obj["t"] | 0);
@@ -381,6 +482,7 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
         t.repeatType  = static_cast<RepeatType>(obj["r"] | 1);
         t.weekDays    = obj["w"] | WDAY_ALL;
         t.enabled     = obj["e"] | true;
+        t.started     = false;
         if (t.startHour < 24 && t.startMinute < 60 && t.endHour < 24 && t.endMinute < 60) {
             if (t.repeatType == RepeatType::WEEKLY && (t.weekDays & 0x7F) == 0) {
                 t.enabled = false;  // Guard against invalid empty weekday mask
@@ -391,6 +493,7 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
 
     JsonArray cArr = doc["c"].as<JsonArray>();
     for (JsonObject obj : cArr) {
+        if (condOut.size() >= MAX_PERSISTED_COND) break;
         CondTask t;
         t.id            = obj["id"] | 0u;
         t.source        = static_cast<CondSource>(obj["s"] | 1);
@@ -449,11 +552,18 @@ bool ConfigStore::saveTasks(const std::vector<PeriodTask>& periodTasks,
         return false;
     }
     String existing = prefs.getString("tasks_v2", "");
+    bool ok = true;
     if (existing != serialized) {
-        prefs.putString("tasks_v2", serialized);
+        const size_t written = prefs.putString("tasks_v2", serialized);
+        if (written != serialized.length()) {
+            Serial.printf("[ConfigStore] Failed to persist tasks_v2 (%u/%u bytes)\n",
+                          static_cast<unsigned>(written),
+                          static_cast<unsigned>(serialized.length()));
+            ok = false;
+        }
     }
     prefs.end();
-    return true;
+    return ok;
 }
 
 EnergyStats ConfigStore::getEnergy() const {

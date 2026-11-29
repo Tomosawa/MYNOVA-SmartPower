@@ -21,10 +21,11 @@ public:
     // Apply updated display configuration (brightness, timeouts, screensaver, night mode).
     void applyConfig(const DisplayConfig& cfg);
 
-    // Sync AC Auto Power-On, WiFi STA, and Fan target % states shown in OLED settings menu.
+    // Sync AC Auto Power-On, WiFi STA, Fan target %, and timezone offset.
     void setAcAutoOn(bool enabled);
     void setStaEnabled(bool enabled);
     void setFanTargetPct(uint8_t pct);
+    void setTzOffsetMin(int16_t tzOffsetMin);
 
     // Direct display controls (from Web UI, HA/MQTT, or button menu).
     void setBrightness(uint8_t pct);  // 0..100

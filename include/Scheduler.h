@@ -10,6 +10,9 @@ namespace mynova {
 
 class Scheduler {
 public:
+    static constexpr size_t MAX_PERIOD_TASKS = 16;
+    static constexpr size_t MAX_COND_TASKS   = 16;
+
     using PowerActionCallback  = std::function<void(bool powerOn)>;
     using TasksChangedCallback = std::function<void()>;
 
@@ -20,8 +23,8 @@ public:
 
     // 1 Hz scheduler tick.
     // - Countdown timer and conditional auto-off tasks run offline (independent of NTP).
-    // - Period/calendar tasks execute whenever timeSynced == true.
-    void tick(const PsuTelemetry& telem, bool timeSynced);
+    // - Period/calendar tasks execute whenever timeSynced == true using tzOffsetMin (thread-safe).
+    void tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffsetMin = 480);
 
     // Countdown shutdown timer (0 cancels).
     void     setCountdown(uint32_t seconds);
@@ -69,6 +72,8 @@ private:
     uint32_t                  _lastTaskId        = 0;
     uint32_t                  _countdownRemSec   = 0;
     bool                      _countdownActive   = false;
+    uint32_t                  _countdownSetAtMs  = 0;
+    uint8_t                   _powerOffStreak    = 0;
     int64_t                   _lastEvalMinute    = -1;
 };
 

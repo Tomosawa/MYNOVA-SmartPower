@@ -37,6 +37,9 @@ public:
     // True once SNTP has synced a valid epoch timestamp (> 2023-01-01).
     bool isTimeSynced() const;
 
+    // Lock-free configured UTC offset in minutes (e.g. 480 for UTC+8).
+    int16_t getTzOffsetMin() const;
+
     // Trigger a non-blocking SNTP time sync (safe on weak WiFi, never blocks loop()).
     void triggerTimeSync();
 

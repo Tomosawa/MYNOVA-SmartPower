@@ -13,6 +13,7 @@ namespace {
 // PMBus command codes
 constexpr uint8_t CMD_CLEAR_FAULTS       = 0x03;
 constexpr uint8_t CMD_WRITE_PROTECT      = 0x10;
+constexpr uint8_t CMD_VOUT_MODE          = 0x20;
 constexpr uint8_t CMD_FAN_CONFIG_1_2     = 0x3A;
 constexpr uint8_t CMD_FAN_COMMAND_1      = 0x3B;
 constexpr uint8_t CMD_STATUS_WORD        = 0x79;
@@ -47,6 +48,7 @@ constexpr uint16_t SW_IOUT_OC_BIT   = (1u << 4);
 constexpr uint16_t SW_VOUT_OV_BIT   = (1u << 5);
 constexpr uint16_t SW_OFF_BIT       = (1u << 6);
 constexpr uint16_t SW_BUSY_BIT      = (1u << 7);
+constexpr uint16_t SW_UNKNOWN_BIT   = (1u << 8);
 constexpr uint16_t SW_OTHER_BIT     = (1u << 9);
 constexpr uint16_t SW_FANS_BIT      = (1u << 10);
 constexpr uint16_t SW_PG_NEG_BIT    = (1u << 11);
@@ -55,8 +57,37 @@ constexpr uint16_t SW_INPUT_BIT     = (1u << 13);
 constexpr uint16_t SW_IOUT_BIT      = (1u << 14);
 constexpr uint16_t SW_VOUT_BIT      = (1u << 15);
 
-// Bits that are normal in standby (PSU OFF): OFF (bit 6) and POWER_GOOD# (bit 11)
+// Bits that are normal in standby (PSU OFF) or during power-ramp transitions
 constexpr uint16_t SW_STANDBY_MASK  = SW_OFF_BIT | SW_PG_NEG_BIT;
+constexpr uint32_t POWER_TRANSITION_BLANK_MS = 2000UL;
+constexpr uint8_t  OFFLINE_RECOVERY_POLLS    = 3;
+
+void releaseI2cBusPins(uint8_t sdaPin, uint8_t sclPin) {
+    pinMode(sdaPin, INPUT_PULLUP);
+    pinMode(sclPin, INPUT_PULLUP);
+    delayMicroseconds(10);
+
+    // Clock up to 9 SCL pulses while SDA is held low by a stuck PMBus slave
+    for (int i = 0; i < 9; ++i) {
+        if (digitalRead(sdaPin) == HIGH) {
+            break;
+        }
+        digitalWrite(sclPin, LOW);
+        pinMode(sclPin, OUTPUT);
+        delayMicroseconds(10);
+        pinMode(sclPin, INPUT_PULLUP);
+        delayMicroseconds(10);
+    }
+
+    // Generate an explicit STOP condition (SDA LOW -> SCL HIGH -> SDA HIGH)
+    digitalWrite(sdaPin, LOW);
+    pinMode(sdaPin, OUTPUT);
+    delayMicroseconds(10);
+    pinMode(sclPin, INPUT_PULLUP);
+    delayMicroseconds(10);
+    pinMode(sdaPin, INPUT_PULLUP);
+    delayMicroseconds(10);
+}
 
 struct LockGuard {
     SemaphoreHandle_t m;
@@ -105,24 +136,38 @@ bool PmbusDriver::begin(TwoWire* wire,
                         uint8_t addr) {
     LockGuard lock(_mutex);
     _wire      = wire ? wire : &Wire1;
+    _sdaPin    = sdaPin;
+    _sclPin    = sclPin;
     _psonPin   = psonPin;
     _pskillPin = pskillPin;
     _addr      = addr;
 
-    // Safe startup state: main 12V output OFF until explicitly commanded or acAutoOn runs.
-    pinMode(_psonPin, OUTPUT);
-    pinMode(_pskillPin, OUTPUT);
+    // Safe startup state: write LOW latch BEFORE switching to OUTPUT to prevent soft-reset glitch.
     digitalWrite(_psonPin, LOW);
     digitalWrite(_pskillPin, LOW);
+    pinMode(_psonPin, OUTPUT);
+    pinMode(_pskillPin, OUTPUT);
 
-    const bool ok = _wire->begin(sdaPin, sclPin, PMBUS_I2C_FREQ_HZ);
+    // Release any stuck slave holding SDA low after a mid-transaction reset.
+    releaseI2cBusPins(_sdaPin, _sclPin);
+
+    const bool ok = _wire->begin(_sdaPin, _sclPin, PMBUS_I2C_FREQ_HZ);
     _wire->setTimeOut(50);  // Prevent indefinite I2C clock-stretch lockups
     _lastIntegrateMs = millis();
 
     Serial.printf("[PmbusDriver] Init %s (SDA=%u, SCL=%u, addr=0x%02X @ %luHz)\n",
-                  ok ? "OK" : "FAILED", sdaPin, sclPin, addr,
+                  ok ? "OK" : "FAILED", _sdaPin, _sclPin, addr,
                   static_cast<unsigned long>(PMBUS_I2C_FREQ_HZ));
     return ok;
+}
+
+void PmbusDriver::recoverI2cBusLocked() {
+    if (!_wire) return;
+    Serial.println("[PmbusDriver] Attempting I2C stuck-bus recovery (9x SCL + STOP)");
+    _wire->end();
+    releaseI2cBusPins(_sdaPin, _sclPin);
+    _wire->begin(_sdaPin, _sclPin, PMBUS_I2C_FREQ_HZ);
+    _wire->setTimeOut(50);
 }
 
 void PmbusDriver::setPower(bool on) {
@@ -135,19 +180,23 @@ void PmbusDriver::setPower(bool on) {
 
 void PmbusDriver::powerOn() {
     LockGuard lock(_mutex);
-    // Verified Dell PSU turn-on sequence (MYNOVA_POWER/pmbus.cpp:127-133):
-    // assert PS_KILL_L first, then PS_ON_L.
+    // Verified Dell PSU turn-on sequence: assert PS_KILL_L first, wait 20ms, then PS_ON_L.
     digitalWrite(_pskillPin, HIGH);
+    vTaskDelay(pdMS_TO_TICKS(20));
     digitalWrite(_psonPin, HIGH);
+    _powerTransitionMs  = millis();
+    _hasPowerTransition = true;
     Serial.println("[PmbusDriver] PSU Power ON commanded");
 }
 
 void PmbusDriver::powerOff() {
     LockGuard lock(_mutex);
-    // Verified Dell PSU turn-off sequence (MYNOVA_POWER/pmbus.cpp:116-122):
-    // deassert PS_ON_L first, then PS_KILL_L.
+    // Verified Dell PSU turn-off sequence: deassert PS_ON_L first, wait 20ms, then PS_KILL_L.
     digitalWrite(_psonPin, LOW);
+    vTaskDelay(pdMS_TO_TICKS(20));
     digitalWrite(_pskillPin, LOW);
+    _powerTransitionMs  = millis();
+    _hasPowerTransition = true;
     Serial.println("[PmbusDriver] PSU Power OFF commanded");
 }
 
@@ -223,6 +272,13 @@ bool PmbusDriver::poll() {
     const uint32_t nowMs = millis();
 
     if (!_wire || !checkOnlineLocked()) {
+        if (_offlineStreak < 255) {
+            ++_offlineStreak;
+        }
+        if (_wire && (_offlineStreak == OFFLINE_RECOVERY_POLLS ||
+                      (_offlineStreak > OFFLINE_RECOVERY_POLLS && (_offlineStreak % 10) == 0))) {
+            recoverI2cBusLocked();
+        }
         _telem.online = false;
         _telem.powerOn = false;
         _telem.vin = 0.0f;
@@ -232,6 +288,9 @@ bool PmbusDriver::poll() {
         _telem.iout = 0.0f;
         _telem.wout = 0.0f;
         _telem.eff = 0.0f;
+        _telem.temp[0] = 0.0f;
+        _telem.temp[1] = 0.0f;
+        _telem.temp[2] = 0.0f;
         _telem.fanRpm = 0.0f;
         _telem.runSec = 0;
         _telem.alertFanStall = false;
@@ -239,15 +298,37 @@ bool PmbusDriver::poll() {
         _fanStallStreak = 0;
         _prevPowerOn = false;
         _lastIntegrateMs = nowMs;
+        if (_offlineStreak >= OFFLINE_RECOVERY_POLLS) {
+            _fanConfigRead   = false;
+            _voutModeRead    = false;
+            _voutExp         = -9;
+            _temp3Probed     = false;
+            _temp3Supported  = true;
+            _fanCmdProbed    = false;
+            _fanCmdSupported = true;
+            _telem.mfrValid  = false;
+        }
         copyStr(_telem.faultText, sizeof(_telem.faultText), "PSU OFFLINE");
         return false;
     }
 
+    _offlineStreak = 0;
     _telem.online = true;
 
-    // One-time MFR & FAN_CONFIG_1_2 read when PSU first comes online
+    // One-time MFR, VOUT_MODE, & FAN_CONFIG_1_2 read when PSU first comes online
     if (!_telem.mfrValid) {
         readMfrInfoLocked();
+    }
+    if (!_voutModeRead) {
+        uint8_t mode = 0;
+        if (readByteLocked(CMD_VOUT_MODE, mode) && ((mode >> 5) == 0)) {
+            // LINEAR16: 5-bit signed two's complement exponent in bits [4:0]
+            _voutExp = (mode & 0x10u) ? static_cast<int8_t>(mode | 0xE0u)
+                                      : static_cast<int8_t>(mode & 0x1Fu);
+        } else {
+            _voutExp = -9;  // Standard Dell PSU LINEAR16 fallback exponent
+        }
+        _voutModeRead = true;
     }
     if (!_fanConfigRead) {
         uint8_t fanCfg = 0;
@@ -264,9 +345,9 @@ bool PmbusDriver::poll() {
     if (readLinear11Locked(CMD_READ_IIN, val))  _telem.iin  = std::max(0.0f, val);
     if (readLinear11Locked(CMD_READ_PIN, val))  _telem.win  = std::max(0.0f, val);
 
-    // Verified Dell PSU READ_VOUT formula (MYNOVA_POWER/pmbus.cpp:168,196,371-384,437-441)
+    // PMBus ULINEAR16 READ_VOUT decoded using VOUT_MODE exponent (default -9)
     if (readWordLocked(CMD_READ_VOUT, rawWord)) {
-        _telem.vout = std::max(0.0f, dellDecodeVout(rawWord));
+        _telem.vout = std::max(0.0f, linear16ToFloat(rawWord, _voutExp));
     }
 
     if (readLinear11Locked(CMD_READ_IOUT, val)) _telem.iout = std::max(0.0f, val);
@@ -274,21 +355,41 @@ bool PmbusDriver::poll() {
 
     if (readLinear11Locked(CMD_READ_TEMP_1, val)) _telem.temp[0] = val;
     if (readLinear11Locked(CMD_READ_TEMP_2, val)) _telem.temp[1] = val;
-    if (readLinear11Locked(CMD_READ_TEMP_3, val)) _telem.temp[2] = val;
+    if (_temp3Supported) {
+        if (readLinear11Locked(CMD_READ_TEMP_3, val)) {
+            _telem.temp[2] = val;
+            _temp3Probed = true;
+        } else if (!_temp3Probed) {
+            _temp3Probed = true;
+            _temp3Supported = false;
+            _telem.temp[2] = 0.0f;
+        }
+    }
 
     if (readLinear11Locked(CMD_READ_FAN_SPEED_1, val)) {
         _telem.fanRpm = std::max(0.0f, val);
     }
 
-    if (readLinear11Locked(CMD_FAN_COMMAND_1, val)) {
-        float pct = _fanRpmMode ? (val / 100.0f) : val;
-        if (pct < 0.0f) pct = 0.0f;
-        if (pct > 100.0f) pct = 100.0f;
-        _telem.fanPct = pct;
+    if (_fanCmdSupported) {
+        if (readLinear11Locked(CMD_FAN_COMMAND_1, val)) {
+            float pct = _fanRpmMode ? (val / 100.0f) : val;
+            if (pct < 0.0f) pct = 0.0f;
+            if (pct > 100.0f) pct = 100.0f;
+            _telem.fanPct = pct;
+            _fanCmdProbed = true;
+        } else if (!_fanCmdProbed) {
+            _fanCmdProbed = true;
+            _fanCmdSupported = false;
+        }
     }
 
     // Main 12V rail state (Vout >= 1.0V indicates main rail energized)
     _telem.powerOn = (_telem.vout >= 1.0f);
+
+    if (_telem.powerOn != _prevPowerOn) {
+        _powerTransitionMs  = nowMs;
+        _hasPowerTransition = true;
+    }
 
     // Session runtime in seconds (fixes legacy ms-as-seconds bug)
     if (_telem.powerOn) {
@@ -484,8 +585,11 @@ void PmbusDriver::pollStatusLocked() {
     _telem.faultWord = sw;
 
     // Mask out bit 0 (NONE_OF_THE_ABOVE summary) and normal standby OFF/PG# bits when PSU is off
+    // or during the 2s power-on/off capacitor ramp blanking window.
+    const bool inTransitionBlank =
+        _hasPowerTransition && (millis() - _powerTransitionMs) < POWER_TRANSITION_BLANK_MS;
     uint16_t mask = static_cast<uint16_t>(~0x0001u);
-    if (!_telem.powerOn) {
+    if (!_telem.powerOn || inTransitionBlank) {
         mask = static_cast<uint16_t>(mask & ~SW_STANDBY_MASK);
     }
     _telem.activeFaults = static_cast<uint16_t>(sw & mask);
@@ -523,8 +627,10 @@ void PmbusDriver::formatFaultTextLocked() {
     if (af & SW_FANS_BIT)    appendToken(_telem.faultText, sizeof(_telem.faultText), "FAN_FAULT");
     if (_telem.alertFanStall) appendToken(_telem.faultText, sizeof(_telem.faultText), "FAN_STALL");
     if (af & SW_CML_BIT)     appendToken(_telem.faultText, sizeof(_telem.faultText), "CML");
+    if (af & SW_OFF_BIT)     appendToken(_telem.faultText, sizeof(_telem.faultText), "OFF");
     if (af & SW_PG_NEG_BIT)  appendToken(_telem.faultText, sizeof(_telem.faultText), "PG_LOW");
     if (af & SW_BUSY_BIT)    appendToken(_telem.faultText, sizeof(_telem.faultText), "BUSY");
+    if (af & SW_UNKNOWN_BIT) appendToken(_telem.faultText, sizeof(_telem.faultText), "UNKNOWN");
     if (af & (SW_OTHER_BIT | SW_MFR_BIT)) appendToken(_telem.faultText, sizeof(_telem.faultText), "MFR");
 
     if (_telem.faultText[0] == '\0') {
@@ -553,6 +659,13 @@ uint16_t PmbusDriver::floatToLinear11(float value) {
         return 0;
     }
 
+    // Prefer exponent = 0 for exact integers in [0, 1023] (e.g. FAN_COMMAND_1 duty %):
+    // many Dell PSUs reject negative-exponent encodings of integer fan commands with STATUS_CML.
+    const float rounded = std::round(value);
+    if (value >= 0.0f && value <= 1023.0f && std::fabs(value - rounded) < 1e-4f) {
+        return static_cast<uint16_t>(static_cast<long>(rounded) & 0x07FF);
+    }
+
     // Choose smallest 5-bit signed exponent [-16, 15] whose scaled mantissa fits in [-1024, 1023]
     int exponent = -16;
     while (exponent < 15) {
@@ -572,20 +685,12 @@ uint16_t PmbusDriver::floatToLinear11(float value) {
     return static_cast<uint16_t>(expBits | manBits);
 }
 
-uint16_t PmbusDriver::dellConvertHex2Dec(uint16_t hexData) {
-    // Verified Dell PSU quirk from MYNOVA_POWER/pmbus.cpp:371-376
-    return static_cast<uint16_t>(
-        (hexData / 1000u) * 4096u +
-        ((hexData % 1000u) / 100u) * 256u +
-        ((hexData % 100u) / 10u) * 16u +
-        (hexData % 10u));
+float PmbusDriver::linear16ToFloat(uint16_t rawVout, int8_t voutExp) {
+    return std::ldexp(static_cast<float>(rawVout), voutExp);
 }
 
-float PmbusDriver::dellDecodeVout(uint16_t rawVout) {
-    // Verified Dell PSU READ_VOUT formula: convertHex2Dec(raw) * 2^-1 / 1000
-    // Reference: MYNOVA_POWER/pmbus.cpp:168, 196, 371-384, 437-441
-    const uint16_t decData = dellConvertHex2Dec(rawVout);
-    return (static_cast<float>(decData) * 0.5f) / 1000.0f;
+float PmbusDriver::dellDecodeVout(uint16_t rawVout, int8_t voutExp) {
+    return linear16ToFloat(rawVout, voutExp);
 }
 
 }  // namespace mynova

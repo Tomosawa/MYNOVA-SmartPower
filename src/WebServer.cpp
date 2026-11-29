@@ -104,12 +104,19 @@ void accumulateJsonBody(AsyncWebServerRequest* req,
         if (total > MAX_JSON_BODY_BYTES) {
             buf->overflow = true;
         } else {
-            buf->capacity = total;
-            buf->data = new (std::nothrow) uint8_t[total + 1];
-            if (!buf->data) {
-                buf->allocErr = true;
+            // For Transfer-Encoding: chunked, ESPAsyncWebServer passes total == 0;
+            // allocate an initial buffer and dynamically grow up to MAX_JSON_BODY_BYTES.
+            const size_t initCap = (total > 0) ? total : std::max<size_t>(len, 256);
+            if (initCap > MAX_JSON_BODY_BYTES) {
+                buf->overflow = true;
             } else {
-                buf->data[total] = '\0';
+                buf->capacity = initCap;
+                buf->data = new (std::nothrow) uint8_t[initCap + 1];
+                if (!buf->data) {
+                    buf->allocErr = true;
+                } else {
+                    buf->data[0] = '\0';
+                }
             }
         }
         req->_tempObject = buf;
@@ -119,19 +126,73 @@ void accumulateJsonBody(AsyncWebServerRequest* req,
     auto* buf = static_cast<JsonBodyBuffer*>(req->_tempObject);
     if (!buf || buf->overflow || buf->allocErr || !buf->data) return;
 
-    if (index + len > buf->capacity) {
+    if (index > MAX_JSON_BODY_BYTES || len > MAX_JSON_BODY_BYTES - index) {
         buf->overflow = true;
         return;
     }
+
+    const size_t needed = index + len;
+    if (needed > buf->capacity) {
+        size_t newCap = buf->capacity ? buf->capacity : 256;
+        while (newCap < needed) {
+            newCap = std::min(MAX_JSON_BODY_BYTES, newCap * 2);
+        }
+        auto* grown = new (std::nothrow) uint8_t[newCap + 1];
+        if (!grown) {
+            buf->allocErr = true;
+            return;
+        }
+        if (buf->length > 0) {
+            std::memcpy(grown, buf->data, buf->length);
+        }
+        delete[] buf->data;
+        buf->data     = grown;
+        buf->capacity = newCap;
+    }
+
     if (len > 0) {
         std::memcpy(buf->data + index, data, len);
-        if (index + len > buf->length) {
-            buf->length = index + len;
+        if (needed > buf->length) {
+            buf->length = needed;
         }
     }
-    if (buf->length <= buf->capacity) {
-        buf->data[buf->length] = '\0';
+    buf->data[buf->length] = '\0';
+}
+
+bool isSameOrigin(const AsyncWebServerRequest* req) {
+    if (!req || !req->hasHeader("Origin")) {
+        // Non-browser clients (curl, Home Assistant, local scripts) omit Origin.
+        return true;
     }
+    const String origin = req->header("Origin");
+    const String host   = req->host();
+    if (host.isEmpty()) {
+        return false;
+    }
+
+    const int schemeEnd = origin.indexOf("://");
+    if (schemeEnd < 0) {
+        return false;  // Reject opaque origins such as "null"
+    }
+    const String scheme = origin.substring(0, schemeEnd);
+    String origHost = origin.substring(schemeEnd + 3);
+    const int slash = origHost.indexOf('/');
+    if (slash >= 0) {
+        origHost = origHost.substring(0, slash);
+    }
+
+    auto stripDefaultPort = [](String& h, const String& sc) {
+        if (sc.equalsIgnoreCase("http") && h.endsWith(":80")) {
+            h.remove(h.length() - 3);
+        } else if (sc.equalsIgnoreCase("https") && h.endsWith(":443")) {
+            h.remove(h.length() - 4);
+        }
+    };
+
+    String reqHost = host;
+    stripDefaultPort(origHost, scheme);
+    stripDefaultPort(reqHost, scheme);
+    return origHost.equalsIgnoreCase(reqHost);
 }
 
 void sendJson(AsyncWebServerRequest* req, int code, const JsonDocument& doc) {
@@ -314,21 +375,23 @@ enum class PendingAction : uint8_t {
 };
 
 struct OtaRequestState {
-    bool ownsSession = false;
-    bool success     = false;
-    bool authFailed  = false;
-    bool busy        = false;
-    char error[96]   = "";
+    bool ownsSession  = false;
+    bool success      = false;
+    bool authFailed   = false;
+    bool originFailed = false;
+    bool busy         = false;
+    char error[96]    = "";
 };
 
 struct OtaChunkBuffer {
-    uint8_t* data       = nullptr;
-    size_t   capacity   = 0;
-    size_t   length     = 0;
-    bool     exactSize  = true;
-    bool     overflow   = false;
-    bool     allocErr   = false;
-    bool     authFailed = false;
+    uint8_t* data         = nullptr;
+    size_t   capacity     = 0;
+    size_t   length       = 0;
+    bool     exactSize    = true;
+    bool     overflow     = false;
+    bool     allocErr     = false;
+    bool     authFailed   = false;
+    bool     originFailed = false;
 
     ~OtaChunkBuffer() {
         delete[] data;
@@ -551,12 +614,12 @@ struct WebServer::Impl {
         return false;
     }
 
-    void syncEventSourceAuthLocked() {
-        if (auth.enabled && auth.user[0] != '\0') {
-            events.setAuthentication(auth.user, auth.pass, AsyncAuthType::AUTH_BASIC);
-        } else {
-            events.setAuthentication("", "", AsyncAuthType::AUTH_NONE);
+    bool checkMutationAllowed(AsyncWebServerRequest* req) const {
+        if (!isSameOrigin(req)) {
+            sendError(req, 403, "Cross-origin request forbidden");
+            return false;
         }
+        return checkAuth(req);
     }
 
     void scheduleAction(PendingAction action, uint32_t delayMs) {
@@ -602,7 +665,8 @@ struct WebServer::Impl {
 
         const AppConfig cfg = deps.configStore->getConfig();
         JsonDocument doc;
-        doc["acAutoOn"] = cfg.acAutoOn;
+        doc["acAutoOn"]     = cfg.acAutoOn;
+        doc["fanTargetPct"] = cfg.fanTargetPct;
 
         JsonObject d = doc["display"].to<JsonObject>();
         d["brightness"] = cfg.display.brightness;
@@ -658,7 +722,7 @@ struct WebServer::Impl {
     }
 
     void handlePostConfig(AsyncWebServerRequest* req) {
-        if (!checkAuth(req)) {
+        if (!checkMutationAllowed(req)) {
             cleanupBodyBuffer(req);
             return;
         }
@@ -671,167 +735,181 @@ struct WebServer::Impl {
         JsonDocument doc;
         if (!parseRequestJson(req, doc)) return;
 
-        AppConfig cfg = deps.configStore->getConfig();
-
-        if (!doc["acAutoOn"].isNull()) {
-            cfg.acAutoOn = doc["acAutoOn"].as<bool>();
-        }
-
-        if (doc["display"].is<JsonObject>()) {
-            JsonObject d = doc["display"].as<JsonObject>();
-            if (!d["brightness"].isNull()) {
-                int v = d["brightness"].as<int>();
-                cfg.display.brightness = static_cast<uint8_t>(std::max(0, std::min(100, v)));
-            }
-            if (!d["dimSec"].isNull())     cfg.display.dimSec      = clampU16(d["dimSec"]);
-            if (!d["offOnSec"].isNull())   cfg.display.offOnSec    = clampU16(d["offOnSec"]);
-            if (!d["offStbSec"].isNull())  cfg.display.offStbSec   = clampU16(d["offStbSec"]);
-            if (!d["screensaver"].isNull()) cfg.display.screensaver = d["screensaver"].as<bool>();
-            if (!d["wakeOnLoad"].isNull()) cfg.display.wakeOnLoad  = d["wakeOnLoad"].as<bool>();
-            if (!d["loadDeltaW"].isNull()) cfg.display.loadDeltaW  = d["loadDeltaW"].as<float>();
-            if (!d["nightMode"].isNull())  cfg.display.nightMode   = d["nightMode"].as<bool>();
-            if (!d["nightStart"].isNull()) {
-                cfg.display.nightStartHour = d["nightStart"].as<uint8_t>();
-            } else if (!d["nightStartHour"].isNull()) {
-                cfg.display.nightStartHour = d["nightStartHour"].as<uint8_t>();
-            }
-            if (!d["nightEnd"].isNull()) {
-                cfg.display.nightEndHour = d["nightEnd"].as<uint8_t>();
-            } else if (!d["nightEndHour"].isNull()) {
-                cfg.display.nightEndHour = d["nightEndHour"].as<uint8_t>();
-            }
-        }
-
+        // Pre-validate AP password length before acquiring ConfigStore mutex
         if (doc["wifi"].is<JsonObject>()) {
-            JsonObject w = doc["wifi"].as<JsonObject>();
-            if (!w["staEnabled"].isNull()) cfg.wifi.staEnabled = w["staEnabled"].as<bool>();
-            if (w["ssid"].is<const char*>()) {
-                copyStr(cfg.wifi.staSsid, sizeof(cfg.wifi.staSsid), w["ssid"].as<const char*>());
-            }
-            if (w["password"].is<const char*>()) {
-                const char* pw = w["password"].as<const char*>();
-                if (pw && pw[0] != '\0') {
-                    copyStr(cfg.wifi.staPass, sizeof(cfg.wifi.staPass), pw);
-                }
-            }
-            if (!w["txPowerDbm"].isNull()) {
-                const float dbm = w["txPowerDbm"].as<float>();
-                int clamped = static_cast<int>(std::floor(dbm));
-                if (clamped < 8) clamped = 8;
-                if (clamped > 20) clamped = 20;
-                cfg.wifi.txPowerDbm = static_cast<int8_t>(clamped);
-            }
-            if (!w["staticIp"].isNull()) {
-                cfg.wifi.useStaticIp = w["staticIp"].as<bool>();
-            } else if (!w["useStaticIp"].isNull()) {
-                cfg.wifi.useStaticIp = w["useStaticIp"].as<bool>();
-            }
-            if (w["ip"].is<const char*>()) {
-                copyStr(cfg.wifi.staticIp, sizeof(cfg.wifi.staticIp), w["ip"].as<const char*>());
-            }
-            if (w["gateway"].is<const char*>()) {
-                copyStr(cfg.wifi.gateway, sizeof(cfg.wifi.gateway), w["gateway"].as<const char*>());
-            }
-            if (w["subnet"].is<const char*>()) {
-                copyStr(cfg.wifi.subnet, sizeof(cfg.wifi.subnet), w["subnet"].as<const char*>());
-            }
-            if (w["dns"].is<const char*>()) {
-                copyStr(cfg.wifi.dns, sizeof(cfg.wifi.dns), w["dns"].as<const char*>());
-            }
-            if (!w["apEnabled"].isNull()) cfg.wifi.apEnabled = w["apEnabled"].as<bool>();
-            if (w["apSsid"].is<const char*>()) {
-                const char* s = w["apSsid"].as<const char*>();
-                if (s && s[0] != '\0') {
-                    copyStr(cfg.wifi.apSsid, sizeof(cfg.wifi.apSsid), s);
-                }
-            }
+            JsonObjectConst w = doc["wifi"].as<JsonObjectConst>();
             if (w["apPassword"].is<const char*>()) {
                 const char* pw = w["apPassword"].as<const char*>();
-                if (pw && pw[0] != '\0') {
-                    if (std::strlen(pw) < 8) {
-                        sendError(req, 400, "AP password must be at least 8 characters");
-                        return;
+                if (pw && pw[0] != '\0' && std::strlen(pw) < 8) {
+                    sendError(req, 400, "AP password must be at least 8 characters");
+                    return;
+                }
+            }
+        }
+
+        // Atomically mutate and persist config under ConfigStore mutex (prevents cross-core RMW lost updates)
+        const bool saved = deps.configStore->updateConfig([&doc](AppConfig& cfg) {
+            if (!doc["acAutoOn"].isNull()) {
+                cfg.acAutoOn = doc["acAutoOn"].as<bool>();
+            }
+            if (!doc["fanTargetPct"].isNull()) {
+                int v = doc["fanTargetPct"].as<int>();
+                if (v < 0) v = 0;
+                if (v > 100) v = 100;
+                cfg.fanTargetPct = static_cast<uint8_t>(v);
+            }
+
+            if (doc["display"].is<JsonObject>()) {
+                JsonObjectConst d = doc["display"].as<JsonObjectConst>();
+                if (!d["brightness"].isNull()) {
+                    int v = d["brightness"].as<int>();
+                    cfg.display.brightness = static_cast<uint8_t>(std::max(0, std::min(100, v)));
+                }
+                if (!d["dimSec"].isNull())      cfg.display.dimSec      = clampU16(d["dimSec"]);
+                if (!d["offOnSec"].isNull())    cfg.display.offOnSec    = clampU16(d["offOnSec"]);
+                if (!d["offStbSec"].isNull())   cfg.display.offStbSec   = clampU16(d["offStbSec"]);
+                if (!d["screensaver"].isNull()) cfg.display.screensaver = d["screensaver"].as<bool>();
+                if (!d["wakeOnLoad"].isNull())  cfg.display.wakeOnLoad  = d["wakeOnLoad"].as<bool>();
+                if (!d["loadDeltaW"].isNull())  cfg.display.loadDeltaW  = d["loadDeltaW"].as<float>();
+                if (!d["nightMode"].isNull())   cfg.display.nightMode   = d["nightMode"].as<bool>();
+                if (!d["nightStart"].isNull()) {
+                    cfg.display.nightStartHour = d["nightStart"].as<uint8_t>();
+                } else if (!d["nightStartHour"].isNull()) {
+                    cfg.display.nightStartHour = d["nightStartHour"].as<uint8_t>();
+                }
+                if (!d["nightEnd"].isNull()) {
+                    cfg.display.nightEndHour = d["nightEnd"].as<uint8_t>();
+                } else if (!d["nightEndHour"].isNull()) {
+                    cfg.display.nightEndHour = d["nightEndHour"].as<uint8_t>();
+                }
+            }
+
+            if (doc["wifi"].is<JsonObject>()) {
+                JsonObjectConst w = doc["wifi"].as<JsonObjectConst>();
+                if (!w["staEnabled"].isNull()) cfg.wifi.staEnabled = w["staEnabled"].as<bool>();
+                if (w["ssid"].is<const char*>()) {
+                    copyStr(cfg.wifi.staSsid, sizeof(cfg.wifi.staSsid), w["ssid"].as<const char*>());
+                }
+                // Web UI omits password when unchanged; explicit "" or clearPassword:true clears it.
+                if (w["clearPassword"].as<bool>()) {
+                    cfg.wifi.staPass[0] = '\0';
+                } else if (w["password"].is<const char*>()) {
+                    copyStr(cfg.wifi.staPass, sizeof(cfg.wifi.staPass), w["password"].as<const char*>());
+                }
+                if (!w["txPowerDbm"].isNull()) {
+                    const float dbm = w["txPowerDbm"].as<float>();
+                    int clamped = static_cast<int>(std::floor(dbm));
+                    if (clamped < 8) clamped = 8;
+                    if (clamped > 20) clamped = 20;
+                    cfg.wifi.txPowerDbm = static_cast<int8_t>(clamped);
+                }
+                if (!w["staticIp"].isNull()) {
+                    cfg.wifi.useStaticIp = w["staticIp"].as<bool>();
+                } else if (!w["useStaticIp"].isNull()) {
+                    cfg.wifi.useStaticIp = w["useStaticIp"].as<bool>();
+                }
+                if (w["ip"].is<const char*>()) {
+                    copyStr(cfg.wifi.staticIp, sizeof(cfg.wifi.staticIp), w["ip"].as<const char*>());
+                }
+                if (w["gateway"].is<const char*>()) {
+                    copyStr(cfg.wifi.gateway, sizeof(cfg.wifi.gateway), w["gateway"].as<const char*>());
+                }
+                if (w["subnet"].is<const char*>()) {
+                    copyStr(cfg.wifi.subnet, sizeof(cfg.wifi.subnet), w["subnet"].as<const char*>());
+                }
+                if (w["dns"].is<const char*>()) {
+                    copyStr(cfg.wifi.dns, sizeof(cfg.wifi.dns), w["dns"].as<const char*>());
+                }
+                if (!w["apEnabled"].isNull()) cfg.wifi.apEnabled = w["apEnabled"].as<bool>();
+                if (w["apSsid"].is<const char*>()) {
+                    const char* s = w["apSsid"].as<const char*>();
+                    if (s && s[0] != '\0') {
+                        copyStr(cfg.wifi.apSsid, sizeof(cfg.wifi.apSsid), s);
                     }
-                    copyStr(cfg.wifi.apPass, sizeof(cfg.wifi.apPass), pw);
+                }
+                if (w["clearApPassword"].as<bool>()) {
+                    cfg.wifi.apPass[0] = '\0';
+                } else if (w["apPassword"].is<const char*>()) {
+                    const char* pw = w["apPassword"].as<const char*>();
+                    copyStr(cfg.wifi.apPass, sizeof(cfg.wifi.apPass), pw ? pw : "");
+                }
+                if (!w["apAutoOffSec"].isNull()) {
+                    cfg.wifi.apAutoOffSec = clampU16(w["apAutoOffSec"]);
+                }
+                if (w["hostname"].is<const char*>()) {
+                    const char* h = w["hostname"].as<const char*>();
+                    if (h && h[0] != '\0') {
+                        copyStr(cfg.wifi.hostname, sizeof(cfg.wifi.hostname), h);
+                    }
                 }
             }
-            if (!w["apAutoOffSec"].isNull()) {
-                cfg.wifi.apAutoOffSec = clampU16(w["apAutoOffSec"]);
-            }
-            if (w["hostname"].is<const char*>()) {
-                const char* h = w["hostname"].as<const char*>();
-                if (h && h[0] != '\0') {
-                    copyStr(cfg.wifi.hostname, sizeof(cfg.wifi.hostname), h);
-                }
-            }
-        }
 
-        if (doc["ntp"].is<JsonObject>()) {
-            JsonObject n = doc["ntp"].as<JsonObject>();
-            if (!n["enabled"].isNull()) cfg.ntp.enabled = n["enabled"].as<bool>();
-            if (n["server"].is<const char*>()) {
-                const char* s = n["server"].as<const char*>();
-                if (s && s[0] != '\0') {
-                    copyStr(cfg.ntp.server, sizeof(cfg.ntp.server), s);
+            if (doc["ntp"].is<JsonObject>()) {
+                JsonObjectConst n = doc["ntp"].as<JsonObjectConst>();
+                if (!n["enabled"].isNull()) cfg.ntp.enabled = n["enabled"].as<bool>();
+                if (n["server"].is<const char*>()) {
+                    const char* s = n["server"].as<const char*>();
+                    if (s && s[0] != '\0') {
+                        copyStr(cfg.ntp.server, sizeof(cfg.ntp.server), s);
+                    }
                 }
+                if (!n["tzOffsetMin"].isNull()) cfg.ntp.tzOffsetMin = n["tzOffsetMin"].as<int16_t>();
             }
-            if (!n["tzOffsetMin"].isNull()) cfg.ntp.tzOffsetMin = n["tzOffsetMin"].as<int16_t>();
-        }
 
-        if (doc["mqtt"].is<JsonObject>()) {
-            JsonObject m = doc["mqtt"].as<JsonObject>();
-            if (!m["enabled"].isNull())     cfg.mqtt.enabled     = m["enabled"].as<bool>();
-            if (!m["haDiscovery"].isNull()) cfg.mqtt.haDiscovery = m["haDiscovery"].as<bool>();
-            if (m["host"].is<const char*>()) {
-                copyStr(cfg.mqtt.host, sizeof(cfg.mqtt.host), m["host"].as<const char*>());
-            }
-            if (!m["port"].isNull()) cfg.mqtt.port = clampU16(m["port"]);
-            if (m["user"].is<const char*>()) {
-                copyStr(cfg.mqtt.user, sizeof(cfg.mqtt.user), m["user"].as<const char*>());
-            }
-            if (m["password"].is<const char*>()) {
-                const char* pw = m["password"].as<const char*>();
-                if (pw && pw[0] != '\0') {
-                    copyStr(cfg.mqtt.pass, sizeof(cfg.mqtt.pass), pw);
+            if (doc["mqtt"].is<JsonObject>()) {
+                JsonObjectConst m = doc["mqtt"].as<JsonObjectConst>();
+                if (!m["enabled"].isNull())     cfg.mqtt.enabled     = m["enabled"].as<bool>();
+                if (!m["haDiscovery"].isNull()) cfg.mqtt.haDiscovery = m["haDiscovery"].as<bool>();
+                if (m["host"].is<const char*>()) {
+                    copyStr(cfg.mqtt.host, sizeof(cfg.mqtt.host), m["host"].as<const char*>());
+                }
+                if (!m["port"].isNull()) cfg.mqtt.port = clampU16(m["port"]);
+                if (m["user"].is<const char*>()) {
+                    copyStr(cfg.mqtt.user, sizeof(cfg.mqtt.user), m["user"].as<const char*>());
+                }
+                if (m["clearPassword"].as<bool>()) {
+                    cfg.mqtt.pass[0] = '\0';
+                } else if (m["password"].is<const char*>()) {
+                    copyStr(cfg.mqtt.pass, sizeof(cfg.mqtt.pass), m["password"].as<const char*>());
+                }
+                if (m["topicPrefix"].is<const char*>()) {
+                    const char* p = m["topicPrefix"].as<const char*>();
+                    if (p && p[0] != '\0') {
+                        copyStr(cfg.mqtt.topicPrefix, sizeof(cfg.mqtt.topicPrefix), p);
+                    }
+                }
+                if (m["haDiscoveryPrefix"].is<const char*>()) {
+                    const char* p = m["haDiscoveryPrefix"].as<const char*>();
+                    if (p && p[0] != '\0') {
+                        copyStr(cfg.mqtt.haDiscoveryPrefix, sizeof(cfg.mqtt.haDiscoveryPrefix), p);
+                    }
+                }
+                if (!m["intervalSec"].isNull()) {
+                    cfg.mqtt.publishIntervalSec = clampU16(m["intervalSec"]);
+                } else if (!m["publishIntervalSec"].isNull()) {
+                    cfg.mqtt.publishIntervalSec = clampU16(m["publishIntervalSec"]);
                 }
             }
-            if (m["topicPrefix"].is<const char*>()) {
-                const char* p = m["topicPrefix"].as<const char*>();
-                if (p && p[0] != '\0') {
-                    copyStr(cfg.mqtt.topicPrefix, sizeof(cfg.mqtt.topicPrefix), p);
-                }
-            }
-            if (m["haDiscoveryPrefix"].is<const char*>()) {
-                const char* p = m["haDiscoveryPrefix"].as<const char*>();
-                if (p && p[0] != '\0') {
-                    copyStr(cfg.mqtt.haDiscoveryPrefix, sizeof(cfg.mqtt.haDiscoveryPrefix), p);
-                }
-            }
-            if (!m["intervalSec"].isNull()) {
-                cfg.mqtt.publishIntervalSec = clampU16(m["intervalSec"]);
-            } else if (!m["publishIntervalSec"].isNull()) {
-                cfg.mqtt.publishIntervalSec = clampU16(m["publishIntervalSec"]);
-            }
-        }
 
-        if (doc["auth"].is<JsonObject>()) {
-            JsonObject a = doc["auth"].as<JsonObject>();
-            if (!a["enabled"].isNull()) cfg.auth.enabled = a["enabled"].as<bool>();
-            if (a["user"].is<const char*>()) {
-                const char* u = a["user"].as<const char*>();
-                if (u && u[0] != '\0') {
-                    copyStr(cfg.auth.user, sizeof(cfg.auth.user), u);
+            if (doc["auth"].is<JsonObject>()) {
+                JsonObjectConst a = doc["auth"].as<JsonObjectConst>();
+                if (!a["enabled"].isNull()) cfg.auth.enabled = a["enabled"].as<bool>();
+                if (a["user"].is<const char*>()) {
+                    const char* u = a["user"].as<const char*>();
+                    if (u && u[0] != '\0') {
+                        copyStr(cfg.auth.user, sizeof(cfg.auth.user), u);
+                    }
+                }
+                if (a["password"].is<const char*>()) {
+                    const char* pw = a["password"].as<const char*>();
+                    if (pw && pw[0] != '\0') {
+                        copyStr(cfg.auth.pass, sizeof(cfg.auth.pass), pw);
+                    }
                 }
             }
-            if (a["password"].is<const char*>()) {
-                const char* pw = a["password"].as<const char*>();
-                if (pw && pw[0] != '\0') {
-                    copyStr(cfg.auth.pass, sizeof(cfg.auth.pass), pw);
-                }
-            }
-        }
+        });
 
-        if (!deps.configStore->saveConfig(cfg)) {
+        if (!saved) {
             sendError(req, 500, "Failed to save config");
             return;
         }
@@ -914,7 +992,7 @@ struct WebServer::Impl {
     }
 
     void handlePostTasks(AsyncWebServerRequest* req) {
-        if (!checkAuth(req)) {
+        if (!checkMutationAllowed(req)) {
             cleanupBodyBuffer(req);
             return;
         }
@@ -981,7 +1059,7 @@ struct WebServer::Impl {
 
             const uint32_t newId = deps.scheduler->addCondTask(src, met, op, val, mins, en);
             if (newId == 0) {
-                sendError(req, 400, "Invalid conditional task");
+                sendError(req, 400, "Invalid conditional task or limit reached");
                 return;
             }
             JsonDocument resp;
@@ -1010,7 +1088,7 @@ struct WebServer::Impl {
 
         const uint32_t newId = deps.scheduler->addPeriodTask(tt, sh, sm, eh, em, rep, wd, en);
         if (newId == 0) {
-            sendError(req, 400, "Invalid period task");
+            sendError(req, 400, "Invalid period task or limit reached");
             return;
         }
         JsonDocument resp;
@@ -1020,7 +1098,7 @@ struct WebServer::Impl {
     }
 
     void handleDeleteTasks(AsyncWebServerRequest* req) {
-        if (!checkAuth(req)) return;
+        if (!checkMutationAllowed(req)) return;
         if (!deps.scheduler) {
             sendError(req, 503, "Scheduler unavailable");
             return;
@@ -1089,6 +1167,11 @@ struct WebServer::Impl {
                 }
             });
 
+            if (!isSameOrigin(req)) {
+                st->originFailed = true;
+                copyStr(st->error, sizeof(st->error), "Cross-origin request forbidden");
+                return;
+            }
             const AuthConfig a = auth;
             if (a.enabled && a.user[0] != '\0' && !req->authenticate(a.user, a.pass)) {
                 st->authFailed = true;
@@ -1150,6 +1233,7 @@ struct WebServer::Impl {
 
     void handleOtaComplete(AsyncWebServerRequest* req) {
         bool ok         = false;
+        bool originFail = false;
         bool authFail   = false;
         bool busy       = false;
         char errMsg[96] = "";
@@ -1157,9 +1241,10 @@ struct WebServer::Impl {
             LockGuard lock(mutex);
             auto* st = static_cast<OtaRequestState*>(req->_tempObject);
             if (st) {
-                ok       = st->success;
-                authFail = st->authFailed;
-                busy     = st->busy;
+                ok         = st->success;
+                originFail = st->originFailed;
+                authFail   = st->authFailed;
+                busy       = st->busy;
                 copyStr(errMsg, sizeof(errMsg), st->error);
                 if (st->ownsSession && !ok && otaActive) {
                     Update.abort();
@@ -1171,6 +1256,10 @@ struct WebServer::Impl {
             }
         }
 
+        if (originFail || !isSameOrigin(req)) {
+            sendError(req, 403, "Cross-origin request forbidden");
+            return;
+        }
         if (authFail || !checkAuth(req)) {
             if (authFail) {
                 req->requestAuthentication(AsyncAuthType::AUTH_BASIC, AUTH_REALM);
@@ -1209,7 +1298,7 @@ struct WebServer::Impl {
     }
 
     void handleOtaBegin(AsyncWebServerRequest* req) {
-        if (!checkAuth(req)) {
+        if (!checkMutationAllowed(req)) {
             cleanupBodyBuffer(req);
             return;
         }
@@ -1319,6 +1408,10 @@ struct WebServer::Impl {
             req->_tempObject = buf;
             req->onDisconnect([req]() { cleanupOtaChunkBuffer(req); });
 
+            if (!isSameOrigin(req)) {
+                buf->originFailed = true;
+                return;
+            }
             // Avoid allocating up to 32KB heap for unauthenticated requests
             const AuthConfig a = getAuthSnapshot();
             if (a.enabled && a.user[0] != '\0' && !req->authenticate(a.user, a.pass)) {
@@ -1341,7 +1434,7 @@ struct WebServer::Impl {
         }
 
         auto* buf = static_cast<OtaChunkBuffer*>(req->_tempObject);
-        if (!buf || buf->authFailed || buf->overflow || buf->allocErr || !buf->data) return;
+        if (!buf || buf->originFailed || buf->authFailed || buf->overflow || buf->allocErr || !buf->data) return;
 
         if (index > buf->capacity || len > buf->capacity - index) {
             buf->overflow = true;
@@ -1361,6 +1454,10 @@ struct WebServer::Impl {
         req->_tempObject = nullptr;
         std::unique_ptr<OtaChunkBuffer> buf(rawBuf);
 
+        if ((buf && buf->originFailed) || !isSameOrigin(req)) {
+            sendError(req, 403, "Cross-origin request forbidden");
+            return;
+        }
         if ((buf && buf->authFailed) || !checkAuth(req)) {
             if (buf && buf->authFailed) {
                 req->requestAuthentication(AsyncAuthType::AUTH_BASIC, AUTH_REALM);
@@ -1498,7 +1595,7 @@ struct WebServer::Impl {
 
     void handleOtaFinish(AsyncWebServerRequest* req) {
         cleanupBodyBuffer(req);
-        if (!checkAuth(req)) return;
+        if (!checkMutationAllowed(req)) return;
 
         const esp_partition_t* part = nullptr;
         size_t                 totalSize = 0;
@@ -1569,7 +1666,7 @@ struct WebServer::Impl {
 
     void handleOtaAbort(AsyncWebServerRequest* req) {
         cleanupBodyBuffer(req);
-        if (!checkAuth(req)) return;
+        if (!checkMutationAllowed(req)) return;
         {
             LockGuard lock(mutex);
             if (chunkOta.verifying) {
@@ -1604,21 +1701,29 @@ bool WebServer::begin(const WebServerDeps& deps) {
         if (deps.configStore) {
             _impl->auth = deps.configStore->getConfig().auth;
         }
-        _impl->syncEventSourceAuthLocked();
     }
 
-    // Global CORS headers
-    DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
-    DefaultHeaders::Instance().addHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-    DefaultHeaders::Instance().addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-
-    // SSE /api/events with client cap & immediate telemetry snapshot
-    _impl->events.onConnect([this](AsyncEventSourceClient* client) {
-        if (!client) return;
-        if (_impl->events.count() > MAX_SSE_CLIENTS) {
-            client->close();
+    // SSE /api/events: enforce thread-safe Basic Auth (with unified AUTH_REALM and empty-pass
+    // safety) and hard client cap BEFORE AsyncEventSourceClient is constructed (prevents permanent
+    // client leak & off-by-one cap in ESPAsyncWebServer::_addClient).
+    _impl->events.addMiddleware([this](AsyncWebServerRequest* req, ArMiddlewareNext next) {
+        if (!_impl->checkAuth(req)) {
             return;
         }
+        if (_impl->events.count() >= MAX_SSE_CLIENTS) {
+            auto* resp = req->beginResponse(503, "application/json; charset=utf-8",
+                                            "{\"ok\":false,\"error\":\"Too many SSE clients\"}");
+            resp->addHeader("Cache-Control", "no-store");
+            resp->addHeader("Retry-After", "5");
+            req->send(resp);
+            return;
+        }
+        next();
+    });
+
+    // Send immediate telemetry snapshot upon SSE connect
+    _impl->events.onConnect([this](AsyncEventSourceClient* client) {
+        if (!client) return;
         String snap = _impl->buildLiveTelemetryString();
         client->send(snap.c_str(), "telemetry", millis(), 3000);
     });
@@ -1679,7 +1784,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
     _impl->server.on(
         "/api/power", HTTP_POST,
         [this](AsyncWebServerRequest* req) {
-            if (!_impl->checkAuth(req)) { cleanupBodyBuffer(req); return; }
+            if (!_impl->checkMutationAllowed(req)) { cleanupBodyBuffer(req); return; }
             JsonDocument doc;
             if (!parseRequestJson(req, doc)) return;
             if (doc["on"].isNull()) {
@@ -1700,7 +1805,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
     _impl->server.on(
         "/api/fan", HTTP_POST,
         [this](AsyncWebServerRequest* req) {
-            if (!_impl->checkAuth(req)) { cleanupBodyBuffer(req); return; }
+            if (!_impl->checkMutationAllowed(req)) { cleanupBodyBuffer(req); return; }
             JsonDocument doc;
             if (!parseRequestJson(req, doc)) return;
             if (doc["pct"].isNull()) {
@@ -1724,7 +1829,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
     _impl->server.on(
         "/api/countdown", HTTP_POST,
         [this](AsyncWebServerRequest* req) {
-            if (!_impl->checkAuth(req)) { cleanupBodyBuffer(req); return; }
+            if (!_impl->checkMutationAllowed(req)) { cleanupBodyBuffer(req); return; }
             JsonDocument doc;
             if (!parseRequestJson(req, doc)) return;
             uint32_t seconds = 0;
@@ -1756,7 +1861,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
     _impl->server.on(
         "/api/display", HTTP_POST,
         [this](AsyncWebServerRequest* req) {
-            if (!_impl->checkAuth(req)) { cleanupBodyBuffer(req); return; }
+            if (!_impl->checkMutationAllowed(req)) { cleanupBodyBuffer(req); return; }
             JsonDocument doc;
             if (!parseRequestJson(req, doc)) return;
             AppEvent ev;
@@ -1782,7 +1887,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
         "/api/energy/reset", HTTP_POST,
         [this](AsyncWebServerRequest* req) {
             cleanupBodyBuffer(req);
-            if (!_impl->checkAuth(req)) return;
+            if (!_impl->checkMutationAllowed(req)) return;
             if (_impl->deps.postEvent) {
                 AppEvent ev;
                 ev.type = AppEventType::ENERGY_RESET;
@@ -1797,7 +1902,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
         "/api/faults/clear", HTTP_POST,
         [this](AsyncWebServerRequest* req) {
             cleanupBodyBuffer(req);
-            if (!_impl->checkAuth(req)) return;
+            if (!_impl->checkMutationAllowed(req)) return;
             if (_impl->deps.postEvent) {
                 AppEvent ev;
                 ev.type = AppEventType::FAULT_CLEAR;
@@ -1825,7 +1930,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
         "/api/time/sync", HTTP_POST,
         [this](AsyncWebServerRequest* req) {
             cleanupBodyBuffer(req);
-            if (!_impl->checkAuth(req)) return;
+            if (!_impl->checkMutationAllowed(req)) return;
             if (!_impl->deps.netManager) {
                 sendError(req, 503, "NetManager unavailable");
                 return;
@@ -1894,7 +1999,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
         "/api/reboot", HTTP_POST,
         [this](AsyncWebServerRequest* req) {
             cleanupBodyBuffer(req);
-            if (!_impl->checkAuth(req)) return;
+            if (!_impl->checkMutationAllowed(req)) return;
             sendOk(req);
             _impl->scheduleAction(PendingAction::REBOOT, ACTION_DELAY_MS);
         },
@@ -1905,16 +2010,16 @@ bool WebServer::begin(const WebServerDeps& deps) {
         "/api/factory-reset", HTTP_POST,
         [this](AsyncWebServerRequest* req) {
             cleanupBodyBuffer(req);
-            if (!_impl->checkAuth(req)) return;
+            if (!_impl->checkMutationAllowed(req)) return;
             sendOk(req);
             _impl->scheduleAction(PendingAction::FACTORY_RESET, ACTION_DELAY_MS);
         },
         nullptr, accumulateJsonBody);
 
-    // NotFound: CORS OPTIONS preflight, 404 JSON for /api/*, captive portal redirect when AP active
+    // NotFound: reject cross-origin OPTIONS preflight, 404 JSON for /api/*, captive portal redirect when AP active
     _impl->server.onNotFound([this](AsyncWebServerRequest* req) {
         if (req->method() == HTTP_OPTIONS) {
-            req->send(204);
+            sendError(req, 403, "Cross-origin preflight not allowed");
             return;
         }
         if (req->url().startsWith("/api/")) {
@@ -1941,9 +2046,19 @@ bool WebServer::begin(const WebServerDeps& deps) {
 }
 
 void WebServer::applyAuthConfig(const AuthConfig& auth) {
-    LockGuard lock(_impl->mutex);
-    _impl->auth = auth;
-    _impl->syncEventSourceAuthLocked();
+    bool shouldCloseSse = false;
+    {
+        LockGuard lock(_impl->mutex);
+        const bool changed = (_impl->auth != auth);
+        if (changed && auth.enabled) {
+            // Revoke existing SSE streams whenever auth is enabled or credentials change
+            shouldCloseSse = true;
+        }
+        _impl->auth = auth;
+    }
+    if (shouldCloseSse && _impl->started) {
+        _impl->events.close();
+    }
 }
 
 void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
@@ -1969,9 +2084,17 @@ void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
 
     JsonDocument doc;
     buildTelemetryJson(doc, telem, disp, wifi, mqtt, countdownSec, timeSynced, timeStr);
-    String payload;
-    serializeJson(doc, payload);
-    _impl->events.send(payload.c_str(), "telemetry", millis());
+
+    // Serialize into fixed stack buffer to eliminate 1 Hz heap String reallocations
+    char buf[896];
+    const size_t n = serializeJson(doc, buf, sizeof(buf));
+    if (n > 0 && n < sizeof(buf)) {
+        _impl->events.send(buf, "telemetry", millis());
+    } else {
+        String payload;
+        serializeJson(doc, payload);
+        _impl->events.send(payload.c_str(), "telemetry", millis());
+    }
 }
 
 void WebServer::loop() {

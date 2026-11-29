@@ -174,6 +174,7 @@ void buttonTaskFunc(void* /*arg*/) {
 // Dedicated 1 Hz PMBus Telemetry + Offline Scheduler Task
 // ============================================================================
 void pmbusSchedulerTaskFunc(void* /*arg*/) {
+    bool     prevOnline      = false;
     bool     prevPowerOn     = false;
     bool     prevOverTemp    = false;
     bool     prevFanStall    = false;
@@ -185,11 +186,19 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
     TickType_t lastWake = xTaskGetTickCount();
     for (;;) {
         gPmbus.poll();
-        const PsuTelemetry telem = gPmbus.getTelemetry();
-        const AppConfig    cfg   = gConfigStore.getConfig();
+        const PsuTelemetry                    telem = gPmbus.getTelemetry();
+        const ConfigStore::PmbusRuntimeConfig rtCfg = gConfigStore.getPmbusRuntimeConfig();
 
-        // Tick offline countdown + conditional tasks + NTP period tasks
-        gScheduler.tick(telem, gNet.isTimeSynced());
+        // Apply saved manual fan target when PSU comes online (boot or hot-reconnect)
+        if (telem.online && !prevOnline) {
+            if (rtCfg.fanTargetPct > 0) {
+                gPmbus.setFanSpeedPct(rtCfg.fanTargetPct);
+            }
+        }
+        prevOnline = telem.online;
+
+        // Tick offline countdown + conditional tasks + NTP period tasks (thread-safe tz offset)
+        gScheduler.tick(telem, gNet.isTimeSynced(), gNet.getTzOffsetMin());
 
         // Wear-leveled periodic kWh energy save
         if (telem.online) {
@@ -207,14 +216,14 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
             postAppEvent(ev);
         }
 
-        // Detect load-step wake (|delta Wout| >= cfg.display.loadDeltaW sustained 2s)
-        if (telem.online && cfg.display.wakeOnLoad) {
+        // Detect load-step wake (|delta Wout| >= rtCfg.loadDeltaW sustained 2s)
+        if (telem.online && rtCfg.wakeOnLoad) {
             if (!baselineInit) {
                 baselineWout = telem.wout;
                 baselineInit = true;
             } else {
                 const float delta = std::fabs(telem.wout - baselineWout);
-                if (delta >= cfg.display.loadDeltaW) {
+                if (delta >= rtCfg.loadDeltaW) {
                     if (++loadStepStreak >= 2) {
                         baselineWout = telem.wout;
                         loadStepStreak = 0;
@@ -276,9 +285,7 @@ void handleAppEvent(const AppEvent& ev) {
         case AppEventType::FAN_SET: {
             const uint8_t pct = static_cast<uint8_t>(ev.arg1 < 0 ? 0 : (ev.arg1 > 100 ? 100 : ev.arg1));
             gPmbus.setFanSpeedPct(pct);
-            AppConfig cfg = gConfigStore.getConfig();
-            cfg.fanTargetPct = pct;
-            gConfigStore.saveConfig(cfg);
+            gConfigStore.updateConfig([pct](AppConfig& cfg) { cfg.fanTargetPct = pct; });
             gDisplay.setFanTargetPct(pct);
             gImmediateSync = true;
             break;
@@ -288,9 +295,7 @@ void handleAppEvent(const AppEvent& ev) {
             if (ev.arg3 <= 100u) {
                 const uint8_t bri = static_cast<uint8_t>(ev.arg3);
                 gDisplay.setBrightness(bri);
-                AppConfig cfg = gConfigStore.getConfig();
-                cfg.display.brightness = bri;
-                gConfigStore.saveConfig(cfg);
+                gConfigStore.updateConfig([bri](AppConfig& cfg) { cfg.display.brightness = bri; });
             }
             if (ev.arg1 == 0) {
                 gDisplay.setScreenOn(false);
@@ -315,6 +320,7 @@ void handleAppEvent(const AppEvent& ev) {
             gDisplay.setAcAutoOn(cfg.acAutoOn);
             gDisplay.setStaEnabled(cfg.wifi.staEnabled);
             gDisplay.setFanTargetPct(cfg.fanTargetPct);
+            gDisplay.setTzOffsetMin(cfg.ntp.tzOffsetMin);
             gNet.applyWifiConfig(cfg.wifi);
             gNet.applyNtpConfig(cfg.ntp);
             gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec);
@@ -325,7 +331,9 @@ void handleAppEvent(const AppEvent& ev) {
         }
 
         case AppEventType::TASKS_CHANGED: {
-            gConfigStore.saveTasks(gScheduler.getPeriodTasks(), gScheduler.getCondTasks());
+            if (!gConfigStore.saveTasks(gScheduler.getPeriodTasks(), gScheduler.getCondTasks())) {
+                Serial.println("[Main] Warning: failed to persist scheduled tasks to NVS");
+            }
             break;
         }
 
@@ -460,6 +468,7 @@ void setup() {
     gDisplay.setAcAutoOn(cfg.acAutoOn);
     gDisplay.setStaEnabled(cfg.wifi.staEnabled);
     gDisplay.setFanTargetPct(cfg.fanTargetPct);
+    gDisplay.setTzOffsetMin(cfg.ntp.tzOffsetMin);
 
     // 3. Initialize PMBus hardware & restore persisted energy counters
     gPmbus.begin(&Wire1, PIN_PMBUS_SDA, PIN_PMBUS_SCL, PIN_SW_PSON, PIN_SW_PSKILL, PMBUS_ADDR);
@@ -499,9 +508,7 @@ void setup() {
     gDisplay.onFanCommit = [](uint8_t pct) {
         if (pct > 100) pct = 100;
         gPmbus.setFanSpeedPct(pct);
-        AppConfig c = gConfigStore.getConfig();
-        c.fanTargetPct = pct;
-        gConfigStore.saveConfig(c);
+        gConfigStore.updateConfig([pct](AppConfig& c) { c.fanTargetPct = pct; });
         gDisplay.setFanTargetPct(pct);
         gImmediateSync = true;
     };
@@ -513,32 +520,31 @@ void setup() {
         postAppEvent(ev);
     };
     gDisplay.onAutoOffCommit = [](uint16_t sec) {
-        AppConfig c = gConfigStore.getConfig();
-        c.display.offOnSec = sec;
-        gConfigStore.saveConfig(c);
-        gMqtt.syncRuntimeConfig(c.acAutoOn, c.display.offOnSec);
+        AppConfig updated;
+        gConfigStore.updateConfig([sec](AppConfig& c) { c.display.offOnSec = sec; }, &updated);
+        gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec);
         gImmediateSync = true;
     };
     gDisplay.onAcAutoOnCommit = [](bool acAutoOn) {
-        AppConfig c = gConfigStore.getConfig();
-        c.acAutoOn = acAutoOn;
-        gConfigStore.saveConfig(c);
-        gMqtt.syncRuntimeConfig(c.acAutoOn, c.display.offOnSec);
+        AppConfig updated;
+        gConfigStore.updateConfig([acAutoOn](AppConfig& c) { c.acAutoOn = acAutoOn; }, &updated);
+        gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec);
         gImmediateSync = true;
     };
     gDisplay.onStaToggleRequest = [](bool staEn) {
-        AppConfig c = gConfigStore.getConfig();
-        c.wifi.staEnabled = staEn;
         bool apForced = false;
-        if (!staEn && !c.wifi.apEnabled) {
-            c.wifi.apEnabled = true;
-            apForced = true;
-        }
-        gConfigStore.saveConfig(c);
-        gDisplay.setStaEnabled(c.wifi.staEnabled);
-        gNet.applyWifiConfig(c.wifi);
+        AppConfig updated;
+        gConfigStore.updateConfig([staEn, &apForced](AppConfig& c) {
+            c.wifi.staEnabled = staEn;
+            if (!staEn && !c.wifi.apEnabled) {
+                c.wifi.apEnabled = true;
+                apForced = true;
+            }
+        }, &updated);
+        gDisplay.setStaEnabled(updated.wifi.staEnabled);
+        gNet.applyWifiConfig(updated.wifi);
         if (staEn) {
-            gDisplay.showToast(c.wifi.staSsid[0] != '\0' ? "WiFi STA: ON" : "STA ON (No SSID)", 1800);
+            gDisplay.showToast(updated.wifi.staSsid[0] != '\0' ? "WiFi STA: ON" : "STA ON (No SSID)", 1800);
         } else if (apForced) {
             gDisplay.showToast("STA OFF (AP ON)", 2000);
         } else {
@@ -584,11 +590,10 @@ void setup() {
         postAppEvent(ev);
     };
     gMqtt.onAcAutoOnCmd = [](bool acOn) {
-        AppConfig c = gConfigStore.getConfig();
-        c.acAutoOn = acOn;
-        gConfigStore.saveConfig(c);
+        AppConfig updated;
+        gConfigStore.updateConfig([acOn](AppConfig& c) { c.acAutoOn = acOn; }, &updated);
         gDisplay.setAcAutoOn(acOn);
-        gMqtt.syncRuntimeConfig(c.acAutoOn, c.display.offOnSec);
+        gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec);
         gImmediateSync = true;
     };
     gMqtt.onDisplayCmd = [](bool on, uint8_t bri) {
@@ -599,9 +604,7 @@ void setup() {
         postAppEvent(ev);
     };
     gMqtt.onScreenOffTimeoutCmd = [](uint16_t sec) {
-        AppConfig c = gConfigStore.getConfig();
-        c.display.offOnSec = sec;
-        gConfigStore.saveConfig(c);
+        gConfigStore.updateConfig([sec](AppConfig& c) { c.display.offOnSec = sec; });
         AppEvent ev;
         ev.type = AppEventType::CONFIG_CHANGED;
         postAppEvent(ev);
@@ -650,7 +653,7 @@ void setup() {
 
     // 9. Launch FreeRTOS worker tasks
     xTaskCreatePinnedToCore(buttonTaskFunc, "ButtonTask", 3072, nullptr, 3, &gButtonTask, 1);
-    xTaskCreatePinnedToCore(pmbusSchedulerTaskFunc, "PmbusTask", 4096, nullptr, 2, &gPmbusTask, 1);
+    xTaskCreatePinnedToCore(pmbusSchedulerTaskFunc, "PmbusTask", 8192, nullptr, 2, &gPmbusTask, 1);
 
     // 10. Subscribe main loop to Task Watchdog
     setupWatchdog();
