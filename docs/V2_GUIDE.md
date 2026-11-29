@@ -25,8 +25,8 @@ v2 基于 **PlatformIO + ESP32 Arduino Core 3.x（ESP-IDF 5.x）** 重构，保�
 | --- | --- | --- |
 | **OLED 界面** | 静态硬编码页面、无节流全帧狂刷、纯白反显色块 | **Astra / WouoUI 风格非线性缓动动画**（30–60 FPS 过渡、空闲 1–2 Hz 脏刷新）、4 页仪表盘（含 60 点实时功率折线图）+ 滑动高亮菜单 |
 | **息屏与防烧屏** | 默认 100% 亮度常亮，无息屏能力，24/7 待机极易烧屏 | **4 状态电源状态机**（`ACTIVE → DIM → SCREENSAVER → SLEEP`）、`0xAE` 硬件关屏停 I2C、60s 1px 像素微移（Orbiting）、夜间模式、默认 65% 亮度 |
-| **Web UI 与弱网体验** | Vue + Vuetify SPA，**918 KB / 7 个请求**（LittleFS/SPIFFS），弱网加载失败或白屏 | **16 KB 单文件 Gzipped PROGMEM 内嵌网页**（`15.77 KB`、1 个请求、缩小 **~57×**），`ETag` + `immutable` 缓存，SSE `/api/events` 推送 + 自动降级轮询 |
-| **Home Assistant** | 不支持 | **原生 ESP-IDF MQTT + HA Auto-Discovery**，LWT 离线检测、HA 重启自动重发配置、22 个开箱实体 + Energy Dashboard |
+| **Web UI 与弱网体验** | Vue + Vuetify SPA，**918 KB / 7 个请求**（LittleFS/SPIFFS），弱网加载失败或白屏 | **16 KB 单文件 Gzipped PROGMEM 内嵌网页**（`15.98 KB`、1 个请求、缩小 **~57×**），`Cache-Control: no-cache` + `ETag`（命中返回 `304 Not Modified`，重复加载近似零流量且 OTA 升级后立即刷新），SSE `/api/events` 推送 + 自动降级轮询 |
+| **Home Assistant** | 不支持 | **原生 ESP-IDF MQTT + HA Auto-Discovery**，LWT 离线检测、HA 重启自动重发配置、28 个开箱实体 + Energy Dashboard |
 | **固件升级（OTA）** | 仅预留分区，无 OTA 代码，每次升级需拆壳接串口 | **Web OTA 浏览器直刷** + **15 秒健康运行自动校验与崩溃回滚**（`esp_ota_mark_app_valid_cancel_rollback`） |
 | **PMBus 故障与电量** | 未轮询 `STATUS_WORD`，`EIN/EOUT` 读取有 Bug 且未展示 | 完整解析 `STATUS_WORD (0x79)` 及子系统故障、支持一键 `Clear Faults`、过温（≥75°C）/ 风扇停转告警、软件积分 `kWh` + 磨损均衡 NVS 存储 + 转换效率 `Eff%` |
 | **Flash 兼容性** | Arduino IDE 手动切换分区 | PlatformIO 原生支持 **`esp32s3_8mb` 与 `esp32s3_16mb`**，自动打包 `*_factory.bin` 和 `*_ota.bin`，CI 自动构建发布 |
@@ -219,12 +219,15 @@ Flipper Zero 原生支持 3.3V CMOS 电平的 `USB-UART Bridge`，可直接替�
 | --- | --- | --- |
 | **息屏 / 调暗 / 屏保**<br>(`SLEEP` / `DIM` / `SCREENSAVER`) | **任意键单击 / 双击 / 长按** | **仅唤醒屏幕并吞掉本次按键事件**（防止盲按误开关 12V 主输出） |
 | **亮屏主页 (`ACTIVE`)** | `Right (>)` **单击** | 依次切换 4 个监控主页（平滑水平滑动动画） |
-| **亮屏主页 (`ACTIVE`)** | `Right (>)` **双击** | **立即手动息屏 / 亮屏切换**（快速进入 `SLEEP`） |
-| **亮屏主页 (`ACTIVE`)** | `Left (SET)` **单击** | 切换主 12V 电源输出 ON / OFF（带弹窗提示） |
+| **亮屏主页 (`ACTIVE`)** | `Right (>)` **双击** | **立即手动息屏**（快速进入 `SLEEP`；息屏状态下按任意键唤醒） |
+| **亮屏主页 (`ACTIVE`)** | `Right (>)` **长按（≥1 秒）** | 非 Page 0 时快速返回 **Page 0**；已在 Page 0 时进入 **Settings 设置菜单** |
+| **亮屏主页 (`ACTIVE`)** | `Left (SET)` **单击** | **两步安全开关机确认**：首次点击弹出 3 秒确认提示，3 秒内再次单击切换主 12V 电源输出 ON / OFF |
+| **亮屏主页 (`ACTIVE`)** | `Left (SET)` **双击** | **立即切换**主 12V 电源输出 ON / OFF（跳过二次确认，带弹窗提示） |
 | **亮屏主页 (`ACTIVE`)** | `Left (SET)` **长按（≥1 秒）** | 进入 **Settings 设置菜单** |
 | **设置菜单中** | `Right (>)` **单击** | 向下移动高亮选项（平滑弹性缓动） |
+| **设置菜单中** | `Right (>)` **双击** | **立即手动息屏**（快速进入 `SLEEP`） |
 | **设置菜单中** | `Left (SET)` **单击** | 确认 / 切换当前选中项（电源、亮度、息屏超时、来电自启、AP 开关、清故障、息屏、重启） |
-| **设置菜单中** | `Right (>)` **长按（≥1 秒）** | 退出设置菜单并返回主页 |
+| **设置菜单中** | `Left (SET)` 或 `Right (>)` **长按（≥1 秒）** | 退出设置菜单并返回主页 |
 | **任意状态（救援恢复）** | **`Left + Right` 双键同时长按 5 秒** | **强制开启 SoftAP 救援热点**（`MYNOVA` / `MyNova123`，`10.0.10.1`），解决改错静态 IP 或 WiFi 失联问题 |
 
 ### 4.2 OLED 四大监控页面
