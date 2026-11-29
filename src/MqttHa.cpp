@@ -20,11 +20,21 @@ namespace mynova {
 
 namespace {
 
-constexpr uint8_t  TOTAL_DISCOVERY_ENTITIES = 28;
+constexpr uint8_t  TOTAL_DISCOVERY_ENTITIES = 38;
 constexpr uint8_t  DISCOVERY_BATCH_SIZE     = 3;
 constexpr uint32_t DISCOVERY_PACE_MS        = 60UL;
 constexpr uint32_t STATE_RETRY_BACKOFF_MS   = 1000UL;
 constexpr size_t   MAX_PENDING_CMDS         = 16;
+
+const char* armStateLowerStr(ArmState s) {
+    switch (s) {
+        case ArmState::OFF:      return "off";
+        case ArmState::IDLE:     return "idle";
+        case ArmState::ARMED:    return "armed";
+        case ArmState::COUNTING: return "counting";
+        default:                 return "off";
+    }
+}
 
 struct LockGuard {
     SemaphoreHandle_t m;
@@ -137,9 +147,10 @@ struct MqttHa::Impl {
     uint32_t lastStateFailMs    = 0;
     bool     immediatePubNeeded = false;
 
-    // Cached NVS settings not carried in PsuTelemetry/DisplayStatus
+    // Cached runtime settings not carried in PsuTelemetry/DisplayStatus
     bool     cachedAcAutoOn         = false;
     uint16_t cachedScreenOffSec     = 180;
+    bool     cachedArmCutoffEnabled = false;
 
     // Incoming commands queued from MQTT event task, dispatched in loop()
     std::vector<PendingMqttCmd> pendingCmds;
@@ -654,6 +665,53 @@ struct MqttHa::Impl {
                 doc["payload_press"]   = "PRESS";
                 break;
             }
+            // v2.1 Home Assistant entities
+            case 28: {
+                domain = "binary_sensor";
+                objId  = "safety_latched";
+                doc["name"]                     = "Safety Latched";
+                doc["device_class"]             = "problem";
+                doc["entity_category"]          = "diagnostic";
+                doc["state_topic"]              = statT;
+                doc["value_template"]           = "{{ value_json.safety_latched }}";
+                doc["payload_on"]               = "ON";
+                doc["payload_off"]              = "OFF";
+                doc["json_attributes_topic"]    = statT;
+                doc["json_attributes_template"] = "{{ {'safety_trip_reason': value_json.safety_trip_reason} | tojson }}";
+                break;
+            }
+            case 29: {
+                domain = "button";
+                objId  = "unlatch_safety";
+                std::snprintf(cmdTopic, sizeof(cmdTopic), "%sunlatch_safety", cmdPfx);
+                doc["name"]            = "Unlatch Safety";
+                doc["entity_category"] = "config";
+                doc["icon"]            = "mdi:lock-open-alert-outline";
+                doc["command_topic"]   = cmdTopic;
+                doc["payload_press"]   = "PRESS";
+                break;
+            }
+            case 30: {
+                domain = "switch";
+                objId  = "arm_cutoff";
+                std::snprintf(cmdTopic, sizeof(cmdTopic), "%sarm_cutoff", cmdPfx);
+                doc["name"]            = "Arm-then-Cutoff";
+                doc["entity_category"] = "config";
+                doc["icon"]            = "mdi:power-sleep";
+                doc["state_topic"]     = statT;
+                doc["value_template"]  = "{{ value_json.arm_cutoff }}";
+                doc["command_topic"]   = cmdTopic;
+                doc["payload_on"]      = "ON";
+                doc["payload_off"]     = "OFF";
+                break;
+            }
+            case 31: setSensor("rated_power", "Rated Power", "power", "measurement", "W", "{{ value_json.rated_power }}", "diagnostic", "mdi:flash-outline", 0); break;
+            case 32: setSensor("session_wh", "Session Energy", "energy", "total_increasing", "Wh", "{{ value_json.session_wh }}", nullptr, nullptr, 2); break;
+            case 33: setSensor("peak_w", "Session Peak Power", "power", "measurement", "W", "{{ value_json.peak_w }}", nullptr, nullptr, 1); break;
+            case 34: setSensor("wifi_bssid", "WiFi BSSID", nullptr, nullptr, nullptr, "{{ value_json.wifi_bssid }}", "diagnostic", "mdi:access-point-network", -1); break;
+            case 35: setSensor("wifi_channel", "WiFi Channel", nullptr, nullptr, nullptr, "{{ value_json.wifi_channel }}", "diagnostic", "mdi:wifi-settings", 0); break;
+            case 36: setSensor("arm_state", "Arm-Cutoff State", nullptr, nullptr, nullptr, "{{ value_json.arm_state }}", "diagnostic", "mdi:shield-check-outline", -1); break;
+            case 37: setSensor("safety_trip_reason", "Safety Trip Reason", nullptr, nullptr, nullptr, "{{ value_json.safety_trip_reason }}", "diagnostic", "mdi:alert-octagon-outline", -1); break;
             default:
                 return 1;
         }
@@ -680,17 +738,22 @@ struct MqttHa::Impl {
     bool publishState(const PsuTelemetry& telem,
                       const DisplayStatus& disp,
                       const WifiStatus& wifi,
-                      uint32_t countdownSec) {
+                      uint32_t countdownSec,
+                      ArmState armState,
+                      uint32_t armCutoffRemainSec) {
+        (void)armCutoffRemainSec;
         esp_mqtt_client_handle_t handle = nullptr;
         char statT[96];
-        bool acAutoOn = false;
-        uint16_t screenOff = 180;
+        bool acAutoOn         = false;
+        uint16_t screenOff    = 180;
+        bool armCutoffEnabled = false;
         {
             LockGuard lock(mutex);
             if (!client || !status.connected) return false;
-            handle    = client;
-            acAutoOn  = cachedAcAutoOn;
-            screenOff = cachedScreenOffSec;
+            handle           = client;
+            acAutoOn         = cachedAcAutoOn;
+            screenOff        = cachedScreenOffSec;
+            armCutoffEnabled = cachedArmCutoffEnabled;
             copyStr(statT, sizeof(statT), stateTopic);
         }
 
@@ -728,9 +791,22 @@ struct MqttHa::Impl {
         doc["fault"]      = hasFault ? "ON" : "OFF";
         doc["fault_text"] = hasFault ? telem.faultText : "OK";
 
+        // v2.1 state fields
+        doc["safety_latched"]     = telem.safetyLatched ? "ON" : "OFF";
+        doc["safety_trip_reason"] = (telem.safetyLatched && telem.safetyTripReason[0] != '\0')
+                                        ? telem.safetyTripReason
+                                        : "OK";
+        doc["arm_cutoff"]         = armCutoffEnabled ? "ON" : "OFF";
+        doc["arm_state"]          = armStateLowerStr(armState);
+        doc["rated_power"]        = telem.ratedPowerW;
+        doc["session_wh"]         = round2(telem.sessionWh);
+        doc["peak_w"]             = round1(telem.peakW);
+        doc["wifi_bssid"]         = wifi.staConnected ? wifi.bssid : "";
+        doc["wifi_channel"]       = wifi.staConnected ? static_cast<int>(wifi.channel) : 0;
+
         // Serialize into fixed stack buffer to avoid heap String reallocations on hot path.
         // Use QoS 0 (retain=1) for periodic telemetry so stale snapshots cannot starve discovery/commands.
-        char payloadBuf[768];
+        char payloadBuf[1280];
         const size_t n = serializeJson(doc, payloadBuf, sizeof(payloadBuf));
         int res = -1;
         if (n > 0 && n < sizeof(payloadBuf)) {
@@ -797,9 +873,9 @@ void MqttHa::applyConfig(const MqttConfig& cfg) {
 
 void MqttHa::syncRuntimeConfig(bool acAutoOn, uint16_t offOnSec, bool armCutoffEnabled) {
     LockGuard lock(_impl->mutex);
-    _impl->cachedAcAutoOn     = acAutoOn;
-    _impl->cachedScreenOffSec = offOnSec;
-    (void)armCutoffEnabled;  // Stage 2 (v21-net-web-ha) syncs Arm-Cutoff HA entity
+    _impl->cachedAcAutoOn         = acAutoOn;
+    _impl->cachedScreenOffSec     = offOnSec;
+    _impl->cachedArmCutoffEnabled = armCutoffEnabled;
 }
 
 void MqttHa::onNetworkStateChange(bool staConnected) {
@@ -828,8 +904,6 @@ void MqttHa::loop(const PsuTelemetry& telem,
                   uint32_t countdownSec,
                   ArmState armState,
                   uint32_t armCutoffRemainSec) {
-    (void)armState;
-    (void)armCutoffRemainSec;
     // 1. Apply deferred start/stop/reconfig/reconnect safely on main loop task
     bool needRestart   = false;
     bool shouldRun     = false;
@@ -930,6 +1004,17 @@ void MqttHa::loop(const PsuTelemetry& telem,
             if (onWakeDisplayCmd) onWakeDisplayCmd();
         } else if (std::strcmp(cmd.entity, "reboot") == 0) {
             if (onRebootCmd) onRebootCmd();
+        } else if (std::strcmp(cmd.entity, "unlatch_safety") == 0) {
+            if (onSafetyUnlatchCmd) onSafetyUnlatchCmd();
+        } else if (std::strcmp(cmd.entity, "arm_cutoff") == 0) {
+            bool en = false;
+            if (parseBoolPayload(cmd.payload, en)) {
+                {
+                    LockGuard lock(_impl->mutex);
+                    _impl->cachedArmCutoffEnabled = en;
+                }
+                if (onArmCutoffCmd) onArmCutoffCmd(en);
+            }
         }
     }
 
@@ -1009,7 +1094,7 @@ void MqttHa::loop(const PsuTelemetry& telem,
     // 5. Periodic or immediate compact JSON state publication (rate-limited backoff on outbox full)
     const bool backoffReady = (lastFailMs == 0) || (nowMs - lastFailMs) >= STATE_RETRY_BACKOFF_MS;
     if (backoffReady && (immNeeded || (nowMs - lastPubMs) >= intervalMs)) {
-        if (_impl->publishState(telem, disp, wifi, countdownSec)) {
+        if (_impl->publishState(telem, disp, wifi, countdownSec, armState, armCutoffRemainSec)) {
             LockGuard lock(_impl->mutex);
             _impl->immediatePubNeeded = false;
         }
@@ -1022,8 +1107,6 @@ void MqttHa::publishImmediate(const PsuTelemetry& telem,
                               uint32_t countdownSec,
                               ArmState armState,
                               uint32_t armCutoffRemainSec) {
-    (void)armState;
-    (void)armCutoffRemainSec;
     bool connected = false;
     {
         LockGuard lock(_impl->mutex);
@@ -1033,7 +1116,7 @@ void MqttHa::publishImmediate(const PsuTelemetry& telem,
             return;
         }
     }
-    if (!_impl->publishState(telem, disp, wifi, countdownSec)) {
+    if (!_impl->publishState(telem, disp, wifi, countdownSec, armState, armCutoffRemainSec)) {
         LockGuard lock(_impl->mutex);
         _impl->immediatePubNeeded = true;
     }
