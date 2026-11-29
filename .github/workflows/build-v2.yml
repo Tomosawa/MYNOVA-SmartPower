@@ -1,0 +1,138 @@
+name: Build MYNOVA-SmartPower v2 Firmware
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v2.*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build Web UI & ESP32-S3 Firmware (8MB / 16MB)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build Web UI and verify include/WebAssets.h is up to date
+        run: |
+          python3 scripts/build_web.py
+          if ! git diff --exit-code -- include/WebAssets.h; then
+            echo "::error file=include/WebAssets.h::include/WebAssets.h is out of date. Run 'python3 scripts/build_web.py' locally and commit the updated header."
+            exit 1
+          fi
+
+      - name: Cache PlatformIO toolchain and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.platformio/packages
+            ~/.platformio/platforms
+            ~/.platformio/.cache
+            .pio/libdeps
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini', 'partitions/v2_*.csv') }}
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install platformio
+
+      - name: Build ESP32-S3 8MB and 16MB firmware
+        run: |
+          python3 -m platformio run -e esp32s3_8mb -e esp32s3_16mb
+
+      - name: Collect and verify firmware artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          FILES=(
+            ".pio/build/esp32s3_8mb/mynova_v2_esp32s3_8mb_factory.bin"
+            ".pio/build/esp32s3_8mb/mynova_v2_esp32s3_8mb_ota.bin"
+            ".pio/build/esp32s3_16mb/mynova_v2_esp32s3_16mb_factory.bin"
+            ".pio/build/esp32s3_16mb/mynova_v2_esp32s3_16mb_ota.bin"
+          )
+
+          for f in "${FILES[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Expected firmware artifact missing or empty: $f"
+              exit 1
+            fi
+            cp "$f" dist/
+          done
+
+          (cd dist && sha256sum *.bin > SHA256SUMS.txt)
+          ls -lh dist/
+
+          {
+            echo "## MYNOVA-SmartPower v2 Firmware Artifacts"
+            echo ""
+            echo "| File | Size | Purpose |"
+            echo "| --- | ---: | --- |"
+            for f in dist/*.bin; do
+              name="$(basename "$f")"
+              bytes="$(stat -c%s "$f")"
+              kb="$(awk "BEGIN {printf \"%.1f KB\", $bytes/1024}")"
+              if [[ "$name" == *_factory.bin ]]; then
+                purpose="First wired UART flash at \`0x0\`"
+              else
+                purpose="Web OTA upgrade via \`System -> Firmware OTA\`"
+              fi
+              echo "| \`$name\` | $kb | $purpose |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mynova-v2-firmware
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v2.')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mynova-v2-firmware
+          path: dist
+
+      - name: Attach firmware binaries to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/mynova_v2_esp32s3_8mb_factory.bin
+            dist/mynova_v2_esp32s3_8mb_ota.bin
+            dist/mynova_v2_esp32s3_16mb_factory.bin
+            dist/mynova_v2_esp32s3_16mb_ota.bin
+            dist/SHA256SUMS.txt
