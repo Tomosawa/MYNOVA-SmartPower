@@ -97,7 +97,7 @@ jobs:
               if [[ "$name" == *_factory.bin ]]; then
                 purpose="First wired UART flash at \`0x0\`"
               else
-                purpose="Web OTA upgrade via \`System -> Firmware OTA\`"
+                purpose="Web OTA upgrade via \`系统与 OTA\` (\`System -> Web OTA\`)"
               fi
               echo "| \`$name\` | $kb | $purpose |"
             done
@@ -110,29 +110,3 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 30
-
-  release:
-    name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v2.')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download built firmware artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: mynova-v2-firmware
-          path: dist
-
-      - name: Attach firmware binaries to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/mynova_v2_esp32s3_8mb_factory.bin
-            dist/mynova_v2_esp32s3_8mb_ota.bin
-            dist/mynova_v2_esp32s3_16mb_factory.bin
-            dist/mynova_v2_esp32s3_16mb_ota.bin
-            dist/SHA256SUMS.txt
