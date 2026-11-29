@@ -11,7 +11,9 @@ import gzip
 import hashlib
 import os
 import re
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -265,10 +267,35 @@ def generate_header(gz_bytes: bytes, etag_hex: str, raw_len: int) -> str:
     return "\n".join(lines)
 
 
+def compress_gzip_deterministic(raw_bytes: bytes) -> bytes:
+    """
+    Produce an RFC 1952 gzip stream (level 9) that is byte-for-byte identical
+    across macOS, Linux, and Windows.
+
+    Python 3.12+ gzip.compress(..., mtime=0) delegates to zlib's wbits=31
+    header generator, which embeds zlib's platform-specific OS_CODE byte
+    (0x13 on macOS, 0x03 on Linux, etc.) at offset 9. Constructing the
+    10-byte RFC 1952 header explicitly with MTIME=0, XFL=0x02 (max compression),
+    and OS=0xFF (unknown) eliminates OS-dependent header drift.
+    """
+    header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
+    co = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
+    deflated = co.compress(raw_bytes) + co.flush()
+    trailer = struct.pack(
+        "<II",
+        zlib.crc32(raw_bytes) & 0xFFFFFFFF,
+        len(raw_bytes) & 0xFFFFFFFF,
+    )
+    gz_bytes = header + deflated + trailer
+    if gzip.decompress(gz_bytes) != raw_bytes:
+        raise RuntimeError("Gzip round-trip verification failed")
+    return gz_bytes
+
+
 def build(write_debug_html: bool = False) -> tuple[int, int, str]:
     bundled = bundle_html(INDEX_HTML)
     raw_bytes = bundled.encode("utf-8")
-    gz_bytes = gzip.compress(raw_bytes, compresslevel=9, mtime=0)
+    gz_bytes = compress_gzip_deterministic(raw_bytes)
     etag_hex = hashlib.sha256(gz_bytes).hexdigest()[:16]
 
     if len(gz_bytes) > MAX_GZIP_BYTES:
