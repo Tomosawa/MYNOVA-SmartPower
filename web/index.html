@@ -27,7 +27,7 @@
 
 <header class="hdr">
   <div class="hdr-in">
-    <div class="brand"><svg class="ic ic-b"><use href="#i-bolt"/></svg><span>MYNOVA <small>v2</small></span></div>
+    <div class="brand"><svg class="ic ic-b"><use href="#i-bolt"/></svg><span>MYNOVA <small>v2.1</small></span></div>
     <div class="hdr-r">
       <span id="b-link" class="pill pill-dim"><i class="dot"></i><b id="s-link">连接中</b></span>
       <span id="b-rssi" class="pill pill-dim"><svg class="ic"><use href="#i-wifi"/></svg><span id="s-rssi">--</span></span>
@@ -48,6 +48,10 @@
 
 <main class="wrap">
   <section id="p-dash" class="pane on">
+    <div id="al-latch" class="alert alert-err hide">
+      <div class="al-msg"><svg class="ic"><use href="#i-warn"/></svg><div><b data-i18n="Safety Latched">安全保护锁存</b><div id="d-latch-txt" class="sub"></div></div></div>
+      <button id="btn-unlatch" class="btn btn-sm btn-err" data-i18n="Unlatch">解除安全锁存</button>
+    </div>
     <div id="al-fault" class="alert alert-err hide">
       <div class="al-msg"><svg class="ic"><use href="#i-warn"/></svg><div><b data-i18n="PSU Fault">检测到电源故障</b><div id="d-fault-txt" class="sub"></div></div></div>
       <button id="btn-clr-fault" class="btn btn-sm btn-err" data-i18n="Clear Faults">清除故障</button>
@@ -87,9 +91,26 @@
       </div>
     </div>
 
+    <div class="card mt">
+      <div class="card-h">
+        <div class="row wrap-m"><span data-i18n="Session Stats">本次会话统计</span><span id="d-rated" class="mono sub">-- W</span></div>
+        <span id="d-arm-st" class="badge b-dim">未激活</span>
+      </div>
+      <div class="row between mb-s"><span class="sub" data-i18n="Load">负载率</span><b id="d-load-pct" class="mono sub">--%</b></div>
+      <div class="bar"><i id="d-load-bar"></i></div>
+      <div class="s-grid">
+        <div class="t-box"><span class="sub">Wh</span><b class="mono" id="d-swh">0.0</b></div>
+        <div class="t-box"><span class="sub">Ah</span><b class="mono" id="d-sah">0.00</b></div>
+        <div class="t-box"><span class="sub" data-i18n="Peak W">峰值功率</span><b class="mono" id="d-pkw">0.0 W</b></div>
+        <div class="t-box"><span class="sub" data-i18n="Peak A">峰值电流</span><b class="mono" id="d-pka">0.00 A</b></div>
+        <div class="t-box"><span class="sub" data-i18n="Max T">最高温度</span><b class="mono" id="d-maxt">--°C</b></div>
+        <div class="t-box"><span class="sub" data-i18n="Cost">估算电费</span><b class="mono" id="d-cost">0.00</b><span class="mono sub" id="d-tcost">--</span></div>
+      </div>
+    </div>
+
     <div class="g2">
       <div class="card">
-        <div class="card-h"><span data-i18n="Efficiency & Energy">转换效率与电量</span><button id="btn-rst-kwh" class="btn btn-xs" data-i18n="Reset kWh">电量清零</button></div>
+        <div class="card-h"><span data-i18n="Efficiency">转换效率与电量</span><button id="btn-rst-kwh" class="btn btn-xs" data-i18n="Reset kWh">电量清零</button></div>
         <div class="eff-top">
           <div class="mid mono"><span id="d-eff">0.0</span><small>%</small></div>
           <div class="sub right"><span data-i18n="In">输入</span> <b class="mono" id="d-kwh-i2">0.000</b> / <span data-i18n="Out">输出</span> <b class="mono" id="d-kwh-o2">0.000</b> kWh</div>
@@ -97,7 +118,7 @@
         <div class="bar"><i id="d-eff-bar"></i></div>
       </div>
       <div class="card">
-        <div class="card-h"><span data-i18n="Thermals & Fan">温度与散热</span><span class="mono sub" id="d-fan-pct">--%</span></div>
+        <div class="card-h"><span data-i18n="Thermals">温度与散热</span><span class="mono sub" id="d-fan-pct">--%</span></div>
         <div class="t-grid">
           <div class="t-box"><svg class="ic"><use href="#i-temp"/></svg><span class="sub">T1</span><b class="mono" id="d-t0">--°C</b></div>
           <div class="t-box"><svg class="ic"><use href="#i-temp"/></svg><span class="sub">T2</span><b class="mono" id="d-t1">--°C</b></div>
@@ -152,7 +173,7 @@
           <label class="fld"><span data-i18n="End (0–23)">结束 (0–23)</span><input id="c-ne" class="inp" type="number" min="0" max="23" value="7"></label>
         </div>
       </div>
-      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存显示设置</button></div>
+      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存</button></div>
     </form>
   </section>
 
@@ -168,23 +189,77 @@
 
     <div class="g2">
       <div class="card">
-        <div class="card-h" data-i18n="Power Safety">供电安全</div>
+        <div class="card-h" data-i18n="Power & Tariff">供电与电价</div>
         <label class="sw-lbl"><span><b data-i18n="AC Auto Power-On">来电自动开机</b><br><small class="sub" data-i18n="Auto 12V on AC">来电自动开 12V 输出</small></span><input id="c-ac-on" class="sw" type="checkbox"></label>
+        <div class="sep"></div>
+        <div class="row">
+          <label class="fld"><span data-i18n="Price (/kWh)">电价单价 (/kWh)</span><input id="c-price" class="inp" type="number" min="0" max="100" step="0.01" value="0.60"></label>
+          <button id="btn-price-save" class="btn btn-pri btn-sm mt" data-i18n="Save">保存</button>
+        </div>
       </div>
-      <div class="card">
-        <div class="card-h"><span data-i18n="Fan Target">手动风扇目标</span><span class="mono" id="t-fan-v">40%</span></div>
-        <div class="row"><input id="t-fan" class="rng" type="range" min="0" max="100" value="40"><button id="btn-fan-set" class="btn btn-pri btn-sm" data-i18n="Apply">应用</button></div>
-        <div class="note mt" data-i18n="Dell PSU overrides low fan under heat/load.">高温或高载时电源会覆盖低风扇目标。</div>
-      </div>
+
+      <form id="f-arm" class="card">
+        <div class="card-h"><span data-i18n="Arm-then-Cutoff">先工作后回落断电</span><span id="t-arm-st" class="badge b-dim">未激活</span></div>
+        <label class="sw-lbl"><span data-i18n="Enable">启用</span><input id="arm-en" class="sw" type="checkbox"></label>
+        <div class="fgrid3 mt">
+          <label class="fld"><span data-i18n="Arm (W)">武装 (W)</span><input id="arm-w" class="inp" type="number" min="5" max="2000" step="0.5" value="40"></label>
+          <label class="fld"><span data-i18n="Cutoff (W)">回落 (W)</span><input id="arm-cut" class="inp" type="number" min="1" max="1000" step="0.5" value="15"></label>
+          <label class="fld"><span data-i18n="Hold (min)">持续 (分)</span><input id="arm-min" class="inp" type="number" min="1" max="1440" value="5"></label>
+        </div>
+        <div class="act"><button class="btn btn-pri btn-sm" type="submit" data-i18n="Save">保存</button></div>
+      </form>
     </div>
 
+    <form id="f-safe" class="card mt">
+      <div class="card-h">
+        <span data-i18n="Soft Safety">软件级安全保护</span>
+        <label class="sw-lbl"><span data-i18n="Enable">总开关</span><input id="sf-en" class="sw" type="checkbox" checked></label>
+      </div>
+      <div class="fgrid">
+        <label class="fld"><span data-i18n="OCP (A, 0=off)">软过流 OCP (A, 0=关)</span><input id="sf-ocp" class="inp" type="number" min="0" max="200" step="0.5" value="0"></label>
+        <label class="fld"><span data-i18n="OPP (W, 0=off)">软过功 OPP (W, 0=关)</span><input id="sf-opp" class="inp" type="number" min="0" max="3000" value="0"></label>
+        <label class="fld"><span data-i18n="OTP (°C, 0=off)">软过温 OTP (°C, 0=关)</span><input id="sf-otp" class="inp" type="number" min="0" max="110" value="75"></label>
+        <label class="fld"><span data-i18n="UVP Vin (V, 0=off)">输入欠压 UVP (V, 0=关)</span><input id="sf-uvp" class="inp" type="number" min="0" max="220" value="0"></label>
+        <label class="fld"><span data-i18n="Blanking (1–15s)">浪涌消隐 (1–15s)</span><input id="sf-blk" class="inp" type="number" min="1" max="15" value="4"></label>
+        <div class="fld">
+          <label class="sw-lbl"><span data-i18n="Fan Stall Cutoff">风扇停转断电</span><input id="sf-fan" class="sw" type="checkbox" checked></label>
+          <label class="sw-lbl mt"><span data-i18n="Fault Latch">故障锁存</span><input id="sf-lat" class="sw" type="checkbox" checked></label>
+        </div>
+      </div>
+      <div class="note mt" data-i18n="PMBus 200ms soft protection; not a hardware fuse.">PMBus 200ms 复检软保护，不能替代硬件保险丝防死短路。</div>
+      <div class="act"><button class="btn btn-pri btn-sm" type="submit" data-i18n="Save">保存</button></div>
+    </form>
+
+    <form id="f-fan" class="card mt">
+      <div class="card-h">
+        <span data-i18n="Rated & Fan">额定功率与风扇保活/曲线</span>
+        <span class="mono sub" id="t-rated-auto">-- W</span>
+      </div>
+      <div class="fgrid">
+        <label class="fld"><span data-i18n="Fan Mode">风扇模式</span><select id="fn-mode" class="inp"><option value="auto" data-i18n="Auto">自动</option><option value="manual" data-i18n="Manual">手动保活</option><option value="curve" data-i18n="Curve (3pt)">3点温控曲线</option></select></label>
+        <label class="fld"><span data-i18n="Rated (W, 0=auto)">额定覆盖 (W, 0=自动)</span><input id="fn-ovr" class="inp" type="number" min="0" max="5000" value="0"></label>
+        <label class="fld"><span data-i18n="Keep-Alive (s)">保活周期 (秒, 0=关)</span><input id="fn-ka" class="inp" type="number" min="0" max="30" value="4"></label>
+        <label id="fn-man-w" class="fld"><span><span data-i18n="Manual Duty">手动占空比</span> (<b id="t-fan-v" class="mono">40%</b>)</span><input id="t-fan" class="rng" type="range" min="0" max="100" value="40"></label>
+      </div>
+      <div id="fn-crv-w" class="fgrid3 mt hide">
+        <div class="row"><label class="fld"><span>T1°C</span><input id="fn-t0" class="inp" type="number" min="20" max="100" value="35"></label><label class="fld"><span>P1%</span><input id="fn-p0" class="inp" type="number" min="0" max="100" value="30"></label></div>
+        <div class="row"><label class="fld"><span>T2°C</span><input id="fn-t1" class="inp" type="number" min="20" max="100" value="50"></label><label class="fld"><span>P2%</span><input id="fn-p1" class="inp" type="number" min="0" max="100" value="60"></label></div>
+        <div class="row"><label class="fld"><span>T3°C</span><input id="fn-t2" class="inp" type="number" min="20" max="100" value="65"></label><label class="fld"><span>P3%</span><input id="fn-p2" class="inp" type="number" min="0" max="100" value="90"></label></div>
+      </div>
+      <div class="note mt" data-i18n="Dell PSU: max(floor, target); cools early, cannot force stop.">Dell 电源采用 max(内部安全下限, 设定值)，主动提前散热有效但不能强压停转。</div>
+      <div class="act">
+        <button id="btn-fan-set" class="btn btn-sm" type="button" data-i18n="Apply">应用</button>
+        <button class="btn btn-pri btn-sm" type="submit" data-i18n="Save">保存</button>
+      </div>
+    </form>
+
     <div class="card mt">
-      <div class="card-h"><span data-i18n="Scheduled Tasks">定时开关机任务</span><button class="btn btn-xs" data-reload="tasks" data-i18n="Refresh">刷新</button></div>
-      <div id="list-period" class="tlist"><div class="empty" data-i18n="No scheduled tasks">暂无定时任务</div></div>
+      <div class="card-h"><span data-i18n="Schedules">定时开关机任务</span><button class="btn btn-xs" data-reload="tasks" data-i18n="Refresh">刷新</button></div>
+      <div id="list-period" class="tlist"><div class="empty" data-i18n="No schedules">暂无定时任务</div></div>
       <form id="f-period" class="subform">
-        <div class="sub" data-i18n="Add Scheduled Task">添加定时任务</div>
+        <div class="sub" data-i18n="Add Schedule">添加定时任务</div>
         <div class="fgrid mt">
-          <label class="fld"><span data-i18n="Action">动作</span><select id="pt-type" class="inp"><option value="period" data-i18n="ON Window (Start→End)">开机时段 (开始→结束)</option><option value="on" data-i18n="Power ON">定时开机</option><option value="off" data-i18n="Power OFF">定时关机</option></select></label>
+          <label class="fld"><span data-i18n="Action">动作</span><select id="pt-type" class="inp"><option value="period" data-i18n="ON Window">开机时段 (开始→结束)</option><option value="on" data-i18n="Power ON">定时开机</option><option value="off" data-i18n="Power OFF">定时关机</option></select></label>
           <label class="fld"><span data-i18n="Repeat">重复</span><select id="pt-rep" class="inp"><option value="daily" data-i18n="Daily">每天</option><option value="once" data-i18n="Once">仅一次</option><option value="weekly" data-i18n="Weekly">每周</option></select></label>
           <label class="fld"><span data-i18n="Start Time">开始时间</span><input id="pt-st" class="inp" type="time" value="08:00" required></label>
           <label class="fld" id="pt-et-w"><span data-i18n="End Time">结束时间</span><input id="pt-et" class="inp" type="time" value="22:00"></label>
@@ -198,15 +273,15 @@
           <label><input type="checkbox" value="32" checked><span data-i18n="Fr">五</span></label>
           <label><input type="checkbox" value="64"><span data-i18n="Sa">六</span></label>
         </div>
-        <div class="act"><button class="btn btn-pri btn-sm" type="submit" data-i18n="Add Task">添加任务</button></div>
+        <div class="act"><button class="btn btn-pri btn-sm" type="submit" data-i18n="Add">添加任务</button></div>
       </form>
     </div>
 
     <div class="card mt">
-      <div class="card-h"><span data-i18n="Conditional Auto-Off">条件自动关机</span><span class="sub" data-i18n="Works offline">离线独立运行</span></div>
-      <div id="list-cond" class="tlist"><div class="empty" data-i18n="No conditional tasks">暂无条件任务</div></div>
+      <div class="card-h"><span data-i18n="Auto-Off Rules">条件自动关机</span><span class="sub" data-i18n="Offline">离线独立运行</span></div>
+      <div id="list-cond" class="tlist"><div class="empty" data-i18n="No rules">暂无条件任务</div></div>
       <form id="f-cond" class="subform">
-        <div class="sub" data-i18n="Add Conditional Task">添加条件任务</div>
+        <div class="sub" data-i18n="Add Rule">添加条件任务</div>
         <div class="fgrid mt">
           <label class="fld"><span data-i18n="Channel">通道</span><select id="ct-src" class="inp"><option value="out" data-i18n="DC Output">直流输出</option><option value="in" data-i18n="AC Input">交流输入</option></select></label>
           <label class="fld"><span data-i18n="Metric">指标</span><select id="ct-met" class="inp"><option value="power" data-i18n="Power (W)">功率 (W)</option><option value="current" data-i18n="Current (A)">电流 (A)</option></select></label>
@@ -214,7 +289,7 @@
           <label class="fld"><span data-i18n="Threshold">阈值</span><input id="ct-val" class="inp" type="number" step="0.1" min="0" value="15" required></label>
           <label class="fld"><span data-i18n="Hold (min)">持续 (分钟)</span><input id="ct-min" class="inp" type="number" min="1" max="1440" value="10" required></label>
         </div>
-        <div class="act"><button class="btn btn-pri btn-sm" type="submit" data-i18n="Add Task">添加任务</button></div>
+        <div class="act"><button class="btn btn-pri btn-sm" type="submit" data-i18n="Add">添加任务</button></div>
       </form>
     </div>
   </section>
@@ -222,7 +297,7 @@
   <section id="p-net" class="pane">
     <form id="f-sta" class="card">
       <div class="card-h">
-        <div class="row"><span data-i18n="WiFi Station (STA)">WiFi 客户端 (STA)</span><span id="n-sta-st" class="badge b-dim">未连接</span></div>
+        <div class="row wrap-m"><span data-i18n="WiFi Station (STA)">WiFi 客户端 (STA)</span><span id="n-sta-st" class="badge b-dim">未连接</span><span id="n-mesh-cur" class="mono sub hide"></span></div>
         <button id="btn-scan" class="btn btn-xs" type="button" data-i18n="Scan WiFi">扫描 WiFi</button>
       </div>
       <div id="wifi-list" class="wlist hide"></div>
@@ -233,6 +308,17 @@
         <label class="fld"><span data-i18n="Password">密码</span><input id="n-pass" class="inp" type="password" maxlength="64"></label>
       </div>
       <div class="sep"></div>
+      <div class="sub mb-s" data-i18n="Mesh Roam & BSSID Lock">Mesh 智能漫游与 BSSID 锁定</div>
+      <div class="fgrid">
+        <label class="sw-lbl"><span data-i18n="Auto Roam">自动漫游</span><input id="n-roam-en" class="sw" type="checkbox" checked></label>
+        <label class="sw-lbl"><span data-i18n="Lock BSSID">锁定指定 BSSID</span><input id="n-bl-en" class="sw" type="checkbox"></label>
+        <label class="fld"><span data-i18n="Trigger (dBm)">触发阈值 (dBm)</span><input id="n-rth" class="inp" type="number" min="-90" max="-50" value="-75"></label>
+        <label class="fld"><span data-i18n="Hysteresis (dB)">切换迟滞 (dB)</span><input id="n-rhys" class="inp" type="number" min="3" max="25" value="8"></label>
+        <label class="fld"><span data-i18n="Cooldown (s)">冷却时间 (秒)</span><input id="n-rcd" class="inp" type="number" min="30" max="3600" value="180"></label>
+        <label class="fld"><span data-i18n="Locked BSSID">锁定 BSSID (MAC)</span><input id="n-bssid" class="inp mono" maxlength="17" placeholder="AA:BB:CC:DD:EE:FF"></label>
+      </div>
+      <div id="n-bl-hint" class="note mt hide" data-i18n="BSSID lock disables auto-roam.">锁定 BSSID 时将自动停用漫游；关闭锁定可恢复。</div>
+      <div class="sep"></div>
       <label class="sw-lbl"><span data-i18n="Static IP">静态 IP</span><input id="n-sip-en" class="sw" type="checkbox"></label>
       <div id="n-sip-box" class="fgrid mt hide">
         <label class="fld"><span data-i18n="IP Address">IP 地址</span><input id="n-ip" class="inp" placeholder="192.168.1.50"></label>
@@ -240,7 +326,7 @@
         <label class="fld"><span data-i18n="Subnet">子网掩码</span><input id="n-sub" class="inp" placeholder="255.255.255.0"></label>
         <label class="fld"><span>DNS</span><input id="n-dns" class="inp" placeholder="192.168.1.1"></label>
       </div>
-      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save STA">保存 STA</button></div>
+      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存</button></div>
     </form>
 
     <div class="g2 mt">
@@ -250,7 +336,7 @@
         <label class="fld mt"><span data-i18n="AP SSID">热点名称</span><input id="n-ap-ssid" class="inp" maxlength="32" placeholder="MYNOVA"></label>
         <label class="fld mt"><span data-i18n="AP Password (≥8)">热点密码 (≥8位)</span><input id="n-ap-pass" class="inp" type="password" maxlength="64"></label>
         <label class="fld mt"><span data-i18n="STA Auto-Off (s)">STA 后关热点 (秒)</span><input id="n-ap-off" class="inp" type="number" min="0" max="3600" value="300"></label>
-        <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存热点</button></div>
+        <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存</button></div>
       </form>
 
       <form id="f-ntp" class="card">
@@ -265,7 +351,7 @@
           <button class="chip" data-tz="-300" type="button">UTC-5</button>
           <button class="chip" data-tz="-480" type="button">UTC-8</button>
         </div>
-        <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save NTP">保存 NTP</button></div>
+        <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存</button></div>
       </form>
     </div>
 
@@ -281,7 +367,7 @@
         <label class="fld"><span data-i18n="Topic Prefix">主题前缀</span><input id="m-pfx" class="inp" placeholder="mynova"></label>
         <label class="fld"><span data-i18n="Interval (s)">上报间隔 (秒)</span><input id="m-int" class="inp" type="number" min="1" max="300" value="5"></label>
       </div>
-      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save MQTT">保存 MQTT</button></div>
+      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存</button></div>
     </form>
 
     <form id="f-auth" class="card mt">
@@ -292,7 +378,7 @@
         <label class="fld"><span data-i18n="Username">用户名</span><input id="a-user" class="inp" value="admin"></label>
         <label class="fld"><span data-i18n="Password">密码</span><input id="a-pass" class="inp" type="password"></label>
       </div>
-      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save Auth">保存认证</button></div>
+      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存</button></div>
     </form>
   </section>
 
@@ -343,7 +429,30 @@
           </div>
         </div>
       </div>
-      <div class="note mt" data-i18n="Keep power on; CRC32 + SHA-256 + 15s rollback.">勿断电；CRC32 重试 + SHA-256 校验，15 秒自动回滚。</div>
+      <div class="note mt" data-i18n="Keep power on; CRC32+SHA-256, 15s rollback.">勿断电；CRC32 重试 + SHA-256 校验，15 秒自动回滚。</div>
+    </div>
+
+    <div class="card mt">
+      <div class="card-h">
+        <span data-i18n="Config JSON">配置 JSON 导出 / 导入</span>
+        <button id="btn-cfg-exp" class="btn btn-sm" data-i18n="Export">导出配置 JSON</button>
+      </div>
+      <div class="row wrap-m">
+        <input id="cfg-imp-file" class="inp" type="file" accept=".json,application/json">
+        <button id="btn-cfg-imp" class="btn btn-pri btn-sm" data-i18n="Import">导入配置 JSON</button>
+      </div>
+      <div class="note mt" data-i18n="No passwords exported; blank keeps current.">导出不含明文密码；导入留空保留原密码。</div>
+    </div>
+
+    <div class="card mt">
+      <div class="card-h">
+        <span data-i18n="Event Log (32)">黑匣子事件日志 (32)</span>
+        <div class="row">
+          <button id="btn-log-ref" class="btn btn-xs" data-i18n="Refresh">刷新</button>
+          <button id="btn-log-clr" class="btn btn-xs btn-err" data-i18n="Clear">清空日志</button>
+        </div>
+      </div>
+      <div id="log-list" class="loglist"><div class="empty" data-i18n="No logs">暂无事件日志</div></div>
     </div>
 
     <div class="card mt">

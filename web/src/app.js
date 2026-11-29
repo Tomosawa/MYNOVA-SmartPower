@@ -5,15 +5,19 @@
   const txt = (id, s) => { $(id).textContent = s; }, cls = (id, c) => { $(id).className = c; };
   const bdg = (id, s, b) => { txt(id, s); cls(id, 'badge b-' + b); };
   const hide = (id, on) => $(id).classList.toggle('hide', !!on);
-  const V = (id) => $(id).value.trim(), C = (id) => $(id).checked, fin = (v) => Number.isFinite(+v);
+  const V = (id) => $(id).value.trim(), C = (id) => $(id).checked, fin = (v) => Number.isFinite(+v), isA = Array.isArray;
   const clamp = (v, a, b) => M.max(a, M.min(b, v));
-  const intv = (id, a = 0, b = 1e9) => clamp(parseInt($(id).value, 10) || 0, a, b);
+  const pi = (v) => parseInt(v, 10) || 0, pf = (v) => parseFloat(v) || 0;
+  const intv = (id, a = 0, b = 1e9) => clamp(pi($(id).value), a, b);
+  const fltv = (id, a = 0, b = 1e9) => clamp(pf($(id).value), a, b);
   const num = (v, d = 1) => fin(v) ? (+v).toFixed(d) : '--';
-  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const str = (s) => String(s ?? '');
+  const esc = (s) => str(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const S = {
-    lang: 'zh', lm: 'dim', lk: 0, tel: null, cfg: null, tasks: null, otaS: null,
-    cOk: 0, cB: 0, tOk: 0, tB: 0, iOk: 0, iB: 0, oD: 0, fD: 0, fDir: 0,
+    lang: 'zh', lm: 'dim', lk: 0, tel: null, cfg: null, tasks: null, logs: null, otaS: null, scan: null,
+    cOk: 0, cB: 0, tOk: 0, tB: 0, iOk: 0, iB: 0, lOk: 0, lB: 0, oD: 0, fD: 0, fDir: 0,
     es: null, retry: 2000, sT: 0, pT: 0, pB: 0, lastAt: 0, tt: 0, dT: 0,
     ota: { run: 0, pause: 0, abort: 0, ac: null, wake: null },
   };
@@ -21,6 +25,15 @@
   /* ---------- i18n (Default: Simplified Chinese 'zh') ---------- */
   const L = (z, e) => S.lang === 'en' ? e : z;
   const LINK_L = [['连接中', 'Connecting'], ['实时', 'Live'], ['轮询', 'Poll'], ['离线', 'Offline']];
+  const EVT_T = {
+    BOOT: '启动|BOOT|dim', POWER_ON: '开机|ON|ok', POWER_OFF: '关机|OFF|dim',
+    SAFETY_TRIP: '跳闸|TRIP|err', SAFETY_UNLATCH: '解锁|UNLATCH|ok',
+    FAULT: '故障|FAULT|err', MESH_ROAM: '漫游|ROAM|warn', OTA: 'OTA|OTA|warn',
+  };
+  const EVT_S = {
+    Button: '按键', Schedule: '定时', Countdown: '倒计时', ArmCutoff: 'Arm断电',
+    ACAuto: '来电', Boot: '启动', FanStall: '风扇停转', System: '系统',
+  };
 
   function applyLang() {
     const en = S.lang === 'en';
@@ -30,30 +43,29 @@
       if (el.dataset.z === undefined) el.dataset.z = el.textContent;
       el.textContent = en ? el.dataset.i18n : el.dataset.z;
     });
-    $('in-cd-min').placeholder = L('分钟', 'Minutes');
-    $('b-rssi').title = L('WiFi 信号', 'WiFi RSSI');
-    $('btn-lang').title = L('切换中英文', 'Switch ZH/EN');
-    $('btn-theme').title = L('切换主题', 'Toggle Theme');
+    $('in-cd-min').placeholder = L('分钟', 'Min');
+    $('b-rssi').title = L('WiFi 信号', 'RSSI');
+    $('btn-lang').title = L('切换中英文', 'ZH/EN');
+    $('btn-theme').title = L('切换主题', 'Theme');
     setLink(S.lm, S.lk);
     txt('btn-ota-pause', S.ota.pause ? L('继续', 'Resume') : L('暂停', 'Pause'));
-    if (S.tel) renderTel(S.tel); else renderClock(0, '');
+    if (S.tel) renderTel(S.tel); else { renderClock(0, ''); renderArm('off', 0); }
     setPassHints(S.cfg || {});
     if (S.tasks) renderTasks(S.tasks);
+    if (S.logs) renderLog(S.logs);
+    if (S.scan) renderScan(S.scan.nets, S.scan.scanning);
     renderOtaRes(S.otaS);
   }
 
   const ls = (k, v) => { try { return v === undefined ? localStorage.getItem('mynova_' + k) : localStorage.setItem('mynova_' + k, v); } catch {} };
   const setK = (arr, k) => arr.forEach(([id, v]) => { $(id)[k] = v; });
+  const setT = (arr) => setK(arr, 'textContent');
 
   function initLang() {
     const v = ls('lang');
     if (v === 'en' || v === 'zh') S.lang = v;
     applyLang();
-    $('btn-lang').onclick = () => {
-      S.lang = S.lang === 'zh' ? 'en' : 'zh';
-      ls('lang', S.lang);
-      applyLang();
-    };
+    $('btn-lang').onclick = () => { S.lang = S.lang === 'zh' ? 'en' : 'zh'; ls('lang', S.lang); applyLang(); };
   }
 
   /* ---------- Pure-JS IEEE CRC32 & SHA-256 ---------- */
@@ -74,8 +86,8 @@
     let ok = 1;
     for (let d = 2; d * d <= p; d++) if (p % d === 0) { ok = 0; break; }
     if (ok) {
-      if (n < 8) SH[n] = ((Math.sqrt(p) % 1) * 4294967296) >>> 0;
-      SK[n++] = ((Math.cbrt(p) % 1) * 4294967296) >>> 0;
+      if (n < 8) SH[n] = ((M.sqrt(p) % 1) * 4294967296) >>> 0;
+      SK[n++] = ((M.cbrt(p) % 1) * 4294967296) >>> 0;
     }
   }
   function sha256Hex(u) {
@@ -103,7 +115,7 @@
   }
 
   /* ---------- Utilities & API ---------- */
-  const p2 = (n) => String(n ?? 0).padStart(2, '0');
+  const p2 = (n) => str(n ?? 0).padStart(2, '0');
   const fmtDur = (s) => {
     s = M.max(0, M.floor(+s || 0));
     const d = M.floor(s / 86400);
@@ -121,7 +133,7 @@
       ok.textContent = okText || L('确认', 'Confirm');
       ok.className = 'btn ' + (danger ? 'btn-err' : 'btn-pri');
       inp.value = ''; hide('m-in-w', !match);
-      if (match) inp.placeholder = L(`输入 ${match} 确认`, `Type ${match}`);
+      if (match) inp.placeholder = L(`输入 ${match}`, `Type ${match}`);
       ok.disabled = !!match; hide('modal', 0);
       const onI = () => { ok.disabled = inp.value.trim().toUpperCase() !== match; };
       const done = (v) => { hide('modal', 1); inp.removeEventListener('input', onI); ok.onclick = no.onclick = m.onclick = null; res(v); };
@@ -174,12 +186,8 @@
         qsa('.tab').forEach((x) => x.classList.toggle('on', x === b));
         qsa('.pane').forEach((p) => p.classList.toggle('on', p.id === `p-${k}`));
         if ((k === 'disp' || k === 'net' || k === 'tasks') && !S.cOk) loadCfg();
-        if (k === 'tasks') {
-          S.fDir = 0;
-          if (S.tel && fin(S.tel.fanPct)) { const fp = clamp(M.round(+S.tel.fanPct), 0, 100); $('t-fan').value = fp; txt('t-fan-v', `${fp}%`); }
-          if (!S.tOk) loadTasks();
-        }
-        if (k === 'sys') { if (!S.iOk) loadInfo(); if (!S.ota.run) checkOta(); }
+        if (k === 'tasks') { S.fDir = 0; if (!S.tOk) loadTasks(); }
+        if (k === 'sys') { if (!S.iOk) loadInfo(); if (!S.lOk) loadLog(); if (!S.ota.run) checkOta(); }
       };
     });
     qsa('[data-reload]').forEach((b) => { b.onclick = () => { const k = b.dataset.reload; (k === 'cfg' ? loadCfg : k === 'tasks' ? loadTasks : loadInfo)(1); }; });
@@ -195,70 +203,96 @@
     if (fin(y.uptime)) txt('i-up', fmtDur(y.uptime));
     if (y.resetReason) txt('i-rr', y.resetReason);
   }
-  function renderClock(sync, str) {
-    const ok = !!sync && !!(str && String(str).trim()), v = ok ? String(str).trim() : L('未同步', 'Unsynced');
+  function renderClock(sync, s) {
+    const t = str(s).trim(), ok = !!sync && !!t, v = ok ? t : L('未同步', 'Unsynced');
     txt('t-clock', v); txt('n-clock', v);
     bdg('t-sync-st', ok ? L('已同步', 'Synced') : L('未同步', 'Unsynced'), ok ? 'ok' : 'warn');
+  }
+  function renderArm(st, rem) {
+    const s = str(st || 'off').toLowerCase(), r = M.max(0, M.floor(+rem || 0));
+    const m = { off: [L('未激活', 'Off'), 'dim'], idle: [L('待机等待', 'Idle'), 'dim'], armed: [L('已武装', 'Armed'), 'ok'], counting: [L(`倒计时 ${r}s`, `${r}s`), 'warn'] };
+    const [lb, c] = m[s] || m.off;
+    bdg('d-arm-st', lb, c); bdg('t-arm-st', lb, c);
   }
 
   function renderTel(t) {
     if (!t || typeof t !== 'object') return;
     S.tel = t; S.lastAt = Date.now();
-    const onl = t.online !== false, pwr = !!t.powerOn;
-    hide('al-off', onl);
-    const hf = (Number(t.faultWord) || 0) !== 0 || !!(t.faultText && String(t.faultText).trim());
+    const onl = t.online !== false, pwr = !!t.powerOn, sl = !!t.safetyLatched;
+    hide('al-off', onl); hide('al-latch', !sl);
+    if (sl) txt('d-latch-txt', `${str(t.safetyTripReason).trim() || L('软保护跳闸', 'Tripped')} — ${L('需解锁后才可开机', 'Unlatch to turn ON')}`);
+    const fw = +t.faultWord || 0, ft = str(t.faultText).trim(), hf = fw !== 0 || (!!ft && ft !== 'OK');
     hide('al-fault', !hf);
     if (hf) {
-      const hx = '0x' + (Number(t.faultWord) || 0).toString(16).toUpperCase().padStart(4, '0');
-      txt('d-fault-txt', t.faultText ? `${hx} — ${t.faultText}` : `STATUS_WORD ${hx}`);
+      const hx = '0x' + fw.toString(16).toUpperCase().padStart(4, '0');
+      txt('d-fault-txt', ft ? `${hx} — ${ft}` : `STATUS_WORD ${hx}`);
     }
-    bdg('d-pstate', !onl ? L('离线', 'OFFLINE') : (pwr ? L('已开机', 'POWER ON') : L('待机', 'STANDBY')), !onl ? 'warn' : (pwr ? 'ok' : 'dim'));
+    bdg('d-pstate', sl ? L('安全锁存', 'LATCHED') : (!onl ? L('离线', 'OFFLINE') : (pwr ? L('已开机', 'ON') : L('待机', 'STANDBY'))), sl ? 'err' : (!onl ? 'warn' : (pwr ? 'ok' : 'dim')));
     txt('d-run', L('运行 ', 'Run ') + fmtDur(t.runSec));
     $('btn-pwr').classList.toggle('on', pwr);
     txt('btn-pwr-lbl', pwr ? L('关闭电源', 'Turn OFF') : L('开启电源', 'Turn ON'));
 
-    const cd = Number(t.countdownSec) || 0;
+    const cd = +t.countdownSec || 0;
     hide('d-cd-bar', cd <= 0); if (cd > 0) txt('d-cd-val', fmtDur(cd));
 
-    const ki = num(t.kwhIn, 3), ko = num(t.kwhOut, 3), eff = clamp(Number(t.eff) || 0, 0, 100);
-    for (const [id, v] of [
+    const ki = num(t.kwhIn, 3), ko = num(t.kwhOut, 3), eff = clamp(+t.eff || 0, 0, 100);
+    const rp = +t.ratedPowerW || 0, lp = rp > 0 ? clamp(((+t.wout || 0) * 100) / rp, 0, 100) : 0;
+    const pr = S.cfg && fin(S.cfg.electricityPrice) ? +S.cfg.electricityPrice : 0;
+    const sc = fin(t.sessionCost) ? (+t.sessionCost).toFixed(2) : (((+t.sessionWh || 0) / 1000) * pr).toFixed(2);
+    const tc = fin(t.totalCost) ? (+t.totalCost).toFixed(2) : ((+t.kwhIn || 0) * pr).toFixed(2);
+    setT([
       ['d-win', num(t.win)], ['d-vin', `${num(t.vin)} V`], ['d-iin', `${num(t.iin, 2)} A`],
       ['d-wout', num(t.wout)], ['d-vout', `${num(t.vout, 2)} V`], ['d-iout', `${num(t.iout, 2)} A`],
       ['d-kwh-in', `${ki} kWh`], ['d-kwh-out', `${ko} kWh`], ['d-kwh-i2', ki], ['d-kwh-o2', ko],
-      ['d-eff', num(eff)], ['d-rpm', `${Math.round(Number(t.fanRpm) || 0)} RPM`],
-    ]) txt(id, v);
+      ['d-eff', num(eff)], ['d-rpm', `${M.round(+t.fanRpm || 0)} RPM`],
+      ['d-rated', rp > 0 ? `${rp}W${fin(t.ratedCurrentA) && +t.ratedCurrentA > 0 ? `/${num(t.ratedCurrentA, 0)}A` : ''}` : '-- W'],
+      ['t-rated-auto', rp > 0 ? L(`识别 ${rp}W`, `Auto ${rp}W`) : '-- W'],
+      ['d-load-pct', rp > 0 ? `${lp.toFixed(1)}%` : '--%'],
+      ['d-swh', num(t.sessionWh, 1)], ['d-sah', num(t.sessionAh, 2)],
+      ['d-pkw', `${num(t.peakW, 1)}W`], ['d-pka', `${num(t.peakA, 2)}A`],
+      ['d-maxt', fin(t.maxTempC) && +t.maxTempC > 0 ? `${(+t.maxTempC).toFixed(1)}°C` : '--°C'],
+      ['d-cost', sc], ['d-tcost', L(`总 ${tc}`, `Tot ${tc}`)],
+    ]);
     $('d-eff-bar').style.width = `${eff}%`;
+    $('d-load-bar').style.width = `${lp}%`;
+    renderArm(t.armState, t.armCutoffRemainSec);
 
-    const ts = Array.isArray(t.temp) ? t.temp : [];
+    const ts = isA(t.temp) ? t.temp : [];
     for (let i = 0; i < 3; i++) {
       const v = ts[i], f = fin(v);
       txt(`d-t${i}`, f ? `${(+v).toFixed(1)}°C` : '--°C');
       cls(`d-t${i}`, 'mono' + (f ? (+v >= 75 ? ' t-crit' : +v >= 60 ? ' t-hot' : '') : ''));
     }
-    if (fin(t.fanPct)) {
-      const fp = clamp(M.round(+t.fanPct), 0, 100);
+    const fv = fin(t.appliedFanPct) ? +t.appliedFanPct : (fin(t.fanPct) ? +t.fanPct : NaN);
+    if (fin(fv)) {
+      const fp = clamp(M.round(fv), 0, 100);
       txt('d-fan-pct', L(`风扇 ${fp}%`, `Fan ${fp}%`));
-      if (!S.fD && !S.fDir) { $('t-fan').value = fp; txt('t-fan-v', `${fp}%`); }
+      if (!S.cOk && !S.fD && !S.fDir) { $('t-fan').value = fp; txt('t-fan-v', `${fp}%`); }
     } else txt('d-fan-pct', '--%');
 
     renderClock(t.timeSynced, t.timeStr);
 
     const { display: dp, wifi: w, mqtt: m, sys: y } = t;
     if (dp) {
-      const ds = String(dp.state || (dp.on ? 'ACTIVE' : 'SLEEP')).toUpperCase();
+      const ds = str(dp.state || (dp.on ? 'ACTIVE' : 'SLEEP')).toUpperCase();
       const dm = { ACTIVE: L('亮屏', 'ACTIVE'), DIM: L('变暗', 'DIM'), SCREENSAVER: L('屏保', 'SCREENSAVER'), SLEEP: L('息屏', 'SLEEP') };
       bdg('d-oled-st', dm[ds] || ds, ds === 'ACTIVE' ? 'ok' : ds === 'DIM' ? 'warn' : 'dim');
       $('q-oled-on').checked = !!dp.on;
       if (!S.oD && fin(dp.brightness)) { const bv = M.round(+dp.brightness); $('q-oled-br').value = bv; txt('q-oled-bv', `${bv}%`); }
     }
     if (w) {
-      const r = Number(w.rssi);
+      const r = +w.rssi;
       if (w.sta && fin(r) && r < 0) {
         txt('s-rssi', `${r} dBm`); cls('b-rssi', 'pill ' + (r >= -67 ? 'pill-ok' : r >= -80 ? 'pill-warn' : 'pill-err'));
         bdg('n-sta-st', `${w.ssid || L('已连接', 'Connected')}${w.ip ? ' · ' + w.ip : ''}`, 'ok');
-      } else if (w.ap) { txt('s-rssi', 'AP'); cls('b-rssi', 'pill pill-warn'); bdg('n-sta-st', L('AP 模式', 'AP Mode'), 'warn'); }
-      else { txt('s-rssi', '--'); cls('b-rssi', 'pill pill-dim'); bdg('n-sta-st', L('未连接', 'Disconnected'), 'dim'); }
-      if (w.ip) txt('i-wi', `${w.ip}${fin(r) && r < 0 ? ` (${r} dBm)` : ''}`);
+        const mi = [w.bssid, w.channel ? `Ch${w.channel}` : '', `${r} dBm`].filter(Boolean).join(' · ');
+        txt('n-mesh-cur', mi); hide('n-mesh-cur', !mi);
+      } else if (w.ap) {
+        txt('s-rssi', 'AP'); cls('b-rssi', 'pill pill-warn'); bdg('n-sta-st', L('AP 模式', 'AP Mode'), 'warn'); hide('n-mesh-cur', 1);
+      } else {
+        txt('s-rssi', '--'); cls('b-rssi', 'pill pill-dim'); bdg('n-sta-st', L('未连接', 'Disconnected'), 'dim'); hide('n-mesh-cur', 1);
+      }
+      if (w.ip) txt('i-wi', `${w.ip}${fin(r) && r < 0 ? ` (${r} dBm${w.channel ? ` · Ch${w.channel}` : ''})` : ''}`);
     }
     if (m) {
       hide('b-mqtt', !m.enabled);
@@ -287,7 +321,7 @@
       const es = new EventSource('/api/events'); S.es = es;
       es.onopen = () => { S.retry = 2000; stopPoll(); setLink('ok', 1); };
       es.addEventListener('telemetry', (e) => { S.retry = 2000; stopPoll(); setLink('ok', 1); try { renderTel(JSON.parse(e.data)); } catch {} });
-      es.onerror = () => { closeSSE(); startPoll(); const w = S.retry; S.retry = Math.min(15000, Math.round(w * 1.8)); S.sT = setTimeout(connectSSE, w); };
+      es.onerror = () => { closeSSE(); startPoll(); const w = S.retry; S.retry = M.min(15000, M.round(w * 1.8)); S.sT = setTimeout(connectSSE, w); };
     } catch { startPoll(); }
   }
   D.addEventListener('visibilitychange', () => { if (D.hidden) { closeSSE(); stopPoll(); } else { S.retry = 2000; connectSSE(); } });
@@ -295,15 +329,17 @@
 
   /* ---------- Dashboard ---------- */
   function initDash() {
+    $('btn-unlatch').onclick = () => run(async () => { await post('/api/safety/unlatch'); toast(L('已解除锁存', 'Unlatched')); });
     $('btn-pwr').onclick = () => run(async () => {
       const n = !(S.tel && S.tel.powerOn);
-      if (!await ask(n ? L('开启电源？', 'Turn Power ON?') : L('关闭电源？', 'Turn Power OFF?'), n ? L('确认开启 12V 输出？', 'Enable 12V output?') : L('立即切断 12V 输出？', 'Cut 12V output now?'), n ? L('开启', 'ON') : L('关闭', 'OFF'), !n)) return;
-      await post('/api/power', { on: n }); toast(n ? L('已开机', 'Power ON') : L('已关机', 'Power OFF'));
+      if (n && S.tel && S.tel.safetyLatched) { toast(L('请先解除安全锁存', 'Unlatch first'), 1); return; }
+      if (!await ask(n ? L('开启电源？', 'Power ON?') : L('关闭电源？', 'Power OFF?'), n ? L('开启 12V 输出？', 'Enable 12V?') : L('切断 12V 输出？', 'Cut 12V?'), n ? L('开启', 'ON') : L('关闭', 'OFF'), !n)) return;
+      await post('/api/power', { on: n }); toast(n ? L('已开机', 'ON') : L('已关机', 'OFF'));
     });
-    $('btn-clr-fault').onclick = () => run(async () => { await post('/api/faults/clear'); toast(L('故障已清除', 'Cleared')); });
+    $('btn-clr-fault').onclick = () => run(async () => { await post('/api/faults/clear'); toast(L('已清除', 'Cleared')); });
     $('btn-rst-kwh').onclick = () => run(async () => {
       if (!await ask(L('清零电量？', 'Reset kWh?'), L('清空累计电量？', 'Clear kWh?'), L('清零', 'Reset'), 1)) return;
-      await post('/api/energy/reset'); toast(L('电量已清零', 'kWh reset'));
+      await post('/api/energy/reset'); toast(L('已清零', 'Reset'));
     });
     const setCd = (min) => run(async () => {
       const m = clamp(parseInt(min, 10) || 0, 0, 1440);
@@ -321,25 +357,39 @@
     };
   }
 
-  /* ---------- Config ---------- */
+  /* ---------- Config & Mesh ---------- */
   function setPassHints(c) {
     const w = c.wifi || {}, m = c.mqtt || {}, a = c.auth || {};
     for (const [id, has] of [['n-pass', w.hasPassword], ['n-ap-pass', w.hasApPassword], ['m-pass', m.hasPassword], ['a-pass', a.hasPassword]]) {
       const el = $(id);
       if (S.cfg) el.value = '';
-      el.placeholder = has ? L('已保存 — 留空不变', 'Saved — blank to keep') : L('留空保持不变', 'Blank to keep');
+      el.placeholder = has ? L('已保存 — 留空不变', 'Saved — blank') : L('留空不变', 'Blank');
     }
   }
+  const syncFanUi = () => { const m = $('fn-mode').value; hide('fn-crv-w', m !== 'curve'); hide('fn-man-w', m !== 'manual'); hide('btn-fan-set', m !== 'manual'); };
+  const syncMeshUi = () => { hide('n-bl-hint', !C('n-bl-en')); };
+
   function applyCfg(c) {
     if (!c || typeof c !== 'object') return;
     S.cfg = c; S.cOk = 1;
-    const d = c.display || {}, w = c.wifi || {}, n = c.ntp || {}, m = c.mqtt || {}, a = c.auth || {}, br = d.brightness ?? 65;
-    if (!S.fD && !S.fDir && !S.tel && fin(c.fanTargetPct)) { const fp = clamp(M.round(+c.fanTargetPct), 0, 100); $('t-fan').value = fp; txt('t-fan-v', `${fp}%`); }
+    const d = c.display || {}, w = c.wifi || {}, n = c.ntp || {}, m = c.mqtt || {}, a = c.auth || {};
+    const sf = c.safety || {}, ac = c.armCutoff || {}, fn = c.fan || {}, br = d.brightness ?? 65;
+    const ct = isA(fn.curveT) ? fn.curveT : [35, 50, 65], cp = isA(fn.curveP) ? fn.curveP : [30, 60, 90];
+    const mp = clamp(M.round(+(fn.manualPct ?? c.fanTargetPct ?? 40)), 0, 100);
     txt('c-br-v', `${br}%`);
+    if (!S.fD && !S.fDir) { $('t-fan').value = mp; txt('t-fan-v', `${mp}%`); }
     setK([
       ['c-br', br], ['c-dim', d.dimSec ?? 30], ['c-off-on', d.offOnSec ?? 180], ['c-off-stb', d.offStbSec ?? 20],
       ['c-delta', d.loadDeltaW ?? 15], ['c-ns', d.nightStart ?? 23], ['c-ne', d.nightEnd ?? 7],
-      ['n-ssid', w.ssid || ''], ['n-ip', w.ip || ''], ['n-gw', w.gateway || ''], ['n-sub', w.subnet || '255.255.255.0'],
+      ['c-price', fin(c.electricityPrice) ? (+c.electricityPrice).toFixed(2) : '0.60'],
+      ['sf-ocp', sf.ocpA ?? 0], ['sf-opp', sf.oppW ?? 0], ['sf-otp', sf.otpC ?? 75], ['sf-uvp', sf.uvpVinV ?? 0], ['sf-blk', sf.blankingSec ?? 4],
+      ['arm-w', ac.armW ?? 40], ['arm-cut', ac.cutoffW ?? 15], ['arm-min', ac.holdMin ?? 5],
+      ['fn-mode', str(fn.mode || 'auto').toLowerCase()], ['fn-ovr', fn.ratedPowerOverrideW ?? 0], ['fn-ka', fn.keepAliveSec ?? 4],
+      ['fn-t0', ct[0] ?? 35], ['fn-t1', ct[1] ?? 50], ['fn-t2', ct[2] ?? 65],
+      ['fn-p0', cp[0] ?? 30], ['fn-p1', cp[1] ?? 60], ['fn-p2', cp[2] ?? 90],
+      ['n-ssid', w.ssid || ''], ['n-rth', w.roamThresholdDbm ?? -75], ['n-rhys', w.roamHysteresisDb ?? 8],
+      ['n-rcd', w.roamCooldownSec ?? 180], ['n-bssid', w.lockedBssid || ''],
+      ['n-ip', w.ip || ''], ['n-gw', w.gateway || ''], ['n-sub', w.subnet || '255.255.255.0'],
       ['n-dns', w.dns || ''], ['n-ap-ssid', w.apSsid || 'MYNOVA'], ['n-ap-off', w.apAutoOffSec ?? 300],
       ['n-ntp', n.server || 'pool.ntp.org'], ['n-tz', n.tzOffsetMin ?? 480],
       ['m-host', m.host || ''], ['m-port', m.port ?? 1883], ['m-user', m.user || ''], ['m-pfx', m.topicPrefix || 'mynova'],
@@ -347,13 +397,16 @@
     ], 'value');
     setK([
       ['c-ac-on', !!c.acAutoOn], ['c-ss', d.screensaver !== false], ['c-wload', d.wakeOnLoad !== false],
-      ['c-night', !!d.nightMode], ['n-sta-en', w.staEnabled !== false], ['n-sip-en', !!w.staticIp],
-      ['n-ap-en', !!w.apEnabled], ['m-en', !!m.enabled], ['m-ha', m.haDiscovery !== false], ['a-en', !!a.enabled],
+      ['c-night', !!d.nightMode], ['sf-en', sf.enabled !== false], ['sf-fan', sf.fanStallCutoff !== false],
+      ['sf-lat', sf.latchEnabled !== false], ['arm-en', !!ac.enabled],
+      ['n-sta-en', w.staEnabled !== false], ['n-roam-en', w.roamEnabled !== false], ['n-bl-en', !!w.bssidLock],
+      ['n-sip-en', !!w.staticIp], ['n-ap-en', !!w.apEnabled], ['m-en', !!m.enabled], ['m-ha', m.haDiscovery !== false], ['a-en', !!a.enabled],
     ], 'checked');
     hide('n-sip-box', !w.staticIp);
-    const tx = $('n-txp'), tv = Number(w.txPowerDbm ?? 19.5);
+    syncFanUi(); syncMeshUi();
+    const tx = $('n-txp'), tv = +(w.txPowerDbm ?? 19.5);
     let bo = tx.options[0].value, bd = 1e9;
-    for (const o of tx.options) { const df = Math.abs(Number(o.value) - tv); if (df < bd) { bd = df; bo = o.value; } }
+    for (const o of tx.options) { const df = M.abs(+o.value - tv); if (df < bd) { bd = df; bo = o.value; } }
     tx.value = bo;
     setPassHints(c);
   }
@@ -362,32 +415,73 @@
   const kb = (b) => (b / 1024).toFixed(0);
   const onSub = (id, fn) => { $(id).onsubmit = (e) => { e.preventDefault(); fn(); }; };
 
+  function renderScan(nets, scanning) {
+    S.scan = { nets, scanning };
+    const box = $('wifi-list');
+    hide('wifi-list', 0);
+    if (!nets.length) { box.innerHTML = `<div class="empty">${esc(scanning ? L('扫描中，请重试', 'Scanning') : L('无网络', 'Empty'))}</div>`; return; }
+    const lkT = esc(L('锁定 BSSID', 'Lock BSSID'));
+    box.innerHTML = nets.map((n, i) => `<div class="witem" data-wi="${i}"><span><b>${esc(n.ssid || L('(隐藏)', '(hidden)'))}</b>${n.enc ? ' 🔒' : ''} <span class="mono sub">· Ch${esc(n.channel || '?')}${n.bssid ? ' · ' + esc(n.bssid) : ''} · ${esc(n.rssi)} dBm</span></span>${n.bssid ? `<button class="btn btn-xs wlock" type="button" data-wl="${i}">${lkT}</button>` : ''}</div>`).join('');
+    qsa('.witem', box).forEach((el) => { el.onclick = () => { const n = nets[+el.dataset.wi]; if (n) { $('n-ssid').value = n.ssid || ''; toast(n.ssid || 'SSID'); } }; });
+    qsa('.wlock', box).forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const n = nets[+b.dataset.wl];
+        if (!n) return;
+        $('n-ssid').value = n.ssid || '';
+        $('n-bssid').value = str(n.bssid).toUpperCase();
+        $('n-bl-en').checked = true;
+        syncMeshUi();
+        toast(L(`锁定 ${n.bssid}（请保存）`, `Lock ${n.bssid} (save)`));
+      };
+    });
+  }
+
   function initForms() {
     $('c-br').oninput = (e) => txt('c-br-v', `${e.target.value}%`);
-    onSub('f-disp', () => saveCfg({ display: { brightness: intv('c-br', 0, 100), dimSec: intv('c-dim', 0, 3600), offOnSec: intv('c-off-on', 0, 3600), offStbSec: intv('c-off-stb', 0, 3600), screensaver: C('c-ss'), wakeOnLoad: C('c-wload'), loadDeltaW: parseFloat($('c-delta').value) || 15, nightMode: C('c-night'), nightStart: intv('c-ns', 0, 23), nightEnd: intv('c-ne', 0, 23) } }));
+    onSub('f-disp', () => saveCfg({ display: { brightness: intv('c-br', 0, 100), dimSec: intv('c-dim', 0, 3600), offOnSec: intv('c-off-on', 0, 3600), offStbSec: intv('c-off-stb', 0, 3600), screensaver: C('c-ss'), wakeOnLoad: C('c-wload'), loadDeltaW: fltv('c-delta', 1, 2000) || 15, nightMode: C('c-night'), nightStart: intv('c-ns', 0, 23), nightEnd: intv('c-ne', 0, 23) } }));
     $('c-ac-on').onchange = (e) => saveCfg({ acAutoOn: e.target.checked });
+    $('btn-price-save').onclick = () => saveCfg({ electricityPrice: fltv('c-price', 0, 100) });
+
+    onSub('f-safe', () => saveCfg({ safety: { enabled: C('sf-en'), ocpA: fltv('sf-ocp', 0, 200), oppW: fltv('sf-opp', 0, 3000), otpC: fltv('sf-otp', 0, 110), uvpVinV: fltv('sf-uvp', 0, 220), fanStallCutoff: C('sf-fan'), blankingSec: intv('sf-blk', 1, 15), latchEnabled: C('sf-lat') } }));
+    onSub('f-arm', () => {
+      const armW = fltv('arm-w', 5, 2000), cutoffW = fltv('arm-cut', 1, 1000);
+      if (cutoffW >= armW) { toast(L('回落须小于武装', 'Cutoff < Arm'), 1); return; }
+      saveCfg({ armCutoff: { enabled: C('arm-en'), armW, cutoffW, holdMin: intv('arm-min', 1, 1440) } });
+    });
+    $('fn-mode').onchange = syncFanUi;
+    onSub('f-fan', () => {
+      const t0 = intv('fn-t0', 20, 100), t1 = intv('fn-t1', 20, 100), t2 = intv('fn-t2', 20, 100);
+      if (!(t0 < t1 && t1 < t2)) { toast(L('须满足 T1 < T2 < T3', 'Need T1<T2<T3'), 1); return; }
+      S.fDir = 0;
+      saveCfg({ fan: { mode: $('fn-mode').value, manualPct: intv('t-fan', 0, 100), keepAliveSec: intv('fn-ka', 0, 30), curveT: [t0, t1, t2], curveP: [intv('fn-p0', 0, 100), intv('fn-p1', 0, 100), intv('fn-p2', 0, 100)], ratedPowerOverrideW: intv('fn-ovr', 0, 5000) } });
+    });
+
     $('n-sip-en').onchange = (e) => hide('n-sip-box', !e.target.checked);
+    $('n-bl-en').onchange = syncMeshUi;
     onSub('f-sta', () => {
-      const wifi = { staEnabled: C('n-sta-en'), ssid: V('n-ssid'), txPowerDbm: parseFloat($('n-txp').value) || 19.5, staticIp: C('n-sip-en'), ip: V('n-ip'), gateway: V('n-gw'), subnet: V('n-sub'), dns: V('n-dns') };
+      const bl = C('n-bl-en'), bssid = V('n-bssid').toUpperCase();
+      if (bl && !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(bssid)) { toast(L('MAC 格式无效', 'Invalid MAC'), 1); return; }
+      const wifi = { staEnabled: C('n-sta-en'), ssid: V('n-ssid'), txPowerDbm: pf($('n-txp').value) || 19.5, roamEnabled: C('n-roam-en'), roamThresholdDbm: intv('n-rth', -90, -50), roamHysteresisDb: intv('n-rhys', 3, 25), roamCooldownSec: intv('n-rcd', 30, 3600), bssidLock: bl, lockedBssid: bl ? bssid : '', staticIp: C('n-sip-en'), ip: V('n-ip'), gateway: V('n-gw'), subnet: V('n-sub'), dns: V('n-dns') };
       if ($('n-pass').value) wifi.password = $('n-pass').value;
       saveCfg({ wifi });
     });
     onSub('f-ap', () => {
       const pw = $('n-ap-pass').value;
-      if (pw.length > 0 && pw.length < 8) { toast(L('热点密码 ≥8 位', 'Password ≥8 chars'), 1); return; }
+      if (pw.length > 0 && pw.length < 8) { toast(L('密码 ≥8 位', 'Pass ≥8 chars'), 1); return; }
       const wifi = { apEnabled: C('n-ap-en'), apSsid: V('n-ap-ssid'), apAutoOffSec: intv('n-ap-off', 0, 3600) };
       if (pw) wifi.apPassword = pw;
       saveCfg({ wifi });
     });
     qsa('[data-tz]').forEach((b) => { b.onclick = () => { $('n-tz').value = b.dataset.tz; }; });
-    onSub('f-ntp', () => saveCfg({ ntp: { server: V('n-ntp') || 'pool.ntp.org', tzOffsetMin: parseInt($('n-tz').value, 10) || 0 } }));
+    onSub('f-ntp', () => saveCfg({ ntp: { server: V('n-ntp') || 'pool.ntp.org', tzOffsetMin: pi($('n-tz').value) } }));
     qsa('[data-sync-time]').forEach((btn) => {
       btn.onclick = () => run(async () => {
         const all = qsa('[data-sync-time]'); all.forEach((b) => { b.disabled = true; });
         try {
           const r = await post('/api/time/sync', {}, 10000);
           if ('timeSynced' in r || 'timeStr' in r) renderClock(r.timeSynced, r.timeStr);
-          toast(r.timeSynced && r.timeStr ? L(`已同步: ${r.timeStr}`, `Synced: ${r.timeStr}`) : L('已触发 NTP 校时', 'Time sync requested'));
+          toast(r.timeSynced && r.timeStr ? `${L('已同步: ', 'Synced: ')}${r.timeStr}` : L('已请求校时', 'Requested'));
         } finally { all.forEach((b) => { b.disabled = false; }); }
       });
     });
@@ -402,19 +496,13 @@
       saveCfg({ auth });
     });
     $('btn-scan').onclick = () => run(async () => {
-      const btn = $('btn-scan'), box = $('wifi-list');
+      const btn = $('btn-scan');
       btn.disabled = true; btn.textContent = L('扫描中...', 'Scanning...');
       try {
         let r = await api('/api/wifi/scan', {}, 12000);
-        for (let i = 0; i < 4 && r.scanning; i++) { await new Promise((x) => setTimeout(x, 1200)); r = await api('/api/wifi/scan', {}, 12000); }
-        const nets = Array.isArray(r) ? r : (r.networks || []);
-        hide('wifi-list', 0);
-        if (!nets.length) box.innerHTML = `<div class="empty">${esc(r.scanning ? L('扫描进行中，请重试', 'Scanning — retry') : L('未发现网络', 'No networks'))}</div>`;
-        else {
-          nets.sort((a, b) => (b.rssi || -99) - (a.rssi || -99));
-          box.innerHTML = nets.map((n) => `<div class="witem" data-ssid="${esc(n.ssid)}"><span>${esc(n.ssid || L('(隐藏)', '(hidden)'))}${n.enc ? ' 🔒' : ''}</span><span class="mono sub">${esc(n.rssi)} dBm</span></div>`).join('');
-          qsa('.witem', box).forEach((el) => { el.onclick = () => { $('n-ssid').value = el.dataset.ssid; toast(L('已选 ', 'Selected ') + el.dataset.ssid); }; });
-        }
+        for (let i = 0; i < 4 && r.scanning; i++) { await wait(1200); r = await api('/api/wifi/scan', {}, 12000); }
+        const nets = (isA(r) ? r : (r.networks || [])).slice().sort((a, b) => (b.rssi || -99) - (a.rssi || -99));
+        renderScan(nets, !!r.scanning);
       } finally { btn.disabled = false; btn.textContent = L('扫描 WiFi', 'Scan WiFi'); }
     });
   }
@@ -437,9 +525,9 @@
     }).join('');
     $('list-cond').innerHTML = !cl.length ? `<div class="empty">${esc(L('暂无条件任务', 'No conditional tasks'))}</div>` : cl.map((t) => {
       const src = t.target === 'in' ? L('交流输入', 'AC In') : L('直流输出', 'DC Out'), cur = t.metric === 'current', op = t.op === 'gt' ? '&gt;' : '&lt;';
-      return row('cond', t.id, t.enabled, `<b>${esc(src)} ${esc(cur ? L('电流', 'Current') : L('功率', 'Power'))} ${op} <span class="mono">${esc(t.value)}${cur ? 'A' : 'W'}</span></b>`, esc(L(`持续 ${t.minutes} 分钟自动关机`, `Auto-Off after ${t.minutes}m`)));
+      return row('cond', t.id, t.enabled, `<b>${esc(src)} ${esc(cur ? L('电流', 'Current') : L('功率', 'Power'))} ${op} <span class="mono">${esc(t.value)}${cur ? 'A' : 'W'}</span></b>`, esc(L(`持续 ${t.minutes} 分钟自动关机`, `Auto-Off ${t.minutes}m`)));
     }).join('');
-    qsa('[data-tt]').forEach((sw) => { sw.onchange = () => run(async () => { try { await post('/api/tasks', { type: sw.dataset.tt, id: Number(sw.dataset.id), enabled: sw.checked }); toast(L('已更新', 'Updated')); } catch (e) { loadTasks(); throw e; } }); });
+    qsa('[data-tt]').forEach((sw) => { sw.onchange = () => run(async () => { try { await post('/api/tasks', { type: sw.dataset.tt, id: +sw.dataset.id, enabled: sw.checked }); toast(L('已更新', 'Updated')); } catch (e) { loadTasks(); throw e; } }); });
     qsa('[data-td]').forEach((b) => { b.onclick = () => run(async () => { await api(`/api/tasks?id=${encodeURIComponent(b.dataset.id)}&type=${encodeURIComponent(b.dataset.td)}`, { method: 'DELETE' }); toast(L('已删除', 'Deleted')); loadTasks(); }); });
   }
   const loadTasks = (n = 0) => once('tB', '/api/tasks', renderTasks, n);
@@ -453,29 +541,41 @@
     onSub('f-period', () => run(async () => {
       const [sh, sm] = ($('pt-st').value || '08:00').split(':').map(Number), [eh, em] = ($('pt-et').value || '22:00').split(':').map(Number), repeat = $('pt-rep').value;
       let weekDays = 0;
-      if (repeat === 'weekly') { qsa('#pt-wd-w input:checked').forEach((c) => { weekDays |= parseInt(c.value, 10); }); if (!weekDays) { toast(L('至少选一天', 'Pick ≥1 day'), 1); return; } }
+      if (repeat === 'weekly') { qsa('#pt-wd-w input:checked').forEach((c) => { weekDays |= pi(c.value); }); if (!weekDays) { toast(L('至少选一天', 'Pick ≥1 day'), 1); return; } }
       await post('/api/tasks', { type: 'period', taskType: $('pt-type').value, startHour: sh || 0, startMinute: sm || 0, endHour: eh || 0, endMinute: em || 0, repeat, weekDays, enabled: true });
       toast(L('已添加', 'Added')); loadTasks();
     }));
     onSub('f-cond', () => run(async () => {
-      await post('/api/tasks', { type: 'cond', target: $('ct-src').value, metric: $('ct-met').value, op: $('ct-op').value, value: parseFloat($('ct-val').value) || 0, minutes: intv('ct-min', 1, 1440), enabled: true });
+      await post('/api/tasks', { type: 'cond', target: $('ct-src').value, metric: $('ct-met').value, op: $('ct-op').value, value: pf($('ct-val').value), minutes: intv('ct-min', 1, 1440), enabled: true });
       toast(L('已添加', 'Added')); loadTasks();
     }));
   }
 
-  /* ---------- System & Weak-WiFi Resumable Chunked Web OTA ---------- */
+  /* ---------- Event Log, Backup & Resumable Web OTA ---------- */
+  function renderLog(d) {
+    S.lOk = 1; S.logs = d;
+    const list = (d && isA(d.entries)) ? d.entries : [];
+    $('log-list').innerHTML = !list.length ? `<div class="empty">${esc(L('暂无事件日志', 'No logs'))}</div>` : list.map((e) => {
+      const tk = str(e.type).toUpperCase(), [zh, en, bc] = (EVT_T[tk] || `${tk}|${tk}|dim`).split('|');
+      const s0 = e.source || 'System', src = S.lang === 'en' ? s0 : (EVT_S[s0] || s0.replace(/^Soft/, '软'));
+      const ts = str(e.timeStr).trim(), tm = ts || (L('运行 ', 'Up ') + fmtDur(e.uptimeSec));
+      return `<div class="litem"><div class="row wrap-m"><span class="badge b-${bc}">${esc(L(zh, en))}</span><b>${esc(src)}</b><span>${esc(e.detail || '')}</span></div><span class="mono sub">#${esc(e.seq)} · ${esc(tm)}</span></div>`;
+    }).join('');
+  }
+  const loadLog = (n = 0) => once('lB', '/api/log', renderLog, n);
+
   const loadInfo = (n = 0) => once('iB', '/api/info', (d) => {
     S.iOk = 1;
-    setK([['i-mfr', d.mfrId || '--'], ['i-mod', d.mfrModel || '--'], ['i-rev', d.mfrRev || '--'], ['i-loc', d.mfrLoc || '--'], ['i-dat', d.mfrDate || '--'], ['i-ser', d.mfrSerial || '--']], 'textContent');
+    setT([['i-mfr', d.mfrId || '--'], ['i-mod', d.mfrModel || '--'], ['i-rev', d.mfrRev || '--'], ['i-loc', d.mfrLoc || '--'], ['i-dat', d.mfrDate || '--'], ['i-ser', d.mfrSerial || '--']]);
     renderSys(d);
   }, n);
   function renderOtaRes(s) {
     S.otaS = s;
-    const show = s && s.active && Number(s.received) > 0 && Number(s.size) > 0 && !S.ota.run;
+    const show = s && s.active && +s.received > 0 && +s.size > 0 && !S.ota.run;
     hide('ota-resume', !show);
     if (show) {
       const p = M.min(99, M.round((s.received * 100) / s.size));
-      txt('ota-res-txt', L(`检测到未完成的固件断点续传: ${p}% (${kb(s.received)}/${kb(s.size)} KB) — 选择同一固件文件将自动续传`, `Unfinished OTA: ${p}% (${kb(s.received)}/${kb(s.size)} KB) — select same .bin to resume`));
+      txt('ota-res-txt', L(`未完成断点: ${p}% (${kb(s.received)}/${kb(s.size)} KB) — 选同文件自动续传`, `Unfinished OTA: ${p}% (${kb(s.received)}/${kb(s.size)} KB) — pick same .bin`));
     }
   }
   async function checkOta() { try { renderOtaRes(await api('/api/ota/status')); } catch { renderOtaRes(null); } }
@@ -485,7 +585,35 @@
   });
 
   function initSys() {
-    $('btn-ota-clear').onclick = () => run(async () => { await post('/api/ota/abort'); renderOtaRes(null); toast(L('已清除断点', 'Cleared')); });
+    $('btn-log-ref').onclick = () => loadLog(1);
+    $('btn-log-clr').onclick = () => run(async () => {
+      if (!await ask(L('清空日志？', 'Clear log?'), L('清空全部事件记录？', 'Clear all entries?'), L('清空', 'Clear'), 1)) return;
+      await api('/api/log', { method: 'DELETE' }); renderLog({ entries: [] }); toast(L('已清空', 'Cleared'));
+    });
+
+    $('btn-cfg-exp').onclick = () => run(async () => {
+      const r = await fetch('/api/config/export', { cache: 'no-store' });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const u = URL.createObjectURL(await r.blob()), a = D.createElement('a');
+      a.href = u; a.download = 'mynova-config.json'; D.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 1000);
+      toast(L('已导出', 'Exported'));
+    });
+    $('btn-cfg-imp').onclick = () => run(async () => {
+      const fi = $('cfg-imp-file'), f = fi.files && fi.files[0];
+      if (!f) { toast(L('请选择 .json', 'Select .json'), 1); return; }
+      let obj;
+      try { obj = JSON.parse(await f.text()); } catch { toast(L('JSON 无效', 'Invalid JSON'), 1); return; }
+      if (!obj || typeof obj !== 'object' || (!obj.config && !obj.tasks)) { toast(L('缺少 config/tasks', 'Missing config/tasks'), 1); return; }
+      if (!await ask(L('导入配置？', 'Import JSON?'), f.name, L('导入', 'Import'), 1)) return;
+      const body = {};
+      if (obj.config) body.config = obj.config;
+      if (obj.tasks) body.tasks = obj.tasks;
+      await post('/api/config/import', body, 12000);
+      fi.value = ''; toast(L('导入成功', 'Imported')); loadCfg(); loadTasks();
+    });
+
+    $('btn-ota-clear').onclick = () => run(async () => { await post('/api/ota/abort'); renderOtaRes(null); toast(L('已清除', 'Cleared')); });
     $('btn-ota-pause').onclick = () => {
       if (!S.ota.run) return;
       S.ota.pause = !S.ota.pause;
@@ -507,8 +635,8 @@
       if (file.size < 4096) { toast(L('文件 < 4KB', 'File < 4KB'), 1); return; }
       if (!file.name.toLowerCase().endsWith('.bin') && !await ask(L('非 .bin 文件', 'Non-.bin'), file.name, L('上传', 'Upload'), 1)) return;
       const bytes = new Uint8Array(await file.arrayBuffer());
-      if (bytes[0] !== 0xe9) { toast(L('无效固件 (非 0xE9)', 'Invalid .bin (!=0xE9)'), 1); return; }
-      if (!await ask(L('确认 OTA 升级？', 'Flash OTA?'), `${file.name} (${(file.size / 1024).toFixed(1)} KB)`, L('开始升级', 'Flash'))) return;
+      if (bytes[0] !== 0xe9) { toast(L('无效固件 (!=0xE9)', 'Invalid .bin'), 1); return; }
+      if (!await ask(L('确认 OTA 升级？', 'Flash OTA?'), `${file.name} (${(file.size / 1024).toFixed(1)} KB)`, L('升级', 'Flash'))) return;
 
       const btn = $('btn-ota'), bar = $('ota-bar'), len = bytes.length, totK = kb(len), pct = (x) => M.round((x * 100) / len);
       const o = S.ota = { run: 1, pause: 0, abort: 0, ac: null, wake: null };
@@ -522,14 +650,14 @@
       const prog = (off, spd) => { const p = M.min(100, M.floor((off * 100) / len)); txt('ota-pct', `${p}%`); bar.style.width = `${p}%`; txt('ota-meta', `${kb(off)} / ${totK} KB · ${spd > 0 ? spd.toFixed(1) : '--'} KB/s`); };
 
       try {
-        txt('ota-st', L('正在计算 SHA-256...', 'Computing SHA-256...'));
-        await new Promise((r) => setTimeout(r, 20));
-        const sha = sha256Hex(bytes), rssi = S.tel && S.tel.wifi && S.tel.wifi.sta ? Number(S.tel.wifi.rssi) : NaN;
+        txt('ota-st', L('计算 SHA-256...', 'SHA-256...'));
+        await wait(20);
+        const sha = sha256Hex(bytes), rssi = S.tel && S.tel.wifi && S.tel.wifi.sta ? +S.tel.wifi.rssi : NaN;
         const want = (fin(rssi) && rssi < -78) ? 8192 : 16384;
         const beg = await post('/api/ota/begin', { size: len, sha256: sha, chunkSize: want }, 12000);
-        let off = clamp(Number(beg.received) || 0, 0, len);
-        const cs = clamp(Number(beg.chunkSize) || want, 4096, 32768), tStart = Date.now(), bk = [1000, 2000, 4000, 6000];
-        if (beg.resumed && off > 0) toast(L(`从 ${pct(off)}% 续传`, `Resuming ${pct(off)}%`));
+        let off = clamp(+beg.received || 0, 0, len);
+        const cs = clamp(+beg.chunkSize || want, 4096, 32768), tStart = Date.now(), bk = [1000, 2000, 4000, 6000];
+        if (beg.resumed && off > 0) toast(L(`从 ${pct(off)}% 续传`, `Resume ${pct(off)}%`));
         let sent = 0, ema = 0, rs = 0; prog(off, 0);
 
         while (off < len) {
@@ -539,8 +667,8 @@
           let okC = 0, syn = 0, lErr = '';
           for (let a = 0; a <= 8; a++) {
             if (o.abort || o.pause) break;
-            if (a > 0) { txt('ota-st', L(`弱网重试 ${a}/8...`, `Retry ${a}/8...`)); await otaWait(bk[M.min(a - 1, 3)]); if (o.abort || o.pause) break; }
-            else txt('ota-st', L(`上传中 (${cs >> 10} KB/块)...`, `Uploading (${cs >> 10}KB)...`));
+            if (a > 0) { txt('ota-st', L(`重试 ${a}/8...`, `Retry ${a}/8...`)); await otaWait(bk[M.min(a - 1, 3)]); if (o.abort || o.pause) break; }
+            else txt('ota-st', L(`上传中 (${cs >> 10}KB)...`, `Uploading (${cs >> 10}KB)...`));
             const t0 = Date.now();
             try {
               const r = await req(`/api/ota/chunk?offset=${off}&crc32=${crc}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: ch }, 12000, 1);
@@ -561,28 +689,28 @@
           if (o.abort) break;
           if (o.pause || syn) continue;
           if (!okC) {
-            txt('ota-st', L(`弱网中断，断点已保留 (${pct(off)}%)`, `Saved (${pct(off)}%)`) + (lErr ? ` [${lErr}]` : ''));
+            txt('ota-st', L(`中断，断点已留 (${pct(off)}%)`, `Saved (${pct(off)}%)`) + (lErr ? ` [${lErr}]` : ''));
             toast(lErr || 'Network', 1); doneUI(1); checkOta(); return;
           }
         }
-        if (o.abort) { doneUI(0); renderOtaRes(null); toast(L('已取消 OTA', 'OTA aborted')); return; }
+        if (o.abort) { doneUI(0); renderOtaRes(null); toast(L('已取消', 'Aborted')); return; }
         hide('ota-ctl', 1); txt('ota-pct', '100%'); bar.style.width = '100%';
-        txt('ota-st', L('正在校验 Flash SHA-256...', 'Verifying Flash SHA-256...'));
+        txt('ota-st', L('校验 Flash SHA-256...', 'Verifying SHA-256...'));
         await post('/api/ota/finish', {}, 25000);
-        const doneMsg = L('校验通过，设备重启中...', 'Verified! Rebooting...');
+        const doneMsg = L('校验通过，重启中...', 'Verified! Rebooting...');
         txt('ota-st', doneMsg); toast(doneMsg);
         o.run = 0; setTimeout(() => location.reload(), 10000);
       } catch (e) { txt('ota-st', L('OTA 失败: ', 'OTA failed: ') + e.message); toast(e.message, 1); doneUI(1); checkOta(); }
     };
 
     $('btn-reboot').onclick = () => run(async () => {
-      if (!await ask(L('重启设备？', 'Reboot?'), L('控制器将重启。', 'Controller will restart.'), L('重启', 'Reboot'))) return;
+      if (!await ask(L('重启设备？', 'Reboot?'), L('控制器将重启。', 'Restart now.'), L('重启', 'Reboot'))) return;
       await post('/api/reboot'); toast(L('重启中...', 'Rebooting...'));
     });
     $('btn-freset').onclick = () => run(async () => {
-      if (!await ask(L('恢复出厂设置？', 'Factory Reset?'), L('清空全部配置与电量。', 'Erase all settings & kWh.'), L('继续', 'Continue'), 1)) return;
-      if (!await ask(L('确认清空？', 'Confirm Reset'), L('不可撤销，重启进 SoftAP。', 'Reboots to SoftAP.'), L('清空重启', 'Erase'), 1, 'RESET')) return;
-      await post('/api/factory-reset'); toast(L('正在恢复出厂...', 'Resetting...'));
+      if (!await ask(L('恢复出厂？', 'Factory Reset?'), L('清空全部配置与电量。', 'Erase all settings.'), L('继续', 'Continue'), 1)) return;
+      if (!await ask(L('确认清空？', 'Confirm'), L('重启进 SoftAP。', 'Reboots to SoftAP.'), L('清空', 'Erase'), 1, 'RESET')) return;
+      await post('/api/factory-reset'); toast(L('恢复出厂中...', 'Resetting...'));
     });
   }
 
