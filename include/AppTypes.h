@@ -5,7 +5,7 @@
 #include <ctime>
 
 #ifndef MYNOVA_FW_VERSION
-#define MYNOVA_FW_VERSION "2.0.0"
+#define MYNOVA_FW_VERSION "2.1.0"
 #endif
 
 #ifndef MYNOVA_FLASH_MB
@@ -67,20 +67,28 @@ struct DisplayConfig {
 };
 
 struct WifiConfig {
-    bool     staEnabled     = false;
-    char     staSsid[33]    = "";
-    char     staPass[65]    = "";
-    bool     useStaticIp    = false;  // false = DHCP, true = staticIp/gateway/subnet/dns
-    char     staticIp[16]   = "";
-    char     gateway[16]    = "";
-    char     subnet[16]     = "";
-    char     dns[16]        = "";
-    int8_t   txPowerDbm     = 19;     // 8..20 dBm (19 -> ~19.5 dBm)
-    bool     apEnabled      = true;   // Active on fresh boot / fallback
-    char     apSsid[33]     = "MYNOVA";
-    char     apPass[65]     = "MyNova123";
-    uint16_t apAutoOffSec   = 300;    // Auto-disable AP after STA connected (0 = keep on)
-    char     hostname[33]   = "mynova";
+    bool     staEnabled       = false;
+    char     staSsid[33]      = "";
+    char     staPass[65]      = "";
+    bool     useStaticIp      = false;  // false = DHCP, true = staticIp/gateway/subnet/dns
+    char     staticIp[16]     = "";
+    char     gateway[16]      = "";
+    char     subnet[16]       = "";
+    char     dns[16]          = "";
+    int8_t   txPowerDbm       = 19;     // 8..20 dBm (19 -> ~19.5 dBm)
+    bool     apEnabled        = true;   // Active on fresh boot / fallback
+    char     apSsid[33]       = "MYNOVA";
+    char     apPass[65]       = "MyNova123";
+    uint16_t apAutoOffSec     = 300;    // Auto-disable AP after STA connected (0 = keep on)
+    char     hostname[33]     = "mynova";
+
+    // v2.1 Mesh WiFi roaming & BSSID lock
+    bool     roamEnabled      = true;   // Auto Mesh RSSI roaming
+    int8_t   roamThresholdDbm = -75;    // -90..-50 dBm trigger threshold
+    uint8_t  roamHysteresisDb = 8;      // 3..25 dB minimum gain to roam
+    uint16_t roamCooldownSec  = 180;    // 30..3600 s cooldown between roams
+    bool     bssidLock        = false;  // Pin STA to lockedBssid
+    char     lockedBssid[18]  = "";     // "AA:BB:CC:DD:EE:FF"
 
     bool operator==(const WifiConfig& o) const {
         return staEnabled == o.staEnabled &&
@@ -96,7 +104,13 @@ struct WifiConfig {
                std::strcmp(apSsid, o.apSsid) == 0 &&
                std::strcmp(apPass, o.apPass) == 0 &&
                apAutoOffSec == o.apAutoOffSec &&
-               std::strcmp(hostname, o.hostname) == 0;
+               std::strcmp(hostname, o.hostname) == 0 &&
+               roamEnabled == o.roamEnabled &&
+               roamThresholdDbm == o.roamThresholdDbm &&
+               roamHysteresisDb == o.roamHysteresisDb &&
+               roamCooldownSec == o.roamCooldownSec &&
+               bssidLock == o.bssidLock &&
+               std::strcmp(lockedBssid, o.lockedBssid) == 0;
     }
     bool operator!=(const WifiConfig& o) const { return !(*this == o); }
 };
@@ -152,14 +166,99 @@ struct AuthConfig {
     bool operator!=(const AuthConfig& o) const { return !(*this == o); }
 };
 
+// v2.1 Software Safety Protection configuration
+struct SafetyConfig {
+    bool    enabled        = true;
+    float   ocpA           = 0.0f;   // 0 = disabled, else 1.0..200.0 A
+    float   oppW           = 0.0f;   // 0 = disabled, else 10.0..3000.0 W
+    float   otpC           = 75.0f;  // 0 = disabled, else 40.0..110.0 C
+    float   uvpVinV        = 0.0f;   // 0 = disabled, else 80.0..220.0 V
+    bool    fanStallCutoff = true;   // Cut power if fan stalls >= 5s while wout >= 50W
+    uint8_t blankingSec    = 4;      // 1..15 s power-on inrush blanking (OCP/OPP only)
+    bool    latchEnabled   = true;   // Require manual unlatch before power-on after safety trip
+
+    bool operator==(const SafetyConfig& o) const {
+        return enabled == o.enabled &&
+               ocpA == o.ocpA &&
+               oppW == o.oppW &&
+               otpC == o.otpC &&
+               uvpVinV == o.uvpVinV &&
+               fanStallCutoff == o.fanStallCutoff &&
+               blankingSec == o.blankingSec &&
+               latchEnabled == o.latchEnabled;
+    }
+    bool operator!=(const SafetyConfig& o) const { return !(*this == o); }
+};
+
+// v2.1 Arm-then-Cutoff automatic idle shutdown configuration
+struct ArmCutoffConfig {
+    bool     enabled = false;
+    float    armW    = 40.0f;  // 5..2000 W (load must reach armW to arm)
+    float    cutoffW = 15.0f;  // 1..1000 W, strictly < armW
+    uint16_t holdMin = 5;      // 1..1440 min hold below cutoffW before power-off
+
+    bool operator==(const ArmCutoffConfig& o) const {
+        return enabled == o.enabled &&
+               armW == o.armW &&
+               cutoffW == o.cutoffW &&
+               holdMin == o.holdMin;
+    }
+    bool operator!=(const ArmCutoffConfig& o) const { return !(*this == o); }
+};
+
+// v2.1 Fan Control (Keep-Alive & 3-Point Thermal Curve) + Rated Power Override
+enum class FanMode : uint8_t {
+    AUTO   = 0,
+    MANUAL = 1,
+    CURVE  = 2
+};
+
+inline const char* fanModeToStr(FanMode m) {
+    switch (m) {
+        case FanMode::AUTO:   return "AUTO";
+        case FanMode::MANUAL: return "MANUAL";
+        case FanMode::CURVE:  return "CURVE";
+        default:              return "AUTO";
+    }
+}
+
+struct FanControlConfig {
+    FanMode  mode                = FanMode::AUTO;
+    uint8_t  manualPct           = 0;             // 0..100% (synced with AppConfig::fanTargetPct)
+    uint8_t  keepAliveSec        = 4;             // 0 = off, 2..30 s periodic FAN_COMMAND_1 rewrite
+    uint8_t  curveT[3]           = {35, 50, 65};  // °C, strictly ascending
+    uint8_t  curveP[3]           = {30, 60, 90};  // %, 0..100
+    uint16_t ratedPowerOverrideW = 0;             // 0 = auto-detect from PSU
+
+    bool operator==(const FanControlConfig& o) const {
+        return mode == o.mode &&
+               manualPct == o.manualPct &&
+               keepAliveSec == o.keepAliveSec &&
+               curveT[0] == o.curveT[0] &&
+               curveT[1] == o.curveT[1] &&
+               curveT[2] == o.curveT[2] &&
+               curveP[0] == o.curveP[0] &&
+               curveP[1] == o.curveP[1] &&
+               curveP[2] == o.curveP[2] &&
+               ratedPowerOverrideW == o.ratedPowerOverrideW;
+    }
+    bool operator!=(const FanControlConfig& o) const { return !(*this == o); }
+};
+
 struct AppConfig {
-    DisplayConfig display;
-    WifiConfig    wifi;
-    NtpConfig     ntp;
-    MqttConfig    mqtt;
-    AuthConfig    auth;
-    bool          acAutoOn     = false;
-    uint8_t       fanTargetPct = 0;   // 0 = PSU auto, 1..100 = target %
+    DisplayConfig    display;
+    WifiConfig       wifi;
+    NtpConfig        ntp;
+    MqttConfig       mqtt;
+    AuthConfig       auth;
+    bool             acAutoOn         = false;
+    uint8_t          fanTargetPct     = 0;      // 0 = PSU auto, 1..100 = target % (synced with fan.manualPct)
+
+    // v2.1 extensions
+    SafetyConfig     safety;
+    ArmCutoffConfig  armCutoff;
+    FanControlConfig fan;
+    float            electricityPrice = 0.60f;  // Currency per kWh for cost estimation
 
     bool operator==(const AppConfig& o) const {
         return display == o.display &&
@@ -168,7 +267,11 @@ struct AppConfig {
                mqtt == o.mqtt &&
                auth == o.auth &&
                acAutoOn == o.acAutoOn &&
-               fanTargetPct == o.fanTargetPct;
+               fanTargetPct == o.fanTargetPct &&
+               safety == o.safety &&
+               armCutoff == o.armCutoff &&
+               fan == o.fan &&
+               electricityPrice == o.electricityPrice;
     }
     bool operator!=(const AppConfig& o) const { return !(*this == o); }
 };
@@ -211,6 +314,18 @@ struct PsuTelemetry {
     uint32_t runSec        = 0;        // Current power-on session duration in seconds
     uint32_t lastUpdateMs  = 0;
 
+    // v2.1 Rated Power, Session Stats, Safety Latch & Effective Fan %
+    uint16_t ratedPowerW          = 0;
+    float    ratedCurrentA        = 0.0f;
+    float    sessionWh            = 0.0f;
+    float    sessionAh            = 0.0f;
+    float    peakW                = 0.0f;
+    float    peakA                = 0.0f;
+    float    maxTempC             = 0.0f;
+    bool     safetyLatched        = false;
+    char     safetyTripReason[48] = "";
+    uint8_t  appliedFanPct        = 0;
+
     // Static MFR metadata (read once when PSU comes online)
     bool     mfrValid        = false;
     char     mfrId[32]       = "";
@@ -222,8 +337,25 @@ struct PsuTelemetry {
 };
 
 // ============================================================================
-// Scheduler Task Structures
+// Scheduler & Arm-then-Cutoff Structures
 // ============================================================================
+
+enum class ArmState : uint8_t {
+    OFF      = 0,
+    IDLE     = 1,
+    ARMED    = 2,
+    COUNTING = 3
+};
+
+inline const char* armStateToStr(ArmState s) {
+    switch (s) {
+        case ArmState::OFF:      return "OFF";
+        case ArmState::IDLE:     return "IDLE";
+        case ArmState::ARMED:    return "ARMED";
+        case ArmState::COUNTING: return "COUNTING";
+        default:                 return "OFF";
+    }
+}
 
 enum class RepeatType : uint8_t {
     ONCE   = 0,
@@ -287,6 +419,86 @@ struct CondTask {
 };
 
 // ============================================================================
+// Black-Box Event Log Structures (v2.1)
+// ============================================================================
+
+enum class EventType : uint8_t {
+    BOOT           = 0,
+    POWER_ON       = 1,
+    POWER_OFF      = 2,
+    SAFETY_TRIP    = 3,
+    SAFETY_UNLATCH = 4,
+    FAULT          = 5,
+    MESH_ROAM      = 6,
+    OTA            = 7
+};
+
+inline const char* eventTypeToStr(EventType t) {
+    switch (t) {
+        case EventType::BOOT:           return "BOOT";
+        case EventType::POWER_ON:       return "POWER_ON";
+        case EventType::POWER_OFF:      return "POWER_OFF";
+        case EventType::SAFETY_TRIP:    return "SAFETY_TRIP";
+        case EventType::SAFETY_UNLATCH: return "SAFETY_UNLATCH";
+        case EventType::FAULT:          return "FAULT";
+        case EventType::MESH_ROAM:      return "MESH_ROAM";
+        case EventType::OTA:            return "OTA";
+        default:                        return "UNKNOWN";
+    }
+}
+
+enum class EventSource : uint8_t {
+    UNKNOWN    = 0,
+    BUTTON     = 1,
+    WEB        = 2,
+    HA         = 3,
+    SCHEDULE   = 4,
+    COUNTDOWN  = 5,
+    ARM_CUTOFF = 6,
+    AC_AUTO    = 7,
+    BOOT       = 8,
+    SOFT_OCP   = 9,
+    SOFT_OPP   = 10,
+    SOFT_OTP   = 11,
+    SOFT_UVP   = 12,
+    FAN_STALL  = 13,
+    MESH       = 14,
+    OTA        = 15,
+    PMBUS      = 16
+};
+
+inline const char* eventSourceToStr(EventSource s) {
+    switch (s) {
+        case EventSource::BUTTON:     return "Button";
+        case EventSource::WEB:        return "Web";
+        case EventSource::HA:         return "HA";
+        case EventSource::SCHEDULE:   return "Schedule";
+        case EventSource::COUNTDOWN:  return "Countdown";
+        case EventSource::ARM_CUTOFF: return "ArmCutoff";
+        case EventSource::AC_AUTO:    return "ACAuto";
+        case EventSource::BOOT:       return "Boot";
+        case EventSource::SOFT_OCP:   return "SoftOCP";
+        case EventSource::SOFT_OPP:   return "SoftOPP";
+        case EventSource::SOFT_OTP:   return "SoftOTP";
+        case EventSource::SOFT_UVP:   return "SoftUVP";
+        case EventSource::FAN_STALL:  return "FanStall";
+        case EventSource::MESH:       return "Mesh";
+        case EventSource::OTA:        return "OTA";
+        case EventSource::PMBUS:      return "PMBus";
+        default:                      return "System";
+    }
+}
+
+struct EventLogEntry {
+    uint32_t seq        = 0;
+    uint32_t uptimeSec  = 0;
+    int64_t  epochSec   = 0;   // 0 if SNTP unsynced
+    uint8_t  type       = 0;   // EventType
+    char     source[16] = "";  // Button / Web / HA / Schedule / Countdown / ArmCutoff / SoftOCP / ...
+    char     detail[48] = "";
+};
+
+// ============================================================================
 // Display, Network, MQTT, Button & App Events
 // ============================================================================
 
@@ -315,15 +527,19 @@ struct DisplayStatus {
 };
 
 struct WifiStatus {
-    bool   staEnabled   = false;
-    bool   staConnected = false;
-    bool   apActive     = false;
-    int8_t rssi         = 0;
-    char   ip[16]       = "0.0.0.0";
-    char   apIp[16]     = "10.0.10.1";
-    char   ssid[33]     = "";
-    char   apSsid[33]   = "";
-    char   mac[18]      = "";
+    bool    staEnabled   = false;
+    bool    staConnected = false;
+    bool    apActive     = false;
+    int8_t  rssi         = 0;
+    char    ip[16]       = "0.0.0.0";
+    char    apIp[16]     = "10.0.10.1";
+    char    ssid[33]     = "";
+    char    apSsid[33]   = "";
+    char    mac[18]      = "";
+
+    // v2.1 Mesh WiFi telemetry
+    char    bssid[18]    = "";
+    uint8_t channel      = 0;
 };
 
 struct MqttStatus {
@@ -360,21 +576,27 @@ enum class AppEventType : uint8_t {
     DISPLAY_WAKE,     // Wake OLED (e.g. load step / remote wake)
     CONFIG_CHANGED,   // Reload/apply updated AppConfig across subsystems
     TASKS_CHANGED,    // Persist tasks to NVS
-    FAULT_CLEAR,      // Clear PMBus latched faults
+    FAULT_CLEAR,      // Clear PMBus latched faults (also unlatches software safety)
     ENERGY_RESET,     // Reset kWh counters
     COUNTDOWN_SET,    // arg3: seconds (0 = cancel)
-    ALARM_TRIGGER,    // arg1: 0=OFF, 1=ON
+    ALARM_TRIGGER,    // arg1: 0=OFF, 1=ON (from Scheduler / Countdown / ArmCutoff)
     SAFETY_ALERT,     // arg1: bitmask (1=overtemp, 2=fanstall, 4=pmbus_fault)
     WIFI_AP_RECOVERY, // Force-enable SoftAP rescue portal
     REBOOT,
-    FACTORY_RESET
+    FACTORY_RESET,
+    // v2.1 events
+    SAFETY_TRIP,      // Software safety protection tripped (power already cut in PmbusTask)
+    SAFETY_UNLATCH,   // Clear software safety latch + PMBus faults
+    ARM_CUTOFF_SET,   // arg1: 0=disable, 1=enable Arm-then-Cutoff
+    OTA_STATE         // arg1: 0=idle/finished, 1=active (pauses Mesh roaming + logs OTA)
 };
 
 struct AppEvent {
-    AppEventType type = AppEventType::NONE;
-    int32_t      arg1 = 0;
-    float        arg2 = 0.0f;
-    uint32_t     arg3 = 0;
+    AppEventType type   = AppEventType::NONE;
+    int32_t      arg1   = 0;
+    float        arg2   = 0.0f;
+    uint32_t     arg3   = 0;
+    EventSource  source = EventSource::UNKNOWN;
 };
 
 inline const char* resetReasonToStr(int reason) {

@@ -21,9 +21,9 @@ public:
     // Apply updated MQTT configuration (reconnects/stops client cleanly).
     void applyConfig(const MqttConfig& cfg);
 
-    // Sync runtime non-MQTT settings (AC Auto-On & screen auto-off timeout) into
-    // state payloads without restarting the MQTT client.
-    void syncRuntimeConfig(bool acAutoOn, uint16_t offOnSec);
+    // Sync runtime non-MQTT settings (AC Auto-On, screen auto-off timeout, Arm-Cutoff enabled)
+    // into state payloads without restarting the MQTT client.
+    void syncRuntimeConfig(bool acAutoOn, uint16_t offOnSec, bool armCutoffEnabled = false);
 
     // Notify MQTT client when WiFi STA connects or disconnects.
     void onNetworkStateChange(bool staConnected);
@@ -33,13 +33,17 @@ public:
     void loop(const PsuTelemetry& telem,
               const DisplayStatus& disp,
               const WifiStatus& wifi,
-              uint32_t countdownSec);
+              uint32_t countdownSec,
+              ArmState armState = ArmState::OFF,
+              uint32_t armCutoffRemainSec = 0);
 
-    // Force immediate state publish (e.g. on power toggle, button press, or fault).
+    // Force immediate state publish (e.g. on power toggle, button press, or safety trip).
     void publishImmediate(const PsuTelemetry& telem,
                           const DisplayStatus& disp,
                           const WifiStatus& wifi,
-                          uint32_t countdownSec);
+                          uint32_t countdownSec,
+                          ArmState armState = ArmState::OFF,
+                          uint32_t armCutoffRemainSec = 0);
 
     // Thread-safe status snapshot.
     MqttStatus getStatus() const;
@@ -54,6 +58,9 @@ public:
     std::function<void()>                                onFaultClearCmd;
     std::function<void()>                                onWakeDisplayCmd;
     std::function<void()>                                onRebootCmd;
+    // v2.1 command callbacks
+    std::function<void()>                                onSafetyUnlatchCmd;
+    std::function<void(bool enabled)>                    onArmCutoffCmd;
 
 private:
     struct Impl;

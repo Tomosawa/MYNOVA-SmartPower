@@ -2108,7 +2108,11 @@ void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
                                    const DisplayStatus& disp,
                                    const WifiStatus& wifi,
                                    const MqttStatus& mqtt,
-                                   uint32_t countdownSec) {
+                                   uint32_t countdownSec,
+                                   ArmState armState,
+                                   uint32_t armCutoffRemainSec) {
+    (void)armState;
+    (void)armCutoffRemainSec;
     if (!_impl->started || _impl->events.count() == 0) return;
 
     // Backpressure guard: skip frame if slow/zombie weak-WiFi SSE clients are backed up

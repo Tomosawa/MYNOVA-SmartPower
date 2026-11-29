@@ -733,6 +733,10 @@ void NetManager::setApEnabled(bool enabled) {
     }
 }
 
+void NetManager::setOtaActive(bool active) {
+    (void)active;  // Stage 2 (v21-net-web-ha) implements Mesh roaming pause during OTA
+}
+
 void NetManager::loop() {
     if (!_impl->started.load(std::memory_order_acquire)) return;
 

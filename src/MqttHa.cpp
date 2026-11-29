@@ -795,10 +795,11 @@ void MqttHa::applyConfig(const MqttConfig& cfg) {
     _impl->configDirty = true;
 }
 
-void MqttHa::syncRuntimeConfig(bool acAutoOn, uint16_t offOnSec) {
+void MqttHa::syncRuntimeConfig(bool acAutoOn, uint16_t offOnSec, bool armCutoffEnabled) {
     LockGuard lock(_impl->mutex);
     _impl->cachedAcAutoOn     = acAutoOn;
     _impl->cachedScreenOffSec = offOnSec;
+    (void)armCutoffEnabled;  // Stage 2 (v21-net-web-ha) syncs Arm-Cutoff HA entity
 }
 
 void MqttHa::onNetworkStateChange(bool staConnected) {
@@ -824,7 +825,11 @@ void MqttHa::onNetworkStateChange(bool staConnected) {
 void MqttHa::loop(const PsuTelemetry& telem,
                   const DisplayStatus& disp,
                   const WifiStatus& wifi,
-                  uint32_t countdownSec) {
+                  uint32_t countdownSec,
+                  ArmState armState,
+                  uint32_t armCutoffRemainSec) {
+    (void)armState;
+    (void)armCutoffRemainSec;
     // 1. Apply deferred start/stop/reconfig/reconnect safely on main loop task
     bool needRestart   = false;
     bool shouldRun     = false;
@@ -1014,7 +1019,11 @@ void MqttHa::loop(const PsuTelemetry& telem,
 void MqttHa::publishImmediate(const PsuTelemetry& telem,
                               const DisplayStatus& disp,
                               const WifiStatus& wifi,
-                              uint32_t countdownSec) {
+                              uint32_t countdownSec,
+                              ArmState armState,
+                              uint32_t armCutoffRemainSec) {
+    (void)armState;
+    (void)armCutoffRemainSec;
     bool connected = false;
     {
         LockGuard lock(_impl->mutex);

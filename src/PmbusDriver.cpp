@@ -39,6 +39,8 @@ constexpr uint8_t CMD_MFR_REVISION       = 0x9B;
 constexpr uint8_t CMD_MFR_LOCATION       = 0x9C;
 constexpr uint8_t CMD_MFR_DATE           = 0x9D;
 constexpr uint8_t CMD_MFR_SERIAL         = 0x9E;
+constexpr uint8_t CMD_MFR_IOUT_MAX       = 0xA6;
+constexpr uint8_t CMD_MFR_POUT_MAX       = 0xA7;
 
 // STATUS_WORD bits
 constexpr uint16_t SW_CML_BIT       = (1u << 1);
@@ -180,12 +182,17 @@ void PmbusDriver::setPower(bool on) {
 
 void PmbusDriver::powerOn() {
     LockGuard lock(_mutex);
+    if (_safetyLatched) {
+        Serial.printf("[PmbusDriver] Blocked powerOn: safety latched (%s)\n", _telem.safetyTripReason);
+        return;
+    }
     // Verified Dell PSU turn-on sequence: assert PS_KILL_L first, wait 20ms, then PS_ON_L.
     digitalWrite(_pskillPin, HIGH);
     vTaskDelay(pdMS_TO_TICKS(20));
     digitalWrite(_psonPin, HIGH);
     _powerTransitionMs  = millis();
     _hasPowerTransition = true;
+    _inrushBlankPending = true;
     Serial.println("[PmbusDriver] PSU Power ON commanded");
 }
 
@@ -222,8 +229,7 @@ bool PmbusDriver::clearFaults() {
     return ok;
 }
 
-bool PmbusDriver::setFanSpeedPct(uint8_t pct) {
-    LockGuard lock(_mutex);
+bool PmbusDriver::writeFanSpeedLocked(uint8_t pct) {
     if (!_wire) return false;
     if (pct > 100) pct = 100;
 
@@ -248,6 +254,338 @@ bool PmbusDriver::setFanSpeedPct(uint8_t pct) {
         _telem.fanPct = static_cast<float>(pct);
     }
     return ok;
+}
+
+bool PmbusDriver::setFanSpeedPct(uint8_t pct) {
+    LockGuard lock(_mutex);
+    if (pct > 100) pct = 100;
+    const bool ok = writeFanSpeedLocked(pct);
+    if (ok) {
+        _lastWrittenFanPct  = pct;
+        _lastFanWriteMs     = millis();
+        _telem.appliedFanPct = pct;
+    }
+    return ok;
+}
+
+void PmbusDriver::setFanControlConfig(const FanControlConfig& cfg) {
+    LockGuard lock(_mutex);
+    const bool modeOrManualChanged = (_fanCfg.mode != cfg.mode || _fanCfg.manualPct != cfg.manualPct);
+    _fanCfg = cfg;
+    if (_fanCfg.mode != FanMode::CURVE) {
+        _curveActive = false;
+    }
+    if (modeOrManualChanged) {
+        // Force immediate re-apply on next applyFanControl() tick
+        if (_fanCfg.mode == FanMode::AUTO && _lastWrittenFanPct == 255) {
+            // Keep unwritten sentinel so AUTO doesn't needlessly write 0 on fresh boot
+        } else if (_fanCfg.mode != FanMode::AUTO) {
+            _lastWrittenFanPct = 255;
+        }
+    }
+    updateEffectiveRatedPowerLocked();
+}
+
+FanControlConfig PmbusDriver::getFanControlConfig() const {
+    LockGuard lock(_mutex);
+    return _fanCfg;
+}
+
+uint8_t PmbusDriver::computeCurveFanPct(float maxTempC, const FanControlConfig& cfg, bool& curveActive) {
+    const float t0 = static_cast<float>(cfg.curveT[0]);
+    const float t1 = static_cast<float>(cfg.curveT[1]);
+    const float t2 = static_cast<float>(cfg.curveT[2]);
+    const float p0 = static_cast<float>(cfg.curveP[0]);
+    const float p1 = static_cast<float>(cfg.curveP[1]);
+    const float p2 = static_cast<float>(cfg.curveP[2]);
+
+    if (!std::isfinite(maxTempC)) {
+        curveActive = false;
+        return 0;
+    }
+
+    // 3°C hysteresis below t0 to prevent rapid fan cycling around threshold
+    if (!curveActive) {
+        if (maxTempC >= t0) {
+            curveActive = true;
+        } else {
+            return 0;
+        }
+    } else if (maxTempC < (t0 - 3.0f)) {
+        curveActive = false;
+        return 0;
+    }
+
+    float pct = p0;
+    if (maxTempC <= t0) {
+        pct = p0;
+    } else if (maxTempC <= t1) {
+        const float span = std::max(1.0f, t1 - t0);
+        pct = p0 + (p1 - p0) * ((maxTempC - t0) / span);
+    } else if (maxTempC <= t2) {
+        const float span = std::max(1.0f, t2 - t1);
+        pct = p1 + (p2 - p1) * ((maxTempC - t1) / span);
+    } else {
+        pct = p2;
+    }
+
+    if (pct < 0.0f) pct = 0.0f;
+    if (pct > 100.0f) pct = 100.0f;
+    return static_cast<uint8_t>(std::lround(pct));
+}
+
+void PmbusDriver::applyFanControl(uint32_t nowMs) {
+    LockGuard lock(_mutex);
+    if (!_telem.online || !_telem.powerOn) {
+        if (_fanCfg.mode == FanMode::AUTO) {
+            _telem.appliedFanPct = 0;
+        }
+        return;
+    }
+
+    uint8_t targetPct = 0;
+    if (_fanCfg.mode == FanMode::AUTO) {
+        targetPct = 0;
+        _telem.appliedFanPct = 0;
+        // Release previous manual/curve override back to PSU thermal loop once
+        if (_lastWrittenFanPct != 0 && _lastWrittenFanPct != 255) {
+            if (writeFanSpeedLocked(0)) {
+                _lastWrittenFanPct = 0;
+                _lastFanWriteMs = nowMs;
+            }
+        }
+        return;
+    } else if (_fanCfg.mode == FanMode::MANUAL) {
+        targetPct = std::min<uint8_t>(100, _fanCfg.manualPct);
+    } else {
+        const float maxTemp = std::max({_telem.temp[0], _telem.temp[1], _telem.temp[2]});
+        targetPct = computeCurveFanPct(maxTemp, _fanCfg, _curveActive);
+    }
+
+    _telem.appliedFanPct = targetPct;
+
+    const bool changed = (targetPct != _lastWrittenFanPct);
+    const bool keepAliveDue =
+        (targetPct > 0) &&
+        (_fanCfg.keepAliveSec > 0) &&
+        ((nowMs - _lastFanWriteMs) >= static_cast<uint32_t>(_fanCfg.keepAliveSec) * 1000UL);
+
+    if (changed || keepAliveDue) {
+        if (writeFanSpeedLocked(targetPct)) {
+            _lastWrittenFanPct = targetPct;
+            _lastFanWriteMs = nowMs;
+        }
+    }
+}
+
+void PmbusDriver::setSafetyConfig(const SafetyConfig& cfg) {
+    LockGuard lock(_mutex);
+    _safetyCfg = cfg;
+}
+
+SafetyConfig PmbusDriver::getSafetyConfig() const {
+    LockGuard lock(_mutex);
+    return _safetyCfg;
+}
+
+bool PmbusDriver::isSafetyLatched() const {
+    LockGuard lock(_mutex);
+    return _safetyLatched;
+}
+
+bool PmbusDriver::unlatchSafety() {
+    LockGuard lock(_mutex);
+    const bool wasLatched = _safetyLatched;
+    _safetyLatched = false;
+    _telem.safetyLatched = false;
+    _telem.safetyTripReason[0] = '\0';
+    formatFaultTextLocked();
+    if (wasLatched) {
+        Serial.println("[PmbusDriver] Software safety latch cleared");
+    }
+    return wasLatched;
+}
+
+void PmbusDriver::triggerSafetyLatch(const char* reason) {
+    LockGuard lock(_mutex);
+    // Immediately cut PSU main output
+    powerOff();
+    _telem.powerOn = false;
+    copyStr(_telem.safetyTripReason,
+            sizeof(_telem.safetyTripReason),
+            (reason && reason[0] != '\0') ? reason : "Safety Tripped");
+    if (_safetyCfg.latchEnabled) {
+        _safetyLatched = true;
+        _telem.safetyLatched = true;
+    }
+    formatFaultTextLocked();
+    Serial.printf("[PmbusDriver] SAFETY TRIP! latched=%u reason=%s\n",
+                  _safetyLatched ? 1u : 0u,
+                  _telem.safetyTripReason);
+}
+
+bool PmbusDriver::isInrushBlankActiveLocked(uint32_t nowMs) const {
+    if (!_inrushBlankPending) return false;
+    const uint32_t blankMs = static_cast<uint32_t>(_safetyCfg.blankingSec) * 1000UL;
+    if (blankMs == 0) return false;
+    if (_telem.powerOn && (nowMs - _powerOnStartMs) < blankMs) {
+        return true;
+    }
+    if (_hasPowerTransition && (nowMs - _powerTransitionMs) < blankMs) {
+        return true;
+    }
+    return false;
+}
+
+bool PmbusDriver::evaluateSafetyValuesLocked(float vout,
+                                             float iout,
+                                             float wout,
+                                             float vin,
+                                             float maxTemp,
+                                             float fanRpm,
+                                             bool fanStallSustained,
+                                             uint32_t nowMs,
+                                             char* reasonBuf,
+                                             size_t len,
+                                             EventSource* outSource) const {
+    if (!_safetyCfg.enabled || vout < 1.0f) {
+        return false;
+    }
+
+    const bool inInrushBlank = isInrushBlankActiveLocked(nowMs);
+
+    // 1. Over-Temperature Protection (NEVER blanked during power-on inrush!)
+    if (_safetyCfg.otpC > 0.0f && std::isfinite(maxTemp) && maxTemp >= _safetyCfg.otpC) {
+        if (reasonBuf && len > 0) {
+            std::snprintf(reasonBuf, len, "SoftOTP %.1fC >= %.1fC",
+                          static_cast<double>(maxTemp), static_cast<double>(_safetyCfg.otpC));
+        }
+        if (outSource) *outSource = EventSource::SOFT_OTP;
+        return true;
+    }
+
+    // 2. Over-Current Protection (blanked during power-on inrush window)
+    if (!inInrushBlank && _safetyCfg.ocpA > 0.0f && std::isfinite(iout) && iout >= _safetyCfg.ocpA) {
+        if (reasonBuf && len > 0) {
+            std::snprintf(reasonBuf, len, "SoftOCP %.1fA >= %.1fA",
+                          static_cast<double>(iout), static_cast<double>(_safetyCfg.ocpA));
+        }
+        if (outSource) *outSource = EventSource::SOFT_OCP;
+        return true;
+    }
+
+    // 3. Over-Power Protection (blanked during power-on inrush window)
+    if (!inInrushBlank && _safetyCfg.oppW > 0.0f && std::isfinite(wout) && wout >= _safetyCfg.oppW) {
+        if (reasonBuf && len > 0) {
+            std::snprintf(reasonBuf, len, "SoftOPP %.0fW >= %.0fW",
+                          static_cast<double>(wout), static_cast<double>(_safetyCfg.oppW));
+        }
+        if (outSource) *outSource = EventSource::SOFT_OPP;
+        return true;
+    }
+
+    // 4. Input AC Under-Voltage Protection
+    if (_safetyCfg.uvpVinV > 0.0f && std::isfinite(vin) && vin <= _safetyCfg.uvpVinV) {
+        if (reasonBuf && len > 0) {
+            std::snprintf(reasonBuf, len, "SoftUVP %.1fV <= %.1fV",
+                          static_cast<double>(vin), static_cast<double>(_safetyCfg.uvpVinV));
+        }
+        if (outSource) *outSource = EventSource::SOFT_UVP;
+        return true;
+    }
+
+    // 5. Fan Stall Cutoff (requires >= 5s sustained stall while wout >= 50W)
+    if (_safetyCfg.fanStallCutoff && fanStallSustained &&
+        wout >= FAN_STALL_MIN_WOUT && fanRpm < FAN_STALL_MIN_RPM) {
+        if (reasonBuf && len > 0) {
+            std::snprintf(reasonBuf, len, "FanStall %.0fRPM @ %.0fW",
+                          static_cast<double>(fanRpm), static_cast<double>(wout));
+        }
+        if (outSource) *outSource = EventSource::FAN_STALL;
+        return true;
+    }
+
+    return false;
+}
+
+bool PmbusDriver::hasSafetyViolationCached(char* reasonBuf, size_t len, EventSource* outSource) const {
+    LockGuard lock(_mutex);
+    if (!_telem.online || !_telem.powerOn || !_safetyCfg.enabled) {
+        return false;
+    }
+    const float maxTemp = std::max({_telem.temp[0], _telem.temp[1], _telem.temp[2]});
+    return evaluateSafetyValuesLocked(_telem.vout,
+                                      _telem.iout,
+                                      _telem.wout,
+                                      _telem.vin,
+                                      maxTemp,
+                                      _telem.fanRpm,
+                                      _telem.alertFanStall,
+                                      millis(),
+                                      reasonBuf,
+                                      len,
+                                      outSource);
+}
+
+bool PmbusDriver::checkSafetyThresholdFast(char* reasonBuf, size_t len, EventSource* outSource) {
+    LockGuard lock(_mutex);
+    if (!_wire || !_telem.online || !_telem.powerOn || !_safetyCfg.enabled) {
+        return false;
+    }
+
+    const uint32_t nowMs = millis();
+
+    // Verify PSU main rail is still energized via live READ_VOUT
+    uint16_t rawVout = 0;
+    float vout = _telem.vout;
+    if (readWordLocked(CMD_READ_VOUT, rawVout)) {
+        vout = std::max(0.0f, linear16ToFloat(rawVout, _voutExp));
+        _telem.vout = vout;
+    }
+    if (vout < 1.0f) {
+        return false;
+    }
+
+    const bool inInrushBlank = isInrushBlankActiveLocked(nowMs);
+    float iout    = _telem.iout;
+    float wout    = _telem.wout;
+    float vin     = _telem.vin;
+    float fanRpm  = _telem.fanRpm;
+    float t0      = _telem.temp[0];
+    float t1      = _telem.temp[1];
+    float t2      = _telem.temp[2];
+    float val     = 0.0f;
+
+    if (_safetyCfg.otpC > 0.0f) {
+        if (readLinear11Locked(CMD_READ_TEMP_1, val)) t0 = val;
+        if (readLinear11Locked(CMD_READ_TEMP_2, val)) t1 = val;
+        if (_temp3Supported && readLinear11Locked(CMD_READ_TEMP_3, val)) t2 = val;
+    }
+    if (!inInrushBlank && _safetyCfg.ocpA > 0.0f) {
+        if (readLinear11Locked(CMD_READ_IOUT, val)) iout = std::max(0.0f, val);
+    }
+    if ((!inInrushBlank && _safetyCfg.oppW > 0.0f) || (_safetyCfg.fanStallCutoff && _telem.alertFanStall)) {
+        if (readLinear11Locked(CMD_READ_POUT, val)) wout = std::max(0.0f, val);
+    }
+    if (_safetyCfg.uvpVinV > 0.0f) {
+        if (readLinear11Locked(CMD_READ_VIN, val)) vin = std::max(0.0f, val);
+    }
+    if (_safetyCfg.fanStallCutoff && _telem.alertFanStall) {
+        if (readLinear11Locked(CMD_READ_FAN_SPEED_1, val)) fanRpm = std::max(0.0f, val);
+    }
+
+    const float maxTemp = std::max({t0, t1, t2});
+    return evaluateSafetyValuesLocked(vout,
+                                      iout,
+                                      wout,
+                                      vin,
+                                      maxTemp,
+                                      fanRpm,
+                                      _telem.alertFanStall,
+                                      nowMs,
+                                      reasonBuf,
+                                      len,
+                                      outSource);
 }
 
 void PmbusDriver::setEnergy(double kwhIn, double kwhOut) {
@@ -299,14 +637,20 @@ bool PmbusDriver::poll() {
         _prevPowerOn = false;
         _lastIntegrateMs = nowMs;
         if (_offlineStreak >= OFFLINE_RECOVERY_POLLS) {
-            _fanConfigRead   = false;
-            _voutModeRead    = false;
-            _voutExp         = -9;
-            _temp3Probed     = false;
-            _temp3Supported  = true;
-            _fanCmdProbed    = false;
-            _fanCmdSupported = true;
-            _telem.mfrValid  = false;
+            _fanConfigRead         = false;
+            _voutModeRead          = false;
+            _voutExp               = -9;
+            _temp3Probed           = false;
+            _temp3Supported        = true;
+            _fanCmdProbed          = false;
+            _fanCmdSupported       = true;
+            _ratedProbed           = false;
+            _detectedRatedPowerW   = 0;
+            _detectedRatedCurrentA = 0.0f;
+            _lastWrittenFanPct     = 255;
+            _curveActive           = false;
+            _telem.mfrValid        = false;
+            updateEffectiveRatedPowerLocked();
         }
         copyStr(_telem.faultText, sizeof(_telem.faultText), "PSU OFFLINE");
         return false;
@@ -315,9 +659,12 @@ bool PmbusDriver::poll() {
     _offlineStreak = 0;
     _telem.online = true;
 
-    // One-time MFR, VOUT_MODE, & FAN_CONFIG_1_2 read when PSU first comes online
+    // One-time MFR, rated power, VOUT_MODE, & FAN_CONFIG_1_2 read when PSU first comes online
     if (!_telem.mfrValid) {
         readMfrInfoLocked();
+    }
+    if (!_ratedProbed) {
+        detectRatedPowerLocked();
     }
     if (!_voutModeRead) {
         uint8_t mode = 0;
@@ -383,6 +730,8 @@ bool PmbusDriver::poll() {
         }
     }
 
+    const float maxTemp = std::max({_telem.temp[0], _telem.temp[1], _telem.temp[2]});
+
     // Main 12V rail state (Vout >= 1.0V indicates main rail energized)
     _telem.powerOn = (_telem.vout >= 1.0f);
 
@@ -391,18 +740,40 @@ bool PmbusDriver::poll() {
         _hasPowerTransition = true;
     }
 
-    // Session runtime in seconds (fixes legacy ms-as-seconds bug)
+    // Session runtime & v2.1 Session Stats (reset on powerOn rising edge)
     if (_telem.powerOn) {
         if (!_prevPowerOn) {
-            _powerOnStartMs = nowMs;
-            _telem.runSec = 0;
+            _powerOnStartMs     = nowMs;
+            _inrushBlankPending = true;
+            _telem.runSec       = 0;
+            _telem.sessionWh    = 0.0f;
+            _telem.sessionAh    = 0.0f;
+            _telem.peakW        = _telem.wout;
+            _telem.peakA        = _telem.iout;
+            _telem.maxTempC     = maxTemp;
+            _lastWrittenFanPct  = 255;  // Re-apply fan mode promptly on power-on
         } else {
             _telem.runSec = (nowMs - _powerOnStartMs) / 1000UL;
+            if (_telem.wout > _telem.peakW) _telem.peakW = _telem.wout;
+            if (_telem.iout > _telem.peakA) _telem.peakA = _telem.iout;
+            if (maxTemp > _telem.maxTempC)  _telem.maxTempC = maxTemp;
         }
     } else {
-        _telem.runSec = 0;
+        _telem.runSec       = 0;
+        _inrushBlankPending = false;
     }
     _prevPowerOn = _telem.powerOn;
+
+    // Expire transition/inrush flags cleanly to remain immune to 49.7-day millis() wraparound
+    const uint32_t blankMs = static_cast<uint32_t>(_safetyCfg.blankingSec) * 1000UL;
+    if (_hasPowerTransition && (nowMs - _powerTransitionMs) >= std::max(POWER_TRANSITION_BLANK_MS, blankMs)) {
+        _hasPowerTransition = false;
+    }
+    if (_inrushBlankPending && _telem.powerOn &&
+        (nowMs - _powerOnStartMs) >= blankMs &&
+        (!_hasPowerTransition || (nowMs - _powerTransitionMs) >= blankMs)) {
+        _inrushBlankPending = false;
+    }
 
     // Conversion efficiency (%)
     if (_telem.powerOn && _telem.win > 5.0f && _telem.wout >= 0.0f) {
@@ -412,7 +783,7 @@ bool PmbusDriver::poll() {
         _telem.eff = 0.0f;
     }
 
-    // Accurate software kWh integration from win / wout (PMBus EIN/EOUT are 6-byte blocks)
+    // Accurate software kWh + session Wh/Ah integration
     const uint32_t dtMs = nowMs - _lastIntegrateMs;
     _lastIntegrateMs = nowMs;
     if (dtMs > 0 && dtMs < 10000UL) {
@@ -422,12 +793,19 @@ bool PmbusDriver::poll() {
         }
         if (_telem.wout > 0.0f && _telem.wout < 5000.0f) {
             _telem.kwhOut += (static_cast<double>(_telem.wout) * dtHours) / 1000.0;
+            if (_telem.powerOn) {
+                _telem.sessionWh += static_cast<float>(static_cast<double>(_telem.wout) * dtHours);
+            }
+        }
+        if (_telem.powerOn && _telem.iout > 0.0f && _telem.iout < 500.0f) {
+            _telem.sessionAh += static_cast<float>(static_cast<double>(_telem.iout) * dtHours);
         }
     }
 
     // Safety alert checks: over-temperature & fan stall
-    const float maxTemp = std::max({_telem.temp[0], _telem.temp[1], _telem.temp[2]});
-    _telem.alertOverTemp = (maxTemp >= OVERTEMP_ALERT_C);
+    const float effectiveOtpC =
+        (_safetyCfg.enabled && _safetyCfg.otpC > 0.0f) ? _safetyCfg.otpC : OVERTEMP_ALERT_C;
+    _telem.alertOverTemp = (maxTemp >= effectiveOtpC);
 
     if (_telem.powerOn && _telem.wout >= FAN_STALL_MIN_WOUT && _telem.fanRpm < FAN_STALL_MIN_RPM) {
         if (_fanStallStreak < FAN_STALL_POLL_COUNT) {
@@ -437,6 +815,9 @@ bool PmbusDriver::poll() {
         _fanStallStreak = 0;
     }
     _telem.alertFanStall = (_fanStallStreak >= FAN_STALL_POLL_COUNT);
+
+    // Keep safetyLatched synced into telemetry snapshot
+    _telem.safetyLatched = _safetyLatched;
 
     // Poll STATUS_WORD (0x79) and decode active faults
     pollStatusLocked();
@@ -577,6 +958,84 @@ void PmbusDriver::readMfrInfoLocked() {
     }
 }
 
+uint16_t PmbusDriver::inferRatedPowerFromModel(const char* model) {
+    if (!model || model[0] == '\0') return 0;
+
+    // Known common Dell/server PSU wattage ratings (ordered largest-first)
+    static constexpr uint16_t KNOWN_WATTS[] = {
+        2800, 2400, 2200, 2000, 1800, 1600, 1400, 1200,
+        1100, 1000, 900, 800, 750, 700, 600, 550, 500, 495, 460
+    };
+
+    const size_t modelLen = std::strlen(model);
+    for (uint16_t w : KNOWN_WATTS) {
+        char numStr[8];
+        std::snprintf(numStr, sizeof(numStr), "%u", static_cast<unsigned>(w));
+        const size_t numLen = std::strlen(numStr);
+
+        const char* pos = model;
+        while ((pos = std::strstr(pos, numStr)) != nullptr) {
+            const size_t offset = static_cast<size_t>(pos - model);
+            const bool prevDigit = (offset > 0) && std::isdigit(static_cast<unsigned char>(model[offset - 1]));
+            const bool nextDigit = (offset + numLen < modelLen) &&
+                                   std::isdigit(static_cast<unsigned char>(model[offset + numLen]));
+            if (!prevDigit && !nextDigit) {
+                return w;
+            }
+            pos += numLen;
+        }
+    }
+    return 0;
+}
+
+void PmbusDriver::detectRatedPowerLocked() {
+    _ratedProbed = true;
+    _detectedRatedPowerW = 0;
+    _detectedRatedCurrentA = 0.0f;
+
+    float poutMax = 0.0f;
+    if (readLinear11Locked(CMD_MFR_POUT_MAX, poutMax) &&
+        poutMax >= 100.0f && poutMax <= 5000.0f) {
+        _detectedRatedPowerW = static_cast<uint16_t>(std::lround(poutMax));
+    }
+
+    float ioutMax = 0.0f;
+    if (readLinear11Locked(CMD_MFR_IOUT_MAX, ioutMax) &&
+        ioutMax >= 5.0f && ioutMax <= 450.0f) {
+        _detectedRatedCurrentA = ioutMax;
+    }
+
+    // Fallback: infer rated power from MFR_MODEL string (e.g., D750E-S6 -> 750W)
+    if (_detectedRatedPowerW == 0 && _telem.mfrModel[0] != '\0') {
+        _detectedRatedPowerW = inferRatedPowerFromModel(_telem.mfrModel);
+    }
+
+    if (_detectedRatedPowerW > 0 && _detectedRatedCurrentA <= 0.0f) {
+        _detectedRatedCurrentA = static_cast<float>(_detectedRatedPowerW) / 12.0f;
+    } else if (_detectedRatedPowerW == 0 && _detectedRatedCurrentA > 0.0f) {
+        _detectedRatedPowerW = static_cast<uint16_t>(std::lround(_detectedRatedCurrentA * 12.0f));
+    }
+
+    updateEffectiveRatedPowerLocked();
+    Serial.printf("[PmbusDriver] Rated power: detected=%uW (%.1fA), effective=%uW (%.1fA)\n",
+                  static_cast<unsigned>(_detectedRatedPowerW),
+                  static_cast<double>(_detectedRatedCurrentA),
+                  static_cast<unsigned>(_telem.ratedPowerW),
+                  static_cast<double>(_telem.ratedCurrentA));
+}
+
+void PmbusDriver::updateEffectiveRatedPowerLocked() {
+    if (_fanCfg.ratedPowerOverrideW > 0) {
+        _telem.ratedPowerW   = _fanCfg.ratedPowerOverrideW;
+        _telem.ratedCurrentA = static_cast<float>(_fanCfg.ratedPowerOverrideW) / 12.0f;
+    } else {
+        _telem.ratedPowerW   = _detectedRatedPowerW;
+        _telem.ratedCurrentA = (_detectedRatedCurrentA > 0.0f)
+                                   ? _detectedRatedCurrentA
+                                   : (static_cast<float>(_detectedRatedPowerW) / 12.0f);
+    }
+}
+
 void PmbusDriver::pollStatusLocked() {
     uint16_t sw = 0;
     if (!readWordLocked(CMD_STATUS_WORD, sw)) {
@@ -618,6 +1077,7 @@ void PmbusDriver::formatFaultTextLocked() {
     _telem.faultText[0] = '\0';
     const uint16_t af = _telem.activeFaults;
 
+    if (_safetyLatched) appendToken(_telem.faultText, sizeof(_telem.faultText), "SAFETY_LATCH");
     if (af & (SW_VOUT_OV_BIT | SW_VOUT_BIT)) appendToken(_telem.faultText, sizeof(_telem.faultText), "VOUT");
     if (af & (SW_IOUT_OC_BIT | SW_IOUT_BIT)) appendToken(_telem.faultText, sizeof(_telem.faultText), "OCP");
     if (af & (SW_VIN_UV_BIT | SW_INPUT_BIT)) appendToken(_telem.faultText, sizeof(_telem.faultText), "VIN");

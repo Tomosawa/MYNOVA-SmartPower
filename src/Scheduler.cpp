@@ -43,8 +43,55 @@ Scheduler::~Scheduler() {
 
 void Scheduler::begin(PowerActionCallback powerCb, TasksChangedCallback changedCb) {
     LockGuard lock(_mutex);
-    _powerCb   = std::move(powerCb);
+    if (powerCb) {
+        _powerCmdCb = [cb = std::move(powerCb)](bool powerOn, EventSource /*src*/) {
+            cb(powerOn);
+        };
+    } else {
+        _powerCmdCb = nullptr;
+    }
     _changedCb = std::move(changedCb);
+}
+
+void Scheduler::beginWithSource(PowerCommandCallback powerCmdCb, TasksChangedCallback changedCb) {
+    LockGuard lock(_mutex);
+    _powerCmdCb = std::move(powerCmdCb);
+    _changedCb  = std::move(changedCb);
+}
+
+void Scheduler::setArmCutoffConfig(const ArmCutoffConfig& cfg) {
+    LockGuard lock(_mutex);
+    const bool holdChanged = (_armCfg.holdMin != cfg.holdMin);
+    _armCfg = cfg;
+    if (!_armCfg.enabled) {
+        _armState           = ArmState::OFF;
+        _armCountingSinceMs = 0;
+        _armRemainSec       = 0;
+    } else if (_armState == ArmState::OFF) {
+        _armState           = ArmState::IDLE;
+        _armCountingSinceMs = 0;
+        _armRemainSec       = 0;
+    } else if (holdChanged && _armState == ArmState::COUNTING) {
+        // Re-anchor remaining countdown cleanly if holdMin changed mid-countdown
+        _armCountingSinceMs = millis();
+        if (_armCountingSinceMs == 0) _armCountingSinceMs = 1;
+        _armRemainSec       = static_cast<uint32_t>(_armCfg.holdMin) * 60UL;
+    }
+}
+
+ArmCutoffConfig Scheduler::getArmCutoffConfig() const {
+    LockGuard lock(_mutex);
+    return _armCfg;
+}
+
+ArmState Scheduler::getArmState() const {
+    LockGuard lock(_mutex);
+    return _armState;
+}
+
+uint32_t Scheduler::getArmCutoffRemainingSec() const {
+    LockGuard lock(_mutex);
+    return (_armState == ArmState::COUNTING) ? _armRemainSec : 0;
 }
 
 void Scheduler::setCountdown(uint32_t seconds) {
@@ -272,8 +319,15 @@ void Scheduler::clearAll() {
         LockGuard lock(_mutex);
         _periodTasks.clear();
         _condTasks.clear();
-        _countdownActive = false;
-        _countdownRemSec = 0;
+        _countdownActive    = false;
+        _countdownRemSec    = 0;
+        _armCountingSinceMs = 0;
+        _armRemainSec       = 0;
+        if (_armCfg.enabled) {
+            _armState = ArmState::IDLE;
+        } else {
+            _armState = ArmState::OFF;
+        }
         cb = _changedCb;
     }
     if (cb) cb();
@@ -289,10 +343,12 @@ float Scheduler::extractMetricValue(const PsuTelemetry& telem,
 }
 
 void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffsetMin) {
-    bool triggerPowerOn  = false;
-    bool triggerPowerOff = false;
-    bool tasksModified   = false;
-    PowerActionCallback  powerCb;
+    bool                 triggerPowerOn  = false;
+    bool                 triggerPowerOff = false;
+    EventSource          powerOffSource  = EventSource::SCHEDULE;
+    EventSource          powerOnSource   = EventSource::SCHEDULE;
+    bool                 tasksModified   = false;
+    PowerCommandCallback powerCmdCb;
     TasksChangedCallback changedCb;
 
     const uint32_t nowMs = millis();
@@ -300,11 +356,11 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
 
     {
         LockGuard lock(_mutex);
-        powerCb   = _powerCb;
-        changedCb = _changedCb;
+        powerCmdCb = _powerCmdCb;
+        changedCb  = _changedCb;
 
         // Require >= 3 consecutive powerOn==false/offline polls before treating rail as off,
-        // so a single transient 1 Hz I2C glitch cannot wipe countdown or conditional timers.
+        // so a single transient 1 Hz I2C glitch cannot wipe countdown, ArmCutoff, or conditional timers.
         if (telem.online && telem.powerOn) {
             _powerOffStreak = 0;
         } else if (_powerOffStreak < POWER_OFF_DEBOUNCE_POLLS) {
@@ -326,12 +382,87 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                     _countdownActive  = false;
                     _countdownSetAtMs = 0;
                     triggerPowerOff   = true;
+                    powerOffSource    = EventSource::COUNTDOWN;
                     Serial.println("[Scheduler] Countdown expired -> power OFF");
                 }
             }
         }
 
-        // 2. Conditional auto-off tasks (offline — runs without waiting for NTP)
+        // 2. v2.1 Arm-then-Cutoff FSM (offline — does not depend on NTP)
+        if (!_armCfg.enabled) {
+            _armState           = ArmState::OFF;
+            _armCountingSinceMs = 0;
+            _armRemainSec       = 0;
+        } else {
+            if (_armState == ArmState::OFF) {
+                _armState = ArmState::IDLE;
+            }
+
+            if (!telem.online || !telem.powerOn) {
+                if (confirmedPowerOff) {
+                    _armState           = ArmState::IDLE;
+                    _armCountingSinceMs = 0;
+                    _armRemainSec       = 0;
+                }
+            } else {
+                const float wout = telem.wout;
+                switch (_armState) {
+                    case ArmState::IDLE:
+                        if (wout >= _armCfg.armW) {
+                            _armState           = ArmState::ARMED;
+                            _armCountingSinceMs = 0;
+                            _armRemainSec       = 0;
+                            Serial.printf("[Scheduler] ArmCutoff ARMED (wout=%.1fW >= %.1fW)\n",
+                                          static_cast<double>(wout),
+                                          static_cast<double>(_armCfg.armW));
+                        }
+                        break;
+
+                    case ArmState::ARMED:
+                        if (wout <= _armCfg.cutoffW) {
+                            _armState           = ArmState::COUNTING;
+                            _armCountingSinceMs = nonZeroMs;
+                            _armRemainSec       = static_cast<uint32_t>(_armCfg.holdMin) * 60UL;
+                            Serial.printf("[Scheduler] ArmCutoff COUNTING (wout=%.1fW <= %.1fW, hold=%um)\n",
+                                          static_cast<double>(wout),
+                                          static_cast<double>(_armCfg.cutoffW),
+                                          static_cast<unsigned>(_armCfg.holdMin));
+                        }
+                        break;
+
+                    case ArmState::COUNTING:
+                        if (wout > _armCfg.cutoffW) {
+                            _armState           = ArmState::ARMED;
+                            _armCountingSinceMs = 0;
+                            _armRemainSec       = 0;
+                            Serial.printf("[Scheduler] ArmCutoff resumed ARMED (wout=%.1fW > %.1fW)\n",
+                                          static_cast<double>(wout),
+                                          static_cast<double>(_armCfg.cutoffW));
+                        } else {
+                            const uint32_t elapsedMs = nonZeroMs - _armCountingSinceMs;
+                            const uint32_t targetMs  = static_cast<uint32_t>(_armCfg.holdMin) * 60000UL;
+                            if (elapsedMs >= targetMs) {
+                                triggerPowerOff     = true;
+                                powerOffSource      = EventSource::ARM_CUTOFF;
+                                _armState           = ArmState::IDLE;
+                                _armCountingSinceMs = 0;
+                                _armRemainSec       = 0;
+                                Serial.println("[Scheduler] ArmCutoff hold expired -> power OFF");
+                            } else {
+                                _armRemainSec = (targetMs - elapsedMs + 999UL) / 1000UL;
+                            }
+                        }
+                        break;
+
+                    case ArmState::OFF:
+                    default:
+                        _armState = ArmState::IDLE;
+                        break;
+                }
+            }
+        }
+
+        // 3. Conditional auto-off tasks (offline — runs without waiting for NTP)
         for (auto& task : _condTasks) {
             if (!task.enabled) {
                 task.activeSinceMs = 0;
@@ -356,6 +487,9 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                     const uint32_t elapsedMs = nonZeroMs - task.activeSinceMs;
                     const uint32_t targetMs  = static_cast<uint32_t>(task.durationMin) * 60000UL;
                     if (elapsedMs >= targetMs) {
+                        if (!triggerPowerOff) {
+                            powerOffSource = EventSource::SCHEDULE;
+                        }
                         triggerPowerOff = true;
                         task.activeSinceMs = 0;
                         Serial.printf("[Scheduler] Cond task #%lu triggered (val=%.2f) -> power OFF\n",
@@ -367,7 +501,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
             }
         }
 
-        // 3. Calendar / Period tasks (minute-boundary evaluation when SNTP time is valid)
+        // 4. Calendar / Period tasks (minute-boundary evaluation when SNTP time is valid)
         if (timeSynced && !_periodTasks.empty()) {
             time_t nowSec = 0;
             time(&nowSec);
@@ -392,6 +526,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                         if (task.type == TimeTaskType::TIMER_ON) {
                             if (matchStart && weekdayMatches(task.repeatType, task.weekDays, tmNow.tm_wday)) {
                                 triggerPowerOn = true;
+                                powerOnSource  = EventSource::SCHEDULE;
                                 Serial.printf("[Scheduler] Timer ON #%lu fired\n",
                                               static_cast<unsigned long>(task.id));
                                 if (task.repeatType == RepeatType::ONCE) {
@@ -401,6 +536,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                             }
                         } else if (task.type == TimeTaskType::TIMER_OFF) {
                             if (matchEnd && weekdayMatches(task.repeatType, task.weekDays, tmNow.tm_wday)) {
+                                if (!triggerPowerOff) powerOffSource = EventSource::SCHEDULE;
                                 triggerPowerOff = true;
                                 Serial.printf("[Scheduler] Timer OFF #%lu fired\n",
                                               static_cast<unsigned long>(task.id));
@@ -416,6 +552,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
 
                             if (matchStart && weekdayMatches(task.repeatType, task.weekDays, tmNow.tm_wday)) {
                                 triggerPowerOn = true;
+                                powerOnSource  = EventSource::SCHEDULE;
                                 task.started   = true;
                                 Serial.printf("[Scheduler] Period #%lu start -> power ON\n",
                                               static_cast<unsigned long>(task.id));
@@ -428,6 +565,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                                 }
                                 const int endWday = spansMidnight ? ((tmNow.tm_wday + 6) % 7) : tmNow.tm_wday;
                                 if (weekdayMatches(task.repeatType, task.weekDays, endWday)) {
+                                    if (!triggerPowerOff) powerOffSource = EventSource::SCHEDULE;
                                     triggerPowerOff = true;
                                     Serial.printf("[Scheduler] Period #%lu end -> power OFF\n",
                                                   static_cast<unsigned long>(task.id));
@@ -446,11 +584,11 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
     }
 
     // Invoke callbacks outside mutex to prevent lock-order inversions
-    if (powerCb) {
+    if (powerCmdCb) {
         if (triggerPowerOff) {
-            powerCb(false);
+            powerCmdCb(false, powerOffSource);
         } else if (triggerPowerOn) {
-            powerCb(true);
+            powerCmdCb(true, powerOnSource);
         }
     }
     if (tasksModified && changedCb) {

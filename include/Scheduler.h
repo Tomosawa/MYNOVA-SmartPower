@@ -14,17 +14,26 @@ public:
     static constexpr size_t MAX_COND_TASKS   = 16;
 
     using PowerActionCallback  = std::function<void(bool powerOn)>;
+    using PowerCommandCallback = std::function<void(bool powerOn, EventSource source)>;
     using TasksChangedCallback = std::function<void()>;
 
     Scheduler();
     ~Scheduler();
 
+    // Register callbacks (legacy overload without source, plus v2.1 overload with EventSource).
     void begin(PowerActionCallback powerCb, TasksChangedCallback changedCb = nullptr);
+    void beginWithSource(PowerCommandCallback powerCmdCb, TasksChangedCallback changedCb = nullptr);
 
     // 1 Hz scheduler tick.
-    // - Countdown timer and conditional auto-off tasks run offline (independent of NTP).
+    // - Countdown timer, Arm-then-Cutoff FSM, and conditional auto-off tasks run offline (independent of NTP).
     // - Period/calendar tasks execute whenever timeSynced == true using tzOffsetMin (thread-safe).
     void tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffsetMin = 480);
+
+    // v2.1 Arm-then-Cutoff automatic idle shutdown
+    void            setArmCutoffConfig(const ArmCutoffConfig& cfg);
+    ArmCutoffConfig getArmCutoffConfig() const;
+    ArmState        getArmState() const;
+    uint32_t        getArmCutoffRemainingSec() const;
 
     // Countdown shutdown timer (0 cancels).
     void     setCountdown(uint32_t seconds);
@@ -64,7 +73,7 @@ private:
     uint32_t nextTaskIdLocked();
 
     mutable SemaphoreHandle_t _mutex = nullptr;
-    PowerActionCallback       _powerCb;
+    PowerCommandCallback      _powerCmdCb;
     TasksChangedCallback      _changedCb;
 
     std::vector<PeriodTask>   _periodTasks;
@@ -75,6 +84,12 @@ private:
     uint32_t                  _countdownSetAtMs  = 0;
     uint8_t                   _powerOffStreak    = 0;
     int64_t                   _lastEvalMinute    = -1;
+
+    // v2.1 Arm-then-Cutoff FSM state
+    ArmCutoffConfig           _armCfg;
+    ArmState                  _armState          = ArmState::OFF;
+    uint32_t                  _armCountingSinceMs = 0;
+    uint32_t                  _armRemainSec      = 0;
 };
 
 }  // namespace mynova

@@ -1675,11 +1675,25 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
     }
 }
 
+void DisplayUI::setSafetyLatched(bool latched, const char* reason) {
+    (void)latched;
+    (void)reason;  // Stage 2 (v21-oled) implements safety latch banner & menu indicator
+}
+
+void DisplayUI::setArmState(ArmState state, uint32_t remainSec) {
+    (void)state;
+    (void)remainSec;  // Stage 2 (v21-oled) implements Arm-Cutoff status badge
+}
+
 void DisplayUI::update(const PsuTelemetry& telem,
                        const WifiStatus& wifi,
                        const MqttStatus& mqtt,
                        uint32_t countdownSec,
-                       bool timeSynced) {
+                       bool timeSynced,
+                       ArmState armState,
+                       uint32_t armCutoffRemainSec) {
+    (void)armState;
+    (void)armCutoffRemainSec;
     RecursiveLock lock(_impl->mutex);
     if (!_impl->initialized) {
         return;

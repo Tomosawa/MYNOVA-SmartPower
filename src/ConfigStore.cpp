@@ -4,6 +4,7 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 
@@ -12,9 +13,13 @@ namespace mynova {
 namespace {
 
 constexpr const char* NVS_NAMESPACE        = "mynova_v2";
-constexpr uint16_t    CONFIG_SCHEMA_VER    = 1;
+constexpr uint16_t    CONFIG_SCHEMA_VER    = 2;  // v2.1 (gracefully migrates v1)
 constexpr uint32_t    ENERGY_BLOB_MAGIC    = 0x4D594E45u;  // "MYNE"
 constexpr uint16_t    ENERGY_BLOB_VER      = 1;
+constexpr uint32_t    EXT_CFG_BLOB_MAGIC   = 0x4D594558u;  // "MYEX"
+constexpr uint16_t    EXT_CFG_BLOB_VER     = 1;
+constexpr uint32_t    LAST_EVT_BLOB_MAGIC  = 0x4D594556u;  // "MYEV"
+constexpr uint16_t    LAST_EVT_BLOB_VER    = 1;
 constexpr double      ENERGY_SAVE_DELTA    = 0.01;         // kWh
 constexpr uint32_t    ENERGY_SAVE_INT_MS   = 10UL * 60UL * 1000UL;  // 10 min
 constexpr size_t      MAX_PERSISTED_PERIOD = 16;
@@ -28,6 +33,61 @@ struct EnergyBlob {
     double   kwhOut;
 };
 
+// Compact, explicitly-laid-out binary blob for all v2.1 extended configuration fields.
+// Packs Mesh WiFi, SafetyConfig, ArmCutoffConfig, FanControlConfig, and electricityPrice
+// into a single NVS key ("v21_ext_cfg") to stay well within the 20 KB NVS partition.
+struct ExtConfigBlobV21 {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t blobSize;
+
+    // Mesh WiFi
+    uint8_t  roamEnabled;
+    int8_t   roamThresholdDbm;
+    uint8_t  roamHysteresisDb;
+    uint8_t  bssidLock;
+    uint16_t roamCooldownSec;
+    uint16_t meshReserved;
+    char     lockedBssid[18];
+    uint8_t  meshPad[2];
+
+    // SafetyConfig
+    uint8_t  safetyEnabled;
+    uint8_t  fanStallCutoff;
+    uint8_t  blankingSec;
+    uint8_t  latchEnabled;
+    float    ocpA;
+    float    oppW;
+    float    otpC;
+    float    uvpVinV;
+
+    // ArmCutoffConfig
+    uint8_t  armEnabled;
+    uint8_t  armPad;
+    uint16_t armHoldMin;
+    float    armW;
+    float    cutoffW;
+
+    // FanControlConfig
+    uint8_t  fanMode;
+    uint8_t  fanManualPct;
+    uint8_t  fanKeepAliveSec;
+    uint8_t  fanCurveT[3];
+    uint8_t  fanCurveP[3];
+    uint8_t  fanPad;
+    uint16_t ratedPowerOverrideW;
+
+    // Electricity Price
+    float    electricityPrice;
+};
+
+struct LastEventBlob {
+    uint32_t      magic;
+    uint16_t      version;
+    uint16_t      blobSize;
+    EventLogEntry entry;
+};
+
 struct LockGuard {
     SemaphoreHandle_t m;
     explicit LockGuard(SemaphoreHandle_t mtx) : m(mtx) {
@@ -38,7 +98,38 @@ struct LockGuard {
     }
 };
 
+bool normalizeMacStr(char* macBuf, size_t bufSize) {
+    if (!macBuf || bufSize < 18) return false;
+    if (macBuf[0] == '\0') return false;
+
+    if (std::strlen(macBuf) != 17) {
+        macBuf[0] = '\0';
+        return false;
+    }
+    char out[18] = {0};
+    for (size_t i = 0; i < 17; ++i) {
+        const char ch = macBuf[i];
+        if ((i % 3) == 2) {
+            if (ch != ':' && ch != '-') {
+                macBuf[0] = '\0';
+                return false;
+            }
+            out[i] = ':';
+        } else {
+            if (!std::isxdigit(static_cast<unsigned char>(ch))) {
+                macBuf[0] = '\0';
+                return false;
+            }
+            out[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+    }
+    out[17] = '\0';
+    std::memcpy(macBuf, out, 18);
+    return true;
+}
+
 void sanitizeConfig(AppConfig& c) {
+    // Display
     if (c.display.brightness > 100) c.display.brightness = 100;
     if (!std::isfinite(c.display.loadDeltaW) || c.display.loadDeltaW < 1.0f) {
         c.display.loadDeltaW = 15.0f;
@@ -47,14 +138,26 @@ void sanitizeConfig(AppConfig& c) {
     if (c.display.nightStartHour > 23) c.display.nightStartHour = 23;
     if (c.display.nightEndHour > 23) c.display.nightEndHour = 7;
 
+    // WiFi + Mesh
     if (c.wifi.txPowerDbm < 8) c.wifi.txPowerDbm = 8;
     if (c.wifi.txPowerDbm > 20) c.wifi.txPowerDbm = 20;
     if (c.wifi.apSsid[0] == '\0') copyStr(c.wifi.apSsid, sizeof(c.wifi.apSsid), "MYNOVA");
     if (c.wifi.hostname[0] == '\0') copyStr(c.wifi.hostname, sizeof(c.wifi.hostname), "mynova");
+    if (c.wifi.roamThresholdDbm < -90) c.wifi.roamThresholdDbm = -90;
+    if (c.wifi.roamThresholdDbm > -50) c.wifi.roamThresholdDbm = -50;
+    if (c.wifi.roamHysteresisDb < 3) c.wifi.roamHysteresisDb = 3;
+    if (c.wifi.roamHysteresisDb > 25) c.wifi.roamHysteresisDb = 25;
+    if (c.wifi.roamCooldownSec < 30) c.wifi.roamCooldownSec = 30;
+    if (c.wifi.roamCooldownSec > 3600) c.wifi.roamCooldownSec = 3600;
+    if (!normalizeMacStr(c.wifi.lockedBssid, sizeof(c.wifi.lockedBssid))) {
+        c.wifi.bssidLock = false;
+    }
 
+    // NTP
     if (c.ntp.server[0] == '\0') copyStr(c.ntp.server, sizeof(c.ntp.server), "pool.ntp.org");
     if (c.ntp.tzOffsetMin < -720 || c.ntp.tzOffsetMin > 840) c.ntp.tzOffsetMin = 480;
 
+    // MQTT
     if (c.mqtt.port == 0) c.mqtt.port = 1883;
     if (c.mqtt.topicPrefix[0] == '\0') copyStr(c.mqtt.topicPrefix, sizeof(c.mqtt.topicPrefix), "mynova");
     if (c.mqtt.haDiscoveryPrefix[0] == '\0') {
@@ -63,9 +166,161 @@ void sanitizeConfig(AppConfig& c) {
     if (c.mqtt.publishIntervalSec < 1) c.mqtt.publishIntervalSec = 1;
     if (c.mqtt.publishIntervalSec > 300) c.mqtt.publishIntervalSec = 300;
 
+    // Auth
     if (c.auth.user[0] == '\0') copyStr(c.auth.user, sizeof(c.auth.user), "admin");
 
+    // Safety
+    if (!std::isfinite(c.safety.ocpA) || c.safety.ocpA <= 0.0f) {
+        c.safety.ocpA = 0.0f;
+    } else {
+        c.safety.ocpA = std::min(200.0f, std::max(1.0f, c.safety.ocpA));
+    }
+    if (!std::isfinite(c.safety.oppW) || c.safety.oppW <= 0.0f) {
+        c.safety.oppW = 0.0f;
+    } else {
+        c.safety.oppW = std::min(3000.0f, std::max(10.0f, c.safety.oppW));
+    }
+    if (!std::isfinite(c.safety.otpC) || c.safety.otpC <= 0.0f) {
+        c.safety.otpC = 0.0f;
+    } else {
+        c.safety.otpC = std::min(110.0f, std::max(40.0f, c.safety.otpC));
+    }
+    if (!std::isfinite(c.safety.uvpVinV) || c.safety.uvpVinV <= 0.0f) {
+        c.safety.uvpVinV = 0.0f;
+    } else {
+        c.safety.uvpVinV = std::min(220.0f, std::max(80.0f, c.safety.uvpVinV));
+    }
+    if (c.safety.blankingSec < 1) c.safety.blankingSec = 1;
+    if (c.safety.blankingSec > 15) c.safety.blankingSec = 15;
+
+    // Arm-then-Cutoff
+    if (!std::isfinite(c.armCutoff.armW)) c.armCutoff.armW = 40.0f;
+    c.armCutoff.armW = std::min(2000.0f, std::max(5.0f, c.armCutoff.armW));
+    if (!std::isfinite(c.armCutoff.cutoffW)) c.armCutoff.cutoffW = 15.0f;
+    c.armCutoff.cutoffW = std::min(1000.0f, std::max(1.0f, c.armCutoff.cutoffW));
+    if (c.armCutoff.cutoffW >= c.armCutoff.armW) {
+        c.armCutoff.cutoffW = std::max(1.0f, c.armCutoff.armW - 1.0f);
+    }
+    if (c.armCutoff.holdMin < 1) c.armCutoff.holdMin = 1;
+    if (c.armCutoff.holdMin > 1440) c.armCutoff.holdMin = 1440;
+
+    // Fan Control & Rated Power Override
+    if (static_cast<uint8_t>(c.fan.mode) > static_cast<uint8_t>(FanMode::CURVE)) {
+        c.fan.mode = FanMode::AUTO;
+    }
+    if (c.fan.manualPct > 100) c.fan.manualPct = 100;
     if (c.fanTargetPct > 100) c.fanTargetPct = 100;
+    if (c.fan.keepAliveSec != 0) {
+        if (c.fan.keepAliveSec < 2) c.fan.keepAliveSec = 2;
+        if (c.fan.keepAliveSec > 30) c.fan.keepAliveSec = 30;
+    }
+    // Enforce curveT ascending within [20..95]
+    if (c.fan.curveT[0] < 20) c.fan.curveT[0] = 20;
+    if (c.fan.curveT[0] > 93) c.fan.curveT[0] = 93;
+    if (c.fan.curveT[1] <= c.fan.curveT[0]) c.fan.curveT[1] = static_cast<uint8_t>(c.fan.curveT[0] + 1);
+    if (c.fan.curveT[1] > 94) c.fan.curveT[1] = 94;
+    if (c.fan.curveT[2] <= c.fan.curveT[1]) c.fan.curveT[2] = static_cast<uint8_t>(c.fan.curveT[1] + 1);
+    if (c.fan.curveT[2] > 95) c.fan.curveT[2] = 95;
+    for (int i = 0; i < 3; ++i) {
+        if (c.fan.curveP[i] > 100) c.fan.curveP[i] = 100;
+    }
+    if (c.fan.ratedPowerOverrideW != 0) {
+        if (c.fan.ratedPowerOverrideW < 100) c.fan.ratedPowerOverrideW = 100;
+        if (c.fan.ratedPowerOverrideW > 5000) c.fan.ratedPowerOverrideW = 5000;
+    }
+
+    // Electricity Price
+    if (!std::isfinite(c.electricityPrice) || c.electricityPrice < 0.0f) {
+        c.electricityPrice = 0.60f;
+    }
+    if (c.electricityPrice > 100.0f) c.electricityPrice = 100.0f;
+}
+
+void packExtBlob(const AppConfig& c, ExtConfigBlobV21& b) {
+    std::memset(&b, 0, sizeof(b));
+    b.magic               = EXT_CFG_BLOB_MAGIC;
+    b.version             = EXT_CFG_BLOB_VER;
+    b.blobSize            = static_cast<uint16_t>(sizeof(ExtConfigBlobV21));
+
+    b.roamEnabled         = c.wifi.roamEnabled ? 1 : 0;
+    b.roamThresholdDbm    = c.wifi.roamThresholdDbm;
+    b.roamHysteresisDb    = c.wifi.roamHysteresisDb;
+    b.bssidLock           = c.wifi.bssidLock ? 1 : 0;
+    b.roamCooldownSec     = c.wifi.roamCooldownSec;
+    copyStr(b.lockedBssid, sizeof(b.lockedBssid), c.wifi.lockedBssid);
+
+    b.safetyEnabled       = c.safety.enabled ? 1 : 0;
+    b.fanStallCutoff      = c.safety.fanStallCutoff ? 1 : 0;
+    b.blankingSec         = c.safety.blankingSec;
+    b.latchEnabled        = c.safety.latchEnabled ? 1 : 0;
+    b.ocpA                = c.safety.ocpA;
+    b.oppW                = c.safety.oppW;
+    b.otpC                = c.safety.otpC;
+    b.uvpVinV             = c.safety.uvpVinV;
+
+    b.armEnabled          = c.armCutoff.enabled ? 1 : 0;
+    b.armHoldMin          = c.armCutoff.holdMin;
+    b.armW                = c.armCutoff.armW;
+    b.cutoffW             = c.armCutoff.cutoffW;
+
+    b.fanMode             = static_cast<uint8_t>(c.fan.mode);
+    b.fanManualPct        = c.fan.manualPct;
+    b.fanKeepAliveSec     = c.fan.keepAliveSec;
+    for (int i = 0; i < 3; ++i) {
+        b.fanCurveT[i] = c.fan.curveT[i];
+        b.fanCurveP[i] = c.fan.curveP[i];
+    }
+    b.ratedPowerOverrideW = c.fan.ratedPowerOverrideW;
+
+    b.electricityPrice    = c.electricityPrice;
+}
+
+void unpackExtBlob(const ExtConfigBlobV21& b, AppConfig& c) {
+    c.wifi.roamEnabled      = (b.roamEnabled != 0);
+    c.wifi.roamThresholdDbm = b.roamThresholdDbm;
+    c.wifi.roamHysteresisDb = b.roamHysteresisDb;
+    c.wifi.bssidLock        = (b.bssidLock != 0);
+    c.wifi.roamCooldownSec  = b.roamCooldownSec;
+    copyStr(c.wifi.lockedBssid, sizeof(c.wifi.lockedBssid), b.lockedBssid);
+
+    c.safety.enabled        = (b.safetyEnabled != 0);
+    c.safety.fanStallCutoff = (b.fanStallCutoff != 0);
+    c.safety.blankingSec    = b.blankingSec;
+    c.safety.latchEnabled   = (b.latchEnabled != 0);
+    c.safety.ocpA           = b.ocpA;
+    c.safety.oppW           = b.oppW;
+    c.safety.otpC           = b.otpC;
+    c.safety.uvpVinV        = b.uvpVinV;
+
+    c.armCutoff.enabled     = (b.armEnabled != 0);
+    c.armCutoff.holdMin     = b.armHoldMin;
+    c.armCutoff.armW        = b.armW;
+    c.armCutoff.cutoffW     = b.cutoffW;
+
+    c.fan.mode              = static_cast<FanMode>(b.fanMode);
+    c.fan.manualPct         = b.fanManualPct;
+    c.fan.keepAliveSec      = b.fanKeepAliveSec;
+    for (int i = 0; i < 3; ++i) {
+        c.fan.curveT[i] = b.fanCurveT[i];
+        c.fan.curveP[i] = b.fanCurveP[i];
+    }
+    c.fan.ratedPowerOverrideW = b.ratedPowerOverrideW;
+    c.fanTargetPct            = c.fan.manualPct;
+
+    c.electricityPrice      = b.electricityPrice;
+}
+
+bool extConfigChanged(const AppConfig& a, const AppConfig& b) {
+    return a.wifi.roamEnabled != b.wifi.roamEnabled ||
+           a.wifi.roamThresholdDbm != b.wifi.roamThresholdDbm ||
+           a.wifi.roamHysteresisDb != b.wifi.roamHysteresisDb ||
+           a.wifi.roamCooldownSec != b.wifi.roamCooldownSec ||
+           a.wifi.bssidLock != b.wifi.bssidLock ||
+           std::strcmp(a.wifi.lockedBssid, b.wifi.lockedBssid) != 0 ||
+           a.safety != b.safety ||
+           a.armCutoff != b.armCutoff ||
+           a.fan != b.fan ||
+           a.electricityPrice != b.electricityPrice;
 }
 
 }  // namespace
@@ -96,20 +351,26 @@ AppConfig ConfigStore::defaultConfig() {
     c.display.nightStartHour = 23;
     c.display.nightEndHour   = 7;
 
-    c.wifi.staEnabled   = false;
+    c.wifi.staEnabled       = false;
     copyStr(c.wifi.staSsid, sizeof(c.wifi.staSsid), "");
     copyStr(c.wifi.staPass, sizeof(c.wifi.staPass), "");
-    c.wifi.useStaticIp  = false;
+    c.wifi.useStaticIp      = false;
     copyStr(c.wifi.staticIp, sizeof(c.wifi.staticIp), "");
     copyStr(c.wifi.gateway, sizeof(c.wifi.gateway), "");
     copyStr(c.wifi.subnet, sizeof(c.wifi.subnet), "");
     copyStr(c.wifi.dns, sizeof(c.wifi.dns), "");
-    c.wifi.txPowerDbm   = 19;
-    c.wifi.apEnabled    = true;
+    c.wifi.txPowerDbm       = 19;
+    c.wifi.apEnabled        = true;
     copyStr(c.wifi.apSsid, sizeof(c.wifi.apSsid), "MYNOVA");
     copyStr(c.wifi.apPass, sizeof(c.wifi.apPass), "MyNova123");
-    c.wifi.apAutoOffSec = 300;
+    c.wifi.apAutoOffSec     = 300;
     copyStr(c.wifi.hostname, sizeof(c.wifi.hostname), "mynova");
+    c.wifi.roamEnabled      = true;
+    c.wifi.roamThresholdDbm = -75;
+    c.wifi.roamHysteresisDb = 8;
+    c.wifi.roamCooldownSec  = 180;
+    c.wifi.bssidLock        = false;
+    copyStr(c.wifi.lockedBssid, sizeof(c.wifi.lockedBssid), "");
 
     c.ntp.enabled     = true;
     copyStr(c.ntp.server, sizeof(c.ntp.server), "pool.ntp.org");
@@ -131,6 +392,33 @@ AppConfig ConfigStore::defaultConfig() {
 
     c.acAutoOn     = false;
     c.fanTargetPct = 0;
+
+    c.safety.enabled        = true;
+    c.safety.ocpA           = 0.0f;
+    c.safety.oppW           = 0.0f;
+    c.safety.otpC           = 75.0f;
+    c.safety.uvpVinV        = 0.0f;
+    c.safety.fanStallCutoff = true;
+    c.safety.blankingSec    = 4;
+    c.safety.latchEnabled   = true;
+
+    c.armCutoff.enabled = false;
+    c.armCutoff.armW    = 40.0f;
+    c.armCutoff.cutoffW = 15.0f;
+    c.armCutoff.holdMin = 5;
+
+    c.fan.mode                = FanMode::AUTO;
+    c.fan.manualPct           = 0;
+    c.fan.keepAliveSec        = 4;
+    c.fan.curveT[0]           = 35;
+    c.fan.curveT[1]           = 50;
+    c.fan.curveT[2]           = 65;
+    c.fan.curveP[0]           = 30;
+    c.fan.curveP[1]           = 60;
+    c.fan.curveP[2]           = 90;
+    c.fan.ratedPowerOverrideW = 0;
+
+    c.electricityPrice = 0.60f;
     return c;
 }
 
@@ -165,7 +453,7 @@ bool ConfigStore::loadFromNvsLocked() {
     }
 
     const uint16_t ver = prefs.getUShort("cfg_ver", 0);
-    if (ver != CONFIG_SCHEMA_VER) {
+    if (ver == 0 || ver > CONFIG_SCHEMA_VER) {
         prefs.end();
         _persistedCfg = _cfg;
         return true;
@@ -176,7 +464,7 @@ bool ConfigStore::loadFromNvsLocked() {
         copyStr(dst, dstSize, s.c_str());
     };
 
-    // Display
+    // Display (v1 & v2)
     _cfg.display.brightness     = prefs.getUChar("d_bri", _cfg.display.brightness);
     _cfg.display.dimSec         = prefs.getUShort("d_dim_s", _cfg.display.dimSec);
     _cfg.display.offOnSec       = prefs.getUShort("d_off_on", _cfg.display.offOnSec);
@@ -188,7 +476,7 @@ bool ConfigStore::loadFromNvsLocked() {
     _cfg.display.nightStartHour = prefs.getUChar("d_ngt_s", _cfg.display.nightStartHour);
     _cfg.display.nightEndHour   = prefs.getUChar("d_ngt_e", _cfg.display.nightEndHour);
 
-    // WiFi
+    // WiFi (v1 & v2)
     _cfg.wifi.staEnabled   = prefs.getBool("w_sta_en", _cfg.wifi.staEnabled);
     readStr("w_sta_ss", _cfg.wifi.staSsid, sizeof(_cfg.wifi.staSsid), _cfg.wifi.staSsid);
     readStr("w_sta_pw", _cfg.wifi.staPass, sizeof(_cfg.wifi.staPass), _cfg.wifi.staPass);
@@ -204,12 +492,12 @@ bool ConfigStore::loadFromNvsLocked() {
     _cfg.wifi.apAutoOffSec = prefs.getUShort("w_ap_off", _cfg.wifi.apAutoOffSec);
     readStr("w_host", _cfg.wifi.hostname, sizeof(_cfg.wifi.hostname), _cfg.wifi.hostname);
 
-    // NTP
+    // NTP (v1 & v2)
     _cfg.ntp.enabled     = prefs.getBool("n_en", _cfg.ntp.enabled);
     readStr("n_srv", _cfg.ntp.server, sizeof(_cfg.ntp.server), _cfg.ntp.server);
     _cfg.ntp.tzOffsetMin = prefs.getShort("n_tz", _cfg.ntp.tzOffsetMin);
 
-    // MQTT
+    // MQTT (v1 & v2)
     _cfg.mqtt.enabled            = prefs.getBool("m_en", _cfg.mqtt.enabled);
     readStr("m_host", _cfg.mqtt.host, sizeof(_cfg.mqtt.host), _cfg.mqtt.host);
     _cfg.mqtt.port               = prefs.getUShort("m_port", _cfg.mqtt.port);
@@ -220,14 +508,31 @@ bool ConfigStore::loadFromNvsLocked() {
     readStr("m_hapfx", _cfg.mqtt.haDiscoveryPrefix, sizeof(_cfg.mqtt.haDiscoveryPrefix), _cfg.mqtt.haDiscoveryPrefix);
     _cfg.mqtt.publishIntervalSec = prefs.getUShort("m_int", _cfg.mqtt.publishIntervalSec);
 
-    // Auth
+    // Auth (v1 & v2)
     _cfg.auth.enabled = prefs.getBool("a_en", _cfg.auth.enabled);
     readStr("a_user", _cfg.auth.user, sizeof(_cfg.auth.user), _cfg.auth.user);
     readStr("a_pass", _cfg.auth.pass, sizeof(_cfg.auth.pass), _cfg.auth.pass);
 
-    // Power
+    // Power (v1 & v2)
     _cfg.acAutoOn     = prefs.getBool("p_acon", _cfg.acAutoOn);
     _cfg.fanTargetPct = prefs.getUChar("p_fan", _cfg.fanTargetPct);
+
+    // Graceful v1 -> v2 migration: sync legacy fanTargetPct into v2.1 FanControlConfig
+    _cfg.fan.manualPct = _cfg.fanTargetPct;
+    _cfg.fan.mode      = (_cfg.fanTargetPct > 0) ? FanMode::MANUAL : FanMode::AUTO;
+
+    // v2.1 extended configuration blob (Mesh, Safety, ArmCutoff, FanControl, ElectricityPrice)
+    if (ver >= 2 && prefs.getBytesLength("v21_ext_cfg") == sizeof(ExtConfigBlobV21)) {
+        ExtConfigBlobV21 ext{};
+        if (prefs.getBytes("v21_ext_cfg", &ext, sizeof(ext)) == sizeof(ext) &&
+            ext.magic == EXT_CFG_BLOB_MAGIC &&
+            ext.version == EXT_CFG_BLOB_VER &&
+            ext.blobSize == sizeof(ExtConfigBlobV21)) {
+            unpackExtBlob(ext, _cfg);
+        }
+    } else if (ver == 1) {
+        Serial.println("[ConfigStore] Migrating NVS schema v1 -> v2 (preserving existing keys + v2.1 defaults)");
+    }
 
     prefs.end();
 
@@ -247,6 +552,9 @@ ConfigStore::PmbusRuntimeConfig ConfigStore::getPmbusRuntimeConfig() const {
     rc.wakeOnLoad   = _cfg.display.wakeOnLoad;
     rc.loadDeltaW   = _cfg.display.loadDeltaW;
     rc.fanTargetPct = _cfg.fanTargetPct;
+    rc.fan          = _cfg.fan;
+    rc.safety       = _cfg.safety;
+    rc.armCutoff    = _cfg.armCutoff;
     return rc;
 }
 
@@ -270,6 +578,18 @@ bool ConfigStore::updateConfig(const std::function<void(AppConfig&)>& mutator, A
 
 bool ConfigStore::saveConfigLocked(const AppConfig& newCfg) {
     AppConfig clean = newCfg;
+    const AppConfig& p = _persistedCfg;
+
+    // Keep legacy fanTargetPct and v2.1 fan.manualPct / fan.mode consistent
+    if (clean.fan.manualPct != p.fan.manualPct) {
+        clean.fanTargetPct = clean.fan.manualPct;
+    } else if (clean.fanTargetPct != p.fanTargetPct) {
+        clean.fan.manualPct = clean.fanTargetPct;
+        if (clean.fan.mode != FanMode::CURVE) {
+            clean.fan.mode = (clean.fanTargetPct > 0) ? FanMode::MANUAL : FanMode::AUTO;
+        }
+    }
+
     sanitizeConfig(clean);
 
     Preferences prefs;
@@ -277,7 +597,9 @@ bool ConfigStore::saveConfigLocked(const AppConfig& newCfg) {
         return false;
     }
 
-    const bool firstWrite = (prefs.getUShort("cfg_ver", 0) != CONFIG_SCHEMA_VER);
+    const uint16_t storedVer     = prefs.getUShort("cfg_ver", 0);
+    const bool     firstWrite    = (storedVer == 0 || storedVer > CONFIG_SCHEMA_VER);
+    const bool     migratingV1   = (storedVer == 1);
 
     size_t writes = 0;
     bool allOk = true;
@@ -364,8 +686,6 @@ bool ConfigStore::saveConfigLocked(const AppConfig& newCfg) {
         }
     };
 
-    const AppConfig& p = _persistedCfg;
-
     // Display
     wU8("d_bri", clean.display.brightness, p.display.brightness);
     wU16("d_dim_s", clean.display.dimSec, p.display.dimSec);
@@ -419,8 +739,19 @@ bool ConfigStore::saveConfigLocked(const AppConfig& newCfg) {
     wBool("p_acon", clean.acAutoOn, p.acAutoOn);
     wU8("p_fan", clean.fanTargetPct, p.fanTargetPct);
 
-    // Write schema version LAST so a power loss mid-first-write never commits partial NVS state.
-    if (allOk && firstWrite) {
+    // v2.1 extended configuration blob (single compact NVS entry)
+    if (allOk && (firstWrite || migratingV1 || extConfigChanged(clean, p))) {
+        ExtConfigBlobV21 ext{};
+        packExtBlob(clean, ext);
+        if (prefs.putBytes("v21_ext_cfg", &ext, sizeof(ext)) != sizeof(ext)) {
+            allOk = false;
+        } else {
+            ++writes;
+        }
+    }
+
+    // Write schema version LAST so a power loss mid-write never commits partial NVS state.
+    if (allOk && (firstWrite || migratingV1)) {
         if (prefs.putUShort("cfg_ver", CONFIG_SCHEMA_VER) != sizeof(uint16_t)) {
             allOk = false;
         } else {
@@ -613,6 +944,68 @@ bool ConfigStore::saveEnergy(double kwhIn, double kwhOut, bool force) {
         return true;
     }
     return false;
+}
+
+bool ConfigStore::saveLastEvent(const EventLogEntry& entry) {
+    LockGuard lock(_mutex);
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, false)) {
+        return false;
+    }
+
+    LastEventBlob blob{};
+    std::memset(&blob, 0, sizeof(blob));
+    blob.magic    = LAST_EVT_BLOB_MAGIC;
+    blob.version  = LAST_EVT_BLOB_VER;
+    blob.blobSize = static_cast<uint16_t>(sizeof(LastEventBlob));
+    blob.entry    = entry;
+    // Ensure NUL-termination
+    blob.entry.source[sizeof(blob.entry.source) - 1] = '\0';
+    blob.entry.detail[sizeof(blob.entry.detail) - 1] = '\0';
+
+    const size_t written = prefs.putBytes("last_evt_v2", &blob, sizeof(blob));
+    prefs.end();
+    return (written == sizeof(blob));
+}
+
+bool ConfigStore::loadLastEvent(EventLogEntry& out) const {
+    LockGuard lock(_mutex);
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, true)) {
+        return false;
+    }
+    if (prefs.getBytesLength("last_evt_v2") != sizeof(LastEventBlob)) {
+        prefs.end();
+        return false;
+    }
+    LastEventBlob blob{};
+    const size_t got = prefs.getBytes("last_evt_v2", &blob, sizeof(blob));
+    prefs.end();
+
+    if (got != sizeof(blob) ||
+        blob.magic != LAST_EVT_BLOB_MAGIC ||
+        blob.version != LAST_EVT_BLOB_VER ||
+        blob.blobSize != sizeof(LastEventBlob)) {
+        return false;
+    }
+
+    blob.entry.source[sizeof(blob.entry.source) - 1] = '\0';
+    blob.entry.detail[sizeof(blob.entry.detail) - 1] = '\0';
+    out = blob.entry;
+    return true;
+}
+
+bool ConfigStore::clearLastEvent() {
+    LockGuard lock(_mutex);
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, false)) {
+        return false;
+    }
+    if (prefs.isKey("last_evt_v2")) {
+        prefs.remove("last_evt_v2");
+    }
+    prefs.end();
+    return true;
 }
 
 bool ConfigStore::factoryReset() {

@@ -21,11 +21,13 @@ public:
     // Apply updated display configuration (brightness, timeouts, screensaver, night mode).
     void applyConfig(const DisplayConfig& cfg);
 
-    // Sync AC Auto Power-On, WiFi STA, Fan target %, and timezone offset.
+    // Sync AC Auto Power-On, WiFi STA, Fan target %, timezone offset, safety latch & arm state.
     void setAcAutoOn(bool enabled);
     void setStaEnabled(bool enabled);
     void setFanTargetPct(uint8_t pct);
     void setTzOffsetMin(int16_t tzOffsetMin);
+    void setSafetyLatched(bool latched, const char* reason);
+    void setArmState(ArmState state, uint32_t remainSec = 0);
 
     // Direct display controls (from Web UI, HA/MQTT, or button menu).
     void setBrightness(uint8_t pct);  // 0..100
@@ -43,11 +45,14 @@ public:
     void showToast(const char* msg, uint16_t durationMs = 2000);
 
     // Main loop tick (~60 Hz during animation, dirty/1-2 Hz idle, 0 Hz I2C in SLEEP).
+    // PsuTelemetry carries v2.1 ratedPowerW, sessionWh, peakW, safetyLatched, safetyTripReason.
     void update(const PsuTelemetry& telem,
                 const WifiStatus& wifi,
                 const MqttStatus& mqtt,
                 uint32_t countdownSec,
-                bool timeSynced);
+                bool timeSynced,
+                ArmState armState = ArmState::OFF,
+                uint32_t armCutoffRemainSec = 0);
 
     // Thread-safe snapshot of display state (for telemetry JSON & MQTT).
     DisplayStatus getStatus() const;
@@ -61,6 +66,7 @@ public:
     std::function<void(bool staEnabled)>  onStaToggleRequest;
     std::function<void(bool apEnabled)>   onApToggleRequest;
     std::function<void()>                 onFaultClearRequest;
+    std::function<void()>                 onSafetyUnlatchRequest;
     std::function<void()>                 onRebootRequest;
 
 private:

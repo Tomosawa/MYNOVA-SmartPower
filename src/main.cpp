@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
@@ -11,6 +12,7 @@
 #include "AppTypes.h"
 #include "ConfigStore.h"
 #include "DisplayUI.h"
+#include "EventLog.h"
 #include "MqttHa.h"
 #include "NetManager.h"
 #include "PinConfig.h"
@@ -24,6 +26,7 @@ using namespace mynova;
 
 // Global core subsystems
 ConfigStore gConfigStore;
+EventLog    gEventLog;
 PmbusDriver gPmbus;
 Scheduler   gScheduler;
 DisplayUI   gDisplay;
@@ -44,6 +47,16 @@ constexpr uint32_t OTA_VALIDATE_DELAY_MS = 15000UL;
 constexpr uint32_t SSE_BROADCAST_INT_MS  = 1000UL;
 constexpr uint32_t WDT_TIMEOUT_SEC       = 15;
 
+// Thread-safe helper to obtain current epoch seconds (0 if SNTP unsynced)
+int64_t currentEpochSec() {
+    if (!gNet.isTimeSynced()) {
+        return 0;
+    }
+    time_t nowSec = 0;
+    time(&nowSec);
+    return (nowSec > 1672531200) ? static_cast<int64_t>(nowSec) : 0;
+}
+
 // Thread-safe event posting (called ONLY from task context, never from ISR)
 void postAppEvent(const AppEvent& ev) {
     if (!gEventQueue) return;
@@ -55,10 +68,51 @@ void postAppEvent(const AppEvent& ev) {
 
 void postButtonEvent(ButtonId id, ButtonAction action) {
     AppEvent ev;
-    ev.type = AppEventType::BUTTON;
-    ev.arg1 = static_cast<int32_t>(id);
-    ev.arg3 = static_cast<uint32_t>(action);
+    ev.type   = AppEventType::BUTTON;
+    ev.arg1   = static_cast<int32_t>(id);
+    ev.arg3   = static_cast<uint32_t>(action);
+    ev.source = EventSource::BUTTON;
     postAppEvent(ev);
+}
+
+// Centralized gated PSU power switching with safety latch enforcement + Black-Box logging
+void executePowerCommand(bool on, EventSource src, bool fromSchedule) {
+    const char* srcStr = (src != EventSource::UNKNOWN)
+                             ? eventSourceToStr(src)
+                             : (fromSchedule ? "Schedule" : "Web");
+
+    if (on && gPmbus.isSafetyLatched()) {
+        Serial.printf("[Main] Blocked Power ON (%s): safety latched\n", srcStr);
+        gDisplay.showToast("Safety Latched! Clear first", 3000);
+        gImmediateSync = true;
+        return;
+    }
+
+    const PsuTelemetry before = gPmbus.getTelemetry();
+    gPmbus.setPower(on);
+    gDisplay.notifyPowerChange(on);
+
+    if (fromSchedule) {
+        if (src == EventSource::ARM_CUTOFF) {
+            gDisplay.showToast("ArmCutoff: OFF", 2500);
+        } else if (src == EventSource::COUNTDOWN) {
+            gDisplay.showToast("Countdown: OFF", 2500);
+        } else {
+            gDisplay.showToast(on ? "Schedule: ON" : "Schedule: OFF");
+        }
+    }
+
+    char detail[48];
+    if (on) {
+        std::snprintf(detail, sizeof(detail), "Power ON (%s)", srcStr);
+        gEventLog.record(EventType::POWER_ON, srcStr, detail, currentEpochSec());
+    } else {
+        std::snprintf(detail, sizeof(detail), "OFF %.1fW / %.1fWh",
+                      static_cast<double>(before.wout),
+                      static_cast<double>(before.sessionWh));
+        gEventLog.record(EventType::POWER_OFF, srcStr, detail, currentEpochSec());
+    }
+    gImmediateSync = true;
 }
 
 // ============================================================================
@@ -142,7 +196,8 @@ void buttonTaskFunc(void* /*arg*/) {
                 dualFired = true;
                 postButtonEvent(ButtonId::BOTH, ButtonAction::DUAL_HOLD_5S);
                 AppEvent apEv;
-                apEv.type = AppEventType::WIFI_AP_RECOVERY;
+                apEv.type   = AppEventType::WIFI_AP_RECOVERY;
+                apEv.source = EventSource::BUTTON;
                 postAppEvent(apEv);
             }
         } else {
@@ -171,10 +226,10 @@ void buttonTaskFunc(void* /*arg*/) {
 }
 
 // ============================================================================
-// Dedicated 1 Hz PMBus Telemetry + Offline Scheduler Task
+// Dedicated 1 Hz PMBus Telemetry + Fast 200ms Safety Protection + Fan Curve +
+// Offline Scheduler Task
 // ============================================================================
 void pmbusSchedulerTaskFunc(void* /*arg*/) {
-    bool     prevOnline      = false;
     bool     prevPowerOn     = false;
     bool     prevOverTemp    = false;
     bool     prevFanStall    = false;
@@ -186,18 +241,43 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
     TickType_t lastWake = xTaskGetTickCount();
     for (;;) {
         gPmbus.poll();
-        const PsuTelemetry                    telem = gPmbus.getTelemetry();
+        PsuTelemetry telem = gPmbus.getTelemetry();
         const ConfigStore::PmbusRuntimeConfig rtCfg = gConfigStore.getPmbusRuntimeConfig();
 
-        // Apply saved manual fan target when PSU comes online (boot or hot-reconnect)
-        if (telem.online && !prevOnline) {
-            if (rtCfg.fanTargetPct > 0) {
-                gPmbus.setFanSpeedPct(rtCfg.fanTargetPct);
+        // v2.1 Software Safety Protection:
+        // On any threshold violation while powerOn, immediately switch to 200ms fast
+        // re-check (3 consecutive samples = ~400ms confirmation) before cutting power.
+        char        tripReason[48] = "";
+        EventSource tripSource     = EventSource::UNKNOWN;
+        if (telem.online && telem.powerOn &&
+            gPmbus.hasSafetyViolationCached(tripReason, sizeof(tripReason), &tripSource)) {
+            bool confirmed = true;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                if (!gPmbus.checkSafetyThresholdFast(tripReason, sizeof(tripReason), &tripSource)) {
+                    confirmed = false;
+                    break;
+                }
+            }
+            if (confirmed) {
+                gPmbus.triggerSafetyLatch(tripReason);
+                gEventLog.record(EventType::SAFETY_TRIP,
+                                 eventSourceToStr(tripSource),
+                                 tripReason,
+                                 currentEpochSec());
+                AppEvent tripEv;
+                tripEv.type   = AppEventType::SAFETY_TRIP;
+                tripEv.source = tripSource;
+                postAppEvent(tripEv);
+                telem = gPmbus.getTelemetry();
+                lastWake = xTaskGetTickCount();
             }
         }
-        prevOnline = telem.online;
 
-        // Tick offline countdown + conditional tasks + NTP period tasks (thread-safe tz offset)
+        // v2.1 Fan Keep-Alive & 3-Point Thermal Curve
+        gPmbus.applyFanControl(millis());
+
+        // Tick offline countdown + Arm-then-Cutoff + conditional tasks + NTP period tasks
         gScheduler.tick(telem, gNet.isTimeSynced(), gNet.getTzOffsetMin());
 
         // Wear-leveled periodic kWh energy save
@@ -207,8 +287,8 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
 
         // Detect main rail power transition
         if (telem.powerOn != prevPowerOn) {
-            prevPowerOn = telem.powerOn;
-            baselineWout = telem.wout;
+            prevPowerOn    = telem.powerOn;
+            baselineWout   = telem.wout;
             loadStepStreak = 0;
             AppEvent ev;
             ev.type = AppEventType::DISPLAY_WAKE;
@@ -225,7 +305,7 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
                 const float delta = std::fabs(telem.wout - baselineWout);
                 if (delta >= rtCfg.loadDeltaW) {
                     if (++loadStepStreak >= 2) {
-                        baselineWout = telem.wout;
+                        baselineWout   = telem.wout;
                         loadStepStreak = 0;
                         AppEvent ev;
                         ev.type = AppEventType::DISPLAY_WAKE;
@@ -240,7 +320,7 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
             }
         }
 
-        // Detect new safety alerts (over-temp, fan-stall, or PMBus fault)
+        // Detect new hardware/PMBus safety alerts (over-temp, fan-stall, or PMBus fault)
         int32_t alertMask = 0;
         if (telem.alertOverTemp && !prevOverTemp) alertMask |= 0x01;
         if (telem.alertFanStall && !prevFanStall) alertMask |= 0x02;
@@ -250,9 +330,11 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
         prevActiveFault = telem.activeFaults;
 
         if (alertMask != 0) {
+            gEventLog.record(EventType::FAULT, "PMBus", telem.faultText, currentEpochSec());
             AppEvent ev;
-            ev.type = AppEventType::SAFETY_ALERT;
-            ev.arg1 = alertMask;
+            ev.type   = AppEventType::SAFETY_ALERT;
+            ev.arg1   = alertMask;
+            ev.source = EventSource::PMBUS;
             postAppEvent(ev);
         }
 
@@ -276,16 +358,20 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::POWER_SET: {
             const bool on = (ev.arg1 != 0);
-            gPmbus.setPower(on);
-            gDisplay.notifyPowerChange(on);
-            gImmediateSync = true;
+            executePowerCommand(on, ev.source, false);
             break;
         }
 
         case AppEventType::FAN_SET: {
             const uint8_t pct = static_cast<uint8_t>(ev.arg1 < 0 ? 0 : (ev.arg1 > 100 ? 100 : ev.arg1));
+            AppConfig updated;
+            gConfigStore.updateConfig([pct](AppConfig& cfg) {
+                cfg.fanTargetPct  = pct;
+                cfg.fan.manualPct = pct;
+                cfg.fan.mode      = (pct > 0) ? FanMode::MANUAL : FanMode::AUTO;
+            }, &updated);
+            gPmbus.setFanControlConfig(updated.fan);
             gPmbus.setFanSpeedPct(pct);
-            gConfigStore.updateConfig([pct](AppConfig& cfg) { cfg.fanTargetPct = pct; });
             gDisplay.setFanTargetPct(pct);
             gImmediateSync = true;
             break;
@@ -316,6 +402,9 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::CONFIG_CHANGED: {
             const AppConfig cfg = gConfigStore.getConfig();
+            gPmbus.setSafetyConfig(cfg.safety);
+            gPmbus.setFanControlConfig(cfg.fan);
+            gScheduler.setArmCutoffConfig(cfg.armCutoff);
             gDisplay.applyConfig(cfg.display);
             gDisplay.setAcAutoOn(cfg.acAutoOn);
             gDisplay.setStaEnabled(cfg.wifi.staEnabled);
@@ -323,7 +412,7 @@ void handleAppEvent(const AppEvent& ev) {
             gDisplay.setTzOffsetMin(cfg.ntp.tzOffsetMin);
             gNet.applyWifiConfig(cfg.wifi);
             gNet.applyNtpConfig(cfg.ntp);
-            gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec);
+            gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec, cfg.armCutoff.enabled);
             gMqtt.applyConfig(cfg.mqtt);
             gWeb.applyAuthConfig(cfg.auth);
             gImmediateSync = true;
@@ -338,9 +427,62 @@ void handleAppEvent(const AppEvent& ev) {
         }
 
         case AppEventType::FAULT_CLEAR: {
+            const bool wasLatched = gPmbus.unlatchSafety();
             gPmbus.clearFaults();
-            gDisplay.showToast("Faults Cleared");
+            gDisplay.setSafetyLatched(false, "");
+            if (wasLatched) {
+                const char* srcStr = (ev.source != EventSource::UNKNOWN) ? eventSourceToStr(ev.source) : "Web";
+                gEventLog.record(EventType::SAFETY_UNLATCH, srcStr, "Safety latch cleared", currentEpochSec());
+                gDisplay.showToast("Safety Unlatched", 2200);
+            } else {
+                gDisplay.showToast("Faults Cleared");
+            }
             gImmediateSync = true;
+            break;
+        }
+
+        case AppEventType::SAFETY_TRIP: {
+            const PsuTelemetry t = gPmbus.getTelemetry();
+            gDisplay.setSafetyLatched(t.safetyLatched, t.safetyTripReason);
+            gDisplay.notifyPowerChange(false);
+            gDisplay.notifyAlert("SAFETY TRIP!",
+                                 t.safetyTripReason[0] != '\0' ? t.safetyTripReason : "Protection Tripped");
+            gImmediateSync = true;
+            break;
+        }
+
+        case AppEventType::SAFETY_UNLATCH: {
+            const bool wasLatched = gPmbus.unlatchSafety();
+            gPmbus.clearFaults();
+            gDisplay.setSafetyLatched(false, "");
+            const char* srcStr = (ev.source != EventSource::UNKNOWN) ? eventSourceToStr(ev.source) : "Web";
+            if (wasLatched) {
+                gEventLog.record(EventType::SAFETY_UNLATCH, srcStr, "Safety latch cleared", currentEpochSec());
+                gDisplay.showToast("Safety Unlatched", 2200);
+            } else {
+                gDisplay.showToast("Faults Cleared");
+            }
+            gImmediateSync = true;
+            break;
+        }
+
+        case AppEventType::ARM_CUTOFF_SET: {
+            const bool en = (ev.arg1 != 0);
+            AppConfig updated;
+            gConfigStore.updateConfig([en](AppConfig& c) { c.armCutoff.enabled = en; }, &updated);
+            gScheduler.setArmCutoffConfig(updated.armCutoff);
+            gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec, updated.armCutoff.enabled);
+            gDisplay.showToast(en ? "ArmCutoff: ON" : "ArmCutoff: OFF", 1800);
+            gImmediateSync = true;
+            break;
+        }
+
+        case AppEventType::OTA_STATE: {
+            const bool active = (ev.arg1 != 0);
+            gNet.setOtaActive(active);
+            gEventLog.record(EventType::OTA, "OTA",
+                             active ? "Web OTA started" : "Web OTA finished",
+                             currentEpochSec());
             break;
         }
 
@@ -360,10 +502,7 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::ALARM_TRIGGER: {
             const bool on = (ev.arg1 != 0);
-            gPmbus.setPower(on);
-            gDisplay.notifyPowerChange(on);
-            gDisplay.showToast(on ? "Schedule: ON" : "Schedule: OFF");
-            gImmediateSync = true;
+            executePowerCommand(on, ev.source, true);
             break;
         }
 
@@ -395,6 +534,7 @@ void handleAppEvent(const AppEvent& ev) {
         case AppEventType::FACTORY_RESET: {
             gScheduler.clearAll();
             gPmbus.resetEnergy();
+            gEventLog.clear(true);
             gConfigStore.factoryReset();
             gDisplay.showToast("Factory Reset...", 1500);
             vTaskDelay(pdMS_TO_TICKS(600));
@@ -458,8 +598,15 @@ void setup() {
 
     gEventQueue = xQueueCreate(32, sizeof(AppEvent));
 
-    // 1. Load NVS configuration, energy counters, and scheduled tasks
+    // 1. Load NVS configuration, energy counters, and Black-Box event log
     gConfigStore.begin();
+    gEventLog.begin(&gConfigStore);
+    {
+        char bootDetail[48];
+        std::snprintf(bootDetail, sizeof(bootDetail), "Reset:%s v%s",
+                      resetReasonToStr(static_cast<int>(reason)), MYNOVA_FW_VERSION);
+        gEventLog.record(EventType::BOOT, "Boot", bootDetail, 0);
+    }
     const AppConfig   cfg    = gConfigStore.getConfig();
     const EnergyStats energy = gConfigStore.getEnergy();
 
@@ -470,20 +617,24 @@ void setup() {
     gDisplay.setFanTargetPct(cfg.fanTargetPct);
     gDisplay.setTzOffsetMin(cfg.ntp.tzOffsetMin);
 
-    // 3. Initialize PMBus hardware & restore persisted energy counters
+    // 3. Initialize PMBus hardware, v2.1 safety & fan curve configs, and energy counters
     gPmbus.begin(&Wire1, PIN_PMBUS_SDA, PIN_PMBUS_SCL, PIN_SW_PSON, PIN_SW_PSKILL, PMBUS_ADDR);
+    gPmbus.setSafetyConfig(cfg.safety);
+    gPmbus.setFanControlConfig(cfg.fan);
     gPmbus.setEnergy(energy.kwhIn, energy.kwhOut);
-    if (cfg.acAutoOn) {
+    if (cfg.acAutoOn && !gPmbus.isSafetyLatched()) {
         Serial.println("[Boot] AC Auto Power-On enabled -> powering ON PSU");
         gPmbus.powerOn();
+        gEventLog.record(EventType::POWER_ON, "ACAuto", "Boot AC Auto Power-On", 0);
     }
 
-    // 4. Initialize Scheduler and load saved tasks (offline tasks work immediately)
-    gScheduler.begin(
-        [](bool powerOn) {
+    // 4. Initialize Scheduler (with v2.1 Arm-then-Cutoff + EventSource tracking) and load saved tasks
+    gScheduler.beginWithSource(
+        [](bool powerOn, EventSource src) {
             AppEvent ev;
-            ev.type = AppEventType::ALARM_TRIGGER;
-            ev.arg1 = powerOn ? 1 : 0;
+            ev.type   = AppEventType::ALARM_TRIGGER;
+            ev.arg1   = powerOn ? 1 : 0;
+            ev.source = src;
             postAppEvent(ev);
         },
         []() {
@@ -491,6 +642,7 @@ void setup() {
             ev.type = AppEventType::TASKS_CHANGED;
             postAppEvent(ev);
         });
+    gScheduler.setArmCutoffConfig(cfg.armCutoff);
     {
         std::vector<PeriodTask> pTasks;
         std::vector<CondTask>   cTasks;
@@ -501,34 +653,36 @@ void setup() {
     // 5. Wire DisplayUI callbacks
     gDisplay.onPowerRequest = [](bool on) {
         AppEvent ev;
-        ev.type = AppEventType::POWER_SET;
-        ev.arg1 = on ? 1 : 0;
+        ev.type   = AppEventType::POWER_SET;
+        ev.arg1   = on ? 1 : 0;
+        ev.source = EventSource::BUTTON;
         postAppEvent(ev);
     };
     gDisplay.onFanCommit = [](uint8_t pct) {
-        if (pct > 100) pct = 100;
-        gPmbus.setFanSpeedPct(pct);
-        gConfigStore.updateConfig([pct](AppConfig& c) { c.fanTargetPct = pct; });
-        gDisplay.setFanTargetPct(pct);
-        gImmediateSync = true;
+        AppEvent ev;
+        ev.type   = AppEventType::FAN_SET;
+        ev.arg1   = pct;
+        ev.source = EventSource::BUTTON;
+        postAppEvent(ev);
     };
     gDisplay.onBrightnessCommit = [](uint8_t pct) {
         AppEvent ev;
-        ev.type = AppEventType::DISPLAY_SET;
-        ev.arg1 = -1;
-        ev.arg3 = pct;
+        ev.type   = AppEventType::DISPLAY_SET;
+        ev.arg1   = -1;
+        ev.arg3   = pct;
+        ev.source = EventSource::BUTTON;
         postAppEvent(ev);
     };
     gDisplay.onAutoOffCommit = [](uint16_t sec) {
         AppConfig updated;
         gConfigStore.updateConfig([sec](AppConfig& c) { c.display.offOnSec = sec; }, &updated);
-        gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec);
+        gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec, updated.armCutoff.enabled);
         gImmediateSync = true;
     };
     gDisplay.onAcAutoOnCommit = [](bool acAutoOn) {
         AppConfig updated;
         gConfigStore.updateConfig([acAutoOn](AppConfig& c) { c.acAutoOn = acAutoOn; }, &updated);
-        gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec);
+        gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec, updated.armCutoff.enabled);
         gImmediateSync = true;
     };
     gDisplay.onStaToggleRequest = [](bool staEn) {
@@ -565,18 +719,33 @@ void setup() {
     };
     gDisplay.onFaultClearRequest = []() {
         AppEvent ev;
-        ev.type = AppEventType::FAULT_CLEAR;
+        ev.type   = AppEventType::FAULT_CLEAR;
+        ev.source = EventSource::BUTTON;
+        postAppEvent(ev);
+    };
+    gDisplay.onSafetyUnlatchRequest = []() {
+        AppEvent ev;
+        ev.type   = AppEventType::SAFETY_UNLATCH;
+        ev.source = EventSource::BUTTON;
         postAppEvent(ev);
     };
     gDisplay.onRebootRequest = []() {
         AppEvent ev;
-        ev.type = AppEventType::REBOOT;
+        ev.type   = AppEventType::REBOOT;
+        ev.source = EventSource::BUTTON;
         postAppEvent(ev);
     };
 
-    // 6. Initialize Network Manager (WiFi STA/AP + mDNS + non-blocking SNTP)
+    // 6. Initialize Network Manager (WiFi STA/AP + Mesh Roaming + mDNS + non-blocking SNTP)
     gNet.onStaStateChange = [](bool staConnected) {
         gMqtt.onNetworkStateChange(staConnected);
+    };
+    gNet.onMeshRoam = [](const char* oldBssid, const char* newBssid, int8_t oldRssi, int8_t newRssi) {
+        char detail[48];
+        std::snprintf(detail, sizeof(detail), "%s(%d)->%s(%d)",
+                      oldBssid ? oldBssid : "?", static_cast<int>(oldRssi),
+                      newBssid ? newBssid : "?", static_cast<int>(newRssi));
+        gEventLog.record(EventType::MESH_ROAM, "Mesh", detail, currentEpochSec());
     };
     gNet.begin(cfg.wifi, cfg.ntp);
 
@@ -585,62 +754,83 @@ void setup() {
     buildDeviceId(gNet.getStatus().mac, deviceId, sizeof(deviceId));
     gMqtt.onPowerCmd = [](bool on) {
         AppEvent ev;
-        ev.type = AppEventType::POWER_SET;
-        ev.arg1 = on ? 1 : 0;
+        ev.type   = AppEventType::POWER_SET;
+        ev.arg1   = on ? 1 : 0;
+        ev.source = EventSource::HA;
         postAppEvent(ev);
     };
     gMqtt.onAcAutoOnCmd = [](bool acOn) {
         AppConfig updated;
         gConfigStore.updateConfig([acOn](AppConfig& c) { c.acAutoOn = acOn; }, &updated);
         gDisplay.setAcAutoOn(acOn);
-        gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec);
+        gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec, updated.armCutoff.enabled);
         gImmediateSync = true;
     };
     gMqtt.onDisplayCmd = [](bool on, uint8_t bri) {
         AppEvent ev;
-        ev.type = AppEventType::DISPLAY_SET;
-        ev.arg1 = on ? 1 : 0;
-        ev.arg3 = bri;
+        ev.type   = AppEventType::DISPLAY_SET;
+        ev.arg1   = on ? 1 : 0;
+        ev.arg3   = bri;
+        ev.source = EventSource::HA;
         postAppEvent(ev);
     };
     gMqtt.onScreenOffTimeoutCmd = [](uint16_t sec) {
         gConfigStore.updateConfig([sec](AppConfig& c) { c.display.offOnSec = sec; });
         AppEvent ev;
-        ev.type = AppEventType::CONFIG_CHANGED;
+        ev.type   = AppEventType::CONFIG_CHANGED;
+        ev.source = EventSource::HA;
         postAppEvent(ev);
     };
     gMqtt.onCountdownCmd = [](uint32_t sec) {
         AppEvent ev;
-        ev.type = AppEventType::COUNTDOWN_SET;
-        ev.arg3 = sec;
+        ev.type   = AppEventType::COUNTDOWN_SET;
+        ev.arg3   = sec;
+        ev.source = EventSource::HA;
         postAppEvent(ev);
     };
     gMqtt.onFanCmd = [](uint8_t pct) {
         AppEvent ev;
-        ev.type = AppEventType::FAN_SET;
-        ev.arg1 = pct;
+        ev.type   = AppEventType::FAN_SET;
+        ev.arg1   = pct;
+        ev.source = EventSource::HA;
         postAppEvent(ev);
     };
     gMqtt.onFaultClearCmd = []() {
         AppEvent ev;
-        ev.type = AppEventType::FAULT_CLEAR;
+        ev.type   = AppEventType::FAULT_CLEAR;
+        ev.source = EventSource::HA;
         postAppEvent(ev);
     };
     gMqtt.onWakeDisplayCmd = []() {
         AppEvent ev;
-        ev.type = AppEventType::DISPLAY_WAKE;
-        ev.arg1 = 3;
+        ev.type   = AppEventType::DISPLAY_WAKE;
+        ev.arg1   = 3;
+        ev.source = EventSource::HA;
         postAppEvent(ev);
     };
     gMqtt.onRebootCmd = []() {
         AppEvent ev;
-        ev.type = AppEventType::REBOOT;
+        ev.type   = AppEventType::REBOOT;
+        ev.source = EventSource::HA;
+        postAppEvent(ev);
+    };
+    gMqtt.onSafetyUnlatchCmd = []() {
+        AppEvent ev;
+        ev.type   = AppEventType::SAFETY_UNLATCH;
+        ev.source = EventSource::HA;
+        postAppEvent(ev);
+    };
+    gMqtt.onArmCutoffCmd = [](bool enabled) {
+        AppEvent ev;
+        ev.type   = AppEventType::ARM_CUTOFF_SET;
+        ev.arg1   = enabled ? 1 : 0;
+        ev.source = EventSource::HA;
         postAppEvent(ev);
     };
     gMqtt.begin(cfg.mqtt, deviceId);
-    gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec);
+    gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec, cfg.armCutoff.enabled);
 
-    // 8. Initialize Web Server (PROGMEM gzipped UI + REST + SSE + Web OTA)
+    // 8. Initialize Web Server (PROGMEM gzipped UI + REST + SSE + Web OTA + EventLog)
     WebServerDeps webDeps;
     webDeps.configStore = &gConfigStore;
     webDeps.pmbus       = &gPmbus;
@@ -648,6 +838,7 @@ void setup() {
     webDeps.displayUI   = &gDisplay;
     webDeps.netManager  = &gNet;
     webDeps.mqttHa      = &gMqtt;
+    webDeps.eventLog    = &gEventLog;
     webDeps.postEvent   = postAppEvent;
     gWeb.begin(webDeps);
 
@@ -678,7 +869,7 @@ void loop() {
         handleAppEvent(ev);
     }
 
-    // Service non-blocking network/DNS/SNTP loop
+    // Service non-blocking network/DNS/SNTP/Mesh loop
     gNet.loop();
 
     // Snapshot runtime state for UI, MQTT, and Web SSE
@@ -686,24 +877,26 @@ void loop() {
     const WifiStatus    wifi      = gNet.getStatus();
     const MqttStatus    mqtt      = gMqtt.getStatus();
     const uint32_t      countdown = gScheduler.getCountdownRemaining();
+    const ArmState      armState  = gScheduler.getArmState();
+    const uint32_t      armRemain = gScheduler.getArmCutoffRemainingSec();
     const bool          synced    = gNet.isTimeSynced();
 
     // Update OLED display
-    gDisplay.update(telem, wifi, mqtt, countdown, synced);
+    gDisplay.update(telem, wifi, mqtt, countdown, synced, armState, armRemain);
     const DisplayStatus disp = gDisplay.getStatus();
 
     // Service MQTT & Web SSE
     if (gImmediateSync) {
         gImmediateSync = false;
-        gMqtt.publishImmediate(telem, disp, wifi, countdown);
-        gWeb.broadcastTelemetry(telem, disp, wifi, mqtt, countdown);
+        gMqtt.publishImmediate(telem, disp, wifi, countdown, armState, armRemain);
+        gWeb.broadcastTelemetry(telem, disp, wifi, mqtt, countdown, armState, armRemain);
         gLastSseMs = millis();
     } else {
-        gMqtt.loop(telem, disp, wifi, countdown);
+        gMqtt.loop(telem, disp, wifi, countdown, armState, armRemain);
         const uint32_t nowMs = millis();
         if ((nowMs - gLastSseMs) >= SSE_BROADCAST_INT_MS) {
             gLastSseMs = nowMs;
-            gWeb.broadcastTelemetry(telem, disp, wifi, mqtt, countdown);
+            gWeb.broadcastTelemetry(telem, disp, wifi, mqtt, countdown, armState, armRemain);
         }
     }
     gWeb.loop();
