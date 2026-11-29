@@ -1,6 +1,6 @@
 # MYNOVA-SmartPower v2 升级、烧录与 Home Assistant 集成指南
 
-本文档面向 **MYNOVA-SmartPower v2（Route B 现代化重构版）**，全面涵盖 v2 核心升级特性、**8MB / 16MB 双 Flash** 编译与烧录方法、**Flipper Zero / USB-TTL 硬件接线与安全须知**、**OLED 双按键与防烧屏息屏操作**、**Home Assistant MQTT 自动发现集成**以及**弱 WiFi 环境调优实践**。
+本文档面向 **MYNOVA-SmartPower v2（现代化重构版）**，全面涵盖 v2 核心升级特性、**8MB / 16MB 双 Flash** 编译与烧录方法、**Flipper Zero / USB-TTL 硬件接线与安全须知**、**OLED 双按键与防烧屏息屏操作**、**Home Assistant MQTT 自动发现集成**以及**弱 WiFi 环境调优实践**。
 
 > 适用硬件：基于 `ESP32-S3-WROOM-1-N8`（8MB Flash）或 `ESP32-S3-WROOM-1-N16`（16MB Flash）的 MYNOVA-SmartPower Dell 服务器电源智能取电盒（兼容 F495E / E495E / E750E / F750E / D750E / E1100E / L1100E / D2000E 等 PMBus 电源）。
 
@@ -25,9 +25,9 @@ v2 基于 **PlatformIO + ESP32 Arduino Core 3.x（ESP-IDF 5.x）** 重构，保�
 | --- | --- | --- |
 | **OLED 界面** | 静态硬编码页面、无节流全帧狂刷、纯白反显色块 | **Astra / WouoUI 风格非线性缓动动画**（30–60 FPS 过渡、空闲 1–2 Hz 脏刷新）、4 页仪表盘（含 60 点实时功率折线图）+ 滑动高亮菜单 |
 | **息屏与防烧屏** | 默认 100% 亮度常亮，无息屏能力，24/7 待机极易烧屏 | **4 状态电源状态机**（`ACTIVE → DIM → SCREENSAVER → SLEEP`）、`0xAE` 硬件关屏停 I2C、60s 1px 像素微移（Orbiting）、夜间模式、默认 65% 亮度 |
-| **Web UI 与弱网体验** | Vue + Vuetify SPA，**918 KB / 7 个请求**（LittleFS/SPIFFS），弱网加载失败或白屏 | **16 KB 单文件 Gzipped PROGMEM 内嵌网页**（`15.98 KB`、1 个请求、缩小 **~57×**），`Cache-Control: no-cache` + `ETag`（命中返回 `304 Not Modified`，重复加载近似零流量且 OTA 升级后立即刷新），SSE `/api/events` 推送 + 自动降级轮询 |
+| **Web UI 与弱网体验** | Vue + Vuetify SPA，**918 KB / 7 个请求**（LittleFS/SPIFFS），弱网加载失败或白屏 | **19.88 KB 单文件 Gzipped PROGMEM 内嵌网页**（`20,354 B`、1 个请求、缩小 **~46×**），**默认简体中文**并支持顶栏 **`中/EN`** 一键双语切换；`Cache-Control: no-cache` + `ETag`（命中返回 `304 Not Modified`）；显示实时**设备时间**并支持手动 **`同步时间`**；SSE `/api/events` 推送 + 自动降级轮询 |
 | **Home Assistant** | 不支持 | **原生 ESP-IDF MQTT + HA Auto-Discovery**，LWT 离线检测、HA 重启自动重发配置、28 个开箱实体 + Energy Dashboard |
-| **固件升级（OTA）** | 仅预留分区，无 OTA 代码，每次升级需拆壳接串口 | **Web OTA 浏览器直刷** + **15 秒健康运行自动校验与崩溃回滚**（`esp_ota_mark_app_valid_cancel_rollback`） |
+| **固件升级（OTA）** | 仅预留分区，无 OTA 代码，每次升级需拆壳接串口 | **弱网分块断点续传 Web OTA**（纯 JS CRC32 + SHA-256，明文 HTTP 局域网/AP 零 `crypto.subtle` 依赖；弱网 `< -78 dBm` 自动降为 `8 KB` 分块、每块 8 次指数退避重试与 `409` 偏移同步、支持暂停/继续/跨刷新续传、写完后全片 Flash SHA-256 校验）+ **15 秒健康运行自动回滚**（`esp_ota_mark_app_valid_cancel_rollback`） |
 | **PMBus 故障与电量** | 未轮询 `STATUS_WORD`，`EIN/EOUT` 读取有 Bug 且未展示 | 完整解析 `STATUS_WORD (0x79)` 及子系统故障、支持一键 `Clear Faults`、过温（≥75°C）/ 风扇停转告警、软件积分 `kWh` + 磨损均衡 NVS 存储 + 转换效率 `Eff%` |
 | **Flash 兼容性** | Arduino IDE 手动切换分区 | PlatformIO 原生支持 **`esp32s3_8mb` 与 `esp32s3_16mb`**，自动打包 `*_factory.bin` 和 `*_ota.bin`，CI 自动构建发布 |
 | **核心稳定性修复** | ISR 阻塞写队列、`baidu.com` 阻塞联网检测、分片 HTTP Body 截断、`weekDays==0` 死循环、明文密码回传、NVS 孤儿键 | FreeRTOS 独立按键任务（零 ISR 队列风险）、异步 SNTP（无公网不卡顿）、分片 Body 重组、任务看门狗 `esp_task_wdt`、可选 HTTP Basic Auth、单键版本化 NVS |
@@ -71,14 +71,14 @@ python3 -m platformio run -e esp32s3_16mb
 python3 -m platformio run -e esp32s3_8mb -e esp32s3_16mb
 ```
 
-编译完成后，构建后脚本 [`scripts/merge_bin.py`](../scripts/merge_bin.py) 会自动在 `.pio/build/<env>/` 下生成两类镜像（也可直接从 GitHub Releases 下载 CI 自动构建的成品）：
+编译完成后，构建后脚本 [`scripts/merge_bin.py`](../scripts/merge_bin.py) 会自动在 `.pio/build/<env>/` 下生成两类镜像（也可从 GitHub Actions 的 CI 构建产物下载）：
 
 ### 2.3 `*_factory.bin` 与 `*_ota.bin` 的区别（重要！）
 
 | 文件名 | 路径 / 来源 | 包含内容 | 使用场景 |
 | --- | --- | --- | --- |
-| `mynova_v2_esp32s3_8mb_factory.bin`<br>`mynova_v2_esp32s3_16mb_factory.bin` | `.pio/build/<env>/` 或 GitHub Release | 完整合并镜像：`bootloader (0x0000)` + `partitions (0x8000)` + `boot_app0 (0xe000)` + `firmware (0x10000)` | **首次有线串口烧录**、从 v1 升级到 v2、修改分区表或救砖时，**烧录到 `0x0` 偏移地址** |
-| `mynova_v2_esp32s3_8mb_ota.bin`<br>`mynova_v2_esp32s3_16mb_ota.bin` | `.pio/build/<env>/` 或 GitHub Release | 仅应用程序镜像（App Partition） | **刷入 v2 之后的日常无线升级**，直接在 Web 界面 **System → Firmware OTA** 上传 |
+| `mynova_v2_esp32s3_8mb_factory.bin`<br>`mynova_v2_esp32s3_16mb_factory.bin` | `.pio/build/<env>/` 或 CI 构建产物 | 完整合并镜像：`bootloader (0x0000)` + `partitions (0x8000)` + `boot_app0 (0xe000)` + `firmware (0x10000)` | **首次有线串口烧录**、从 v1 升级到 v2、修改分区表或救砖时，**烧录到 `0x0` 偏移地址** |
+| `mynova_v2_esp32s3_8mb_ota.bin`<br>`mynova_v2_esp32s3_16mb_ota.bin` | `.pio/build/<env>/` 或 CI 构建产物 | 仅应用程序镜像（App Partition） | **刷入 v2 之后的日常无线升级**，直接在 Web 界面 **系统与 OTA → Web OTA 固件升级** 上传 |
 
 > **切勿混用**：
 > - **不要**把 `*_ota.bin` 烧录到串口 `0x0`（缺少 Bootloader 和分区表，无法启动）。
@@ -103,14 +103,18 @@ esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --before no_reset -b 11520
 > - Windows 串口名通常为 `COMx`，Linux 为 `/dev/ttyACM0` 或 `/dev/ttyUSB0`，macOS 为 `/dev/cu.usbmodem*` 或 `/dev/cu.usbserial*`。
 > - 若使用乐鑫官方 **Flash Download Tool**（Windows）：选择芯片 `ESP32-S3` → 勾选对应的 `*_factory.bin` → 偏移地址填 **`0x0`** → **不要勾选 `DoNotChgBin`** → 波特率选 `115200` 或 `460800` → 点击 `START`。
 
-### 2.5 后续 Web OTA 无线升级与自动回滚
+### 2.5 后续 Web OTA 弱网断点续传升级与自动回滚
 
-刷入 v2 后，日常升级不再需要拆开外壳：
+刷入 v2 后，日常升级不再需要拆开外壳，即使在 `-80 dBm` 弱 WiFi 环境下也可稳定完成无线升级：
 
-1. 浏览器访问 `http://mynova.local` 或设备局域网 IP，切换到 **System** 标签页；
-2. 在 **Firmware OTA** 区域选择对应容量的 `mynova_v2_esp32s3_<8mb|16mb>_ota.bin` 并上传；
-3. 进度条达到 100% 后设备自动重启进入新固件；
-4. **防变砖回滚保护**：新固件启动后需健康运行满 **15 秒** 才会调用 `esp_ota_mark_app_valid_cancel_rollback()` 确认生效；若新固件因异常在 15 秒内崩溃重启，Bootloader 会自动回滚至上一个可用版本。
+1. 浏览器访问 `http://mynova.local` 或设备局域网 IP（Web 界面默认简体中文，可在顶栏点击 **`中/EN`** 切换中英文），切换到 **系统与 OTA** 标签页；
+2. 若上次升级因断网中断，页面会自动提示未完成的断点续传进度（支持点击**清除断点**重置，或重新选择同一 `.bin` 文件自动续传）；
+3. 在 **Web OTA 固件升级** 区域选择对应容量的 `mynova_v2_esp32s3_<8mb|16mb>_ota.bin` 并点击 **上传升级**：
+   - 浏览器内置纯 JS **CRC32 + SHA-256**（不依赖 HTTPS / `crypto.subtle`，明文 `http://` 局域网与 SoftAP 均可直接使用）；
+   - 默认 `16 KB` 分块传输，当实时 WiFi `RSSI < -78 dBm` 时自动切换为 `8 KB` 小块；
+   - 每块独立进行 IEEE CRC32 校验，超时或丢包自动执行最多 8 次指数退避重试（`1s → 2s → 4s → 6s`）及 `409` 偏移同步，传输期间支持 **暂停 / 继续 / 取消**；
+4. 全部分块写入完成后，ESP32-S3 会回读目标 OTA 分区并执行整包 **Flash SHA-256** 校验，校验通过后自动重启进入新固件；
+5. **防变砖回滚保护**：新固件启动后需健康运行满 **15 秒** 才会调用 `esp_ota_mark_app_valid_cancel_rollback()` 确认生效；若新固件因异常在 15 秒内崩溃重启，Bootloader 会自动回滚至上一个可用版本。
 
 ---
 
@@ -226,7 +230,7 @@ Flipper Zero 原生支持 3.3V CMOS 电平的 `USB-UART Bridge`，可直接替�
 | **亮屏主页 (`ACTIVE`)** | `Left (SET)` **长按（≥1 秒）** | 进入 **Settings 设置菜单** |
 | **设置菜单中** | `Right (>)` **单击** | 向下移动高亮选项（平滑弹性缓动） |
 | **设置菜单中** | `Right (>)` **双击** | **立即手动息屏**（快速进入 `SLEEP`） |
-| **设置菜单中** | `Left (SET)` **单击** | 确认 / 切换当前选中项（电源、亮度、息屏超时、来电自启、AP 开关、清故障、息屏、重启） |
+| **设置菜单中** | `Left (SET)` **单击** | 确认 / 切换当前选中项（电源、亮度、息屏超时、来电自启、**`WiFi STA` 开关**、AP 开关、**`Fan Speed` 风扇目标转速（0–100%，步进 10%）**、清故障、息屏、重启） |
 | **设置菜单中** | `Left (SET)` 或 `Right (>)` **长按（≥1 秒）** | 退出设置菜单并返回主页 |
 | **任意状态（救援恢复）** | **`Left + Right` 双键同时长按 5 秒** | **强制开启 SoftAP 救援热点**（`MYNOVA` / `MyNova123`，`10.0.10.1`），解决改错静态 IP 或 WiFi 失联问题 |
 
@@ -241,7 +245,7 @@ Flipper Zero 原生支持 3.3V CMOS 电平的 `USB-UART Bridge`，可直接替�
 
 ### 4.3 4 状态防烧屏与自动息屏策略
 
-OLED 供电直接取自 Dell PSU 24/7 常电 `+12VSB`，v2 内置完整的防烧屏状态机，所有参数均可在 Web UI **Display** 标签页或 Home Assistant 中调整：
+OLED 供电直接取自 Dell PSU 24/7 常电 `+12VSB`，v2 内置完整的防烧屏状态机，所有参数均可在 Web UI **显示与息屏** 标签页或 Home Assistant 中调整：
 
 ```text
   [ACTIVE]  --(无操作 dimSec, 默认 30s)-->  [DIM]
@@ -271,7 +275,7 @@ v2 内置基于 ESP-IDF 原生 `esp_mqtt_client` 的 Home Assistant MQTT 自动�
 ### 5.1 配置步骤
 
 1. 确保 Home Assistant 已安装并运行 MQTT Broker（例如官方 **Mosquitto broker** Add-on），且已在 **设置 → 设备与服务** 中启用 **MQTT** 集成；
-2. 浏览器打开 MYNOVA Web 界面（`http://mynova.local` 或设备 IP），进入 **Network** 标签页；
+2. 浏览器打开 MYNOVA Web 界面（`http://mynova.local` 或设备 IP），进入 **网络与 HA** 标签页；
 3. 在 **MQTT / Home Assistant** 区域填入：
    - **Enable MQTT**：开启
    - **Broker Host / Port**：你的 MQTT 服务器 IP 与端口（默认 `1883`）
@@ -316,7 +320,7 @@ v2 内置基于 ESP-IDF 原生 `esp_mqtt_client` 的 Home Assistant MQTT 自动�
 1. 在 Home Assistant 中进入 **设置 → 仪表盘 → 能源（Energy）**；
 2. 在 **单个设备（Individual devices）** 中点击 **添加设备**；
 3. 选择 **`sensor.mynova_<id>_kwh_in`**（按市电输入计费，最贴近实际电表消耗），或同时添加 **`sensor.mynova_<id>_kwh_out`** 以对比观察 Dell 电源转换效率与待机损耗；
-4. 若需清空累计电量，可在 Web UI **Dashboard → Reset kWh** 一键清零（HA 的 `total_increasing` 统计引擎会自动识别归零，不会造成历史图表尖峰）。
+4. 若需清空累计电量，可在 Web UI **仪表盘 → 电量清零** 一键清零（HA 的 `total_increasing` 统计引擎会自动识别归零，不会造成历史图表尖峰）。
 
 ### 5.4 实用 Home Assistant 自动化示例
 
@@ -391,24 +395,24 @@ actions:
 
 ## 6. 弱 WiFi 环境最佳实践
 
-由于 MYNOVA-SmartPower 原版 PCB 天线下方铺铜且紧贴 Dell 服务器电源金属壳体，在远离路由器或隔墙环境中往往处于 `-75 ~ -88 dBm` 的弱信号区。v2 已在底层内置 `WiFi.setSleep(false)`（关闭 Modem-Sleep 抖动）、指数退避自动重连、16 KB 单文件 Gzipped Web UI、SSE 断线自动降级轮询与原生 ESP-IDF MQTT 客户端。配合以下配置可获得最佳稳定性：
+由于 MYNOVA-SmartPower 原版 PCB 天线下方铺铜且紧贴 Dell 服务器电源金属壳体，在远离路由器或隔墙环境中往往处于 `-75 ~ -88 dBm` 的弱信号区。v2 已在底层内置 `WiFi.setSleep(false)`（关闭 Modem-Sleep 抖动）、指数退避自动重连、`19.88 KB` 单文件 Gzipped Web UI、弱网分块断点续传 Web OTA、SSE 断线自动降级轮询与原生 ESP-IDF MQTT 客户端。配合以下配置可获得最佳稳定性：
 
 ### 6.1 软件与网络推荐配置
 
 1. **配网成功后关闭 SoftAP（最关键）**
    - v1 强制长期运行 `WIFI_AP_STA` 双模，导致单射频链路频繁切换信道、丢包率激增；
    - v2 默认在 STA 连上路由器 **`300 秒`（`apAutoOffSec = 300`）后自动关闭 SoftAP**，切换为纯 `WIFI_STA` 模式；
-   - 日常稳定后也可在 **Network** 页直接关闭 AP（如需重新配网，随时**双键同时长按 5 秒**即可唤出救援热点）。
+   - 日常稳定后也可在 **网络与 HA** 页直接关闭 AP（如需重新配网，随时**双键同时长按 5 秒**即可唤出救援热点）。
 2. **启用静态 IP（Static IP）**
-   - 在 **Network** 页面开启 `Use Static IP` 并固定 IP、网关、子网掩码和 DNS；
+   - 在 **网络与 HA** 页面开启 `静态 IP` 并固定 IP、网关、子网掩码和 DNS；
    - 弱信号重连时省去 DHCP 广播握手，恢复速度更快，且可避免 IP 变更导致书签或反代失效。
 3. **精细调节 WiFi 发射功率（TX Power）**
-   - v2 支持在 Web UI 调整 `TX Power (8–20 dBm)`，默认 `19 dBm`；
-   - 如果你在设备日志或 HA `rssi` 曲线中发现设备频繁莫名掉线或重启，往往是高发射功率瞬间拉低板载 `MT1470` 3.3V 轨所致——尝试将 TX Power 下调至 **`15–17 dBm`**，常可显著提升弱网链路稳定性。
+   - v2 支持在 Web UI 调整 `发射功率 (8–20 dBm)`，默认 `19 dBm`；
+   - 如果你在设备日志或 HA `rssi` 曲线中发现设备频繁莫名掉线或重启，往往是高发射功率瞬间拉低板载 `MT1470` 3.3V 轨所致——尝试将发射功率下调至 **`15–17 dBm`**，常可显著提升弱网链路稳定性。
 4. **日常监控优先使用 Home Assistant**
    - MQTT 单次上报仅约百字节，在 `-85 dBm` 弱网下依然稳定可达；本地 Web UI 仅在配网、修改高级策略或执行 Web OTA 时按需打开即可。
 5. **纯局域网 / 无外网 IoT VLAN 友好**
-   - v2 已彻底移除 v1 阻塞访问 `www.baidu.com` 的设计；若部署在断外网的 IoT VLAN 中，只需在 **Network → NTP Server** 填入内网路由器或 NAS 的 NTP IP，定时任务与夜间模式即可正常校时（即便完全不校时，倒计时与条件自动关机也会立即离线工作）。
+   - v2 已彻底移除 v1 阻塞访问 `www.baidu.com` 的设计；若部署在断外网的 IoT VLAN 中，只需在 **网络与 HA → NTP 时间同步** 填入内网路由器或 NAS 的 NTP IP，并可在 **定时与安全** 或 **网络与 HA** 页查看实时**设备时间**或点击 **`同步时间`** 立即触发校时（即便完全不校时，倒计时与条件自动关机也会立即离线工作）。
 
 ### 6.2 硬件与摆放改善建议
 

@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<title>MYNOVA SmartPower</title>
+<title>MYNOVA 智能电源</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%2338bdf8'><path d='M13 2L3 14h7l-1 8 10-12h-7z'/></svg>">
 <link rel="stylesheet" href="src/style.css">
 </head>
@@ -16,10 +16,10 @@
   <symbol id="i-disp" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
   <symbol id="i-task" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
   <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M5 12.6a10 10 0 0 1 14 0M8.5 16.1a5 5 0 0 1 7 0M12 20h.01M1.5 9a15 15 0 0 1 21 0"/></symbol>
-  <symbol id="i-sys" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
-  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
-  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/></symbol>
-  <symbol id="i-fan" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M12 10c0-4 3-7 5-5s-1 5-3 5M14 12c4 0 7 3 5 5s-5-1-5-3M12 14c0 4-3 7-5 5s1-5 3-5M10 12c-4 0-7-3-5-5s5 1 5 3"/></symbol>
+  <symbol id="i-sys" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7.5" stroke-dasharray="3.2 2.7"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3L2 20h20zM12 9v4M12 17h.01"/></symbol>
+  <symbol id="i-fan" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.5"/><path d="M12 9.5A4 4 0 1 1 16 5.5M14.5 12A4 4 0 1 1 18.5 16M12 14.5A4 4 0 1 1 8 18.5M9.5 12A4 4 0 1 1 5.5 8"/></symbol>
   <symbol id="i-temp" viewBox="0 0 24 24"><path d="M14 14.8V5a2 2 0 0 0-4 0v9.8a4 4 0 1 0 4 0z"/></symbol>
   <symbol id="i-upl" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></symbol>
@@ -27,313 +27,237 @@
 
 <header class="hdr">
   <div class="hdr-in">
-    <div class="brand">
-      <svg class="ic ic-b"><use href="#i-bolt"/></svg>
-      <span>MYNOVA <small>v2</small></span>
-    </div>
+    <div class="brand"><svg class="ic ic-b"><use href="#i-bolt"/></svg><span>MYNOVA <small>v2</small></span></div>
     <div class="hdr-r">
-      <span id="b-link" class="pill pill-dim"><i class="dot"></i><b id="s-link">Connecting</b></span>
-      <span id="b-rssi" class="pill pill-dim" title="WiFi RSSI"><svg class="ic"><use href="#i-wifi"/></svg><span id="s-rssi">--</span></span>
-      <span id="b-mqtt" class="pill pill-dim hide" title="MQTT / Home Assistant">MQTT</span>
-      <button id="btn-theme" class="icon-btn" type="button" title="Toggle Theme" aria-label="Toggle Theme"><svg class="ic"><use href="#i-sun"/></svg></button>
+      <span id="b-link" class="pill pill-dim"><i class="dot"></i><b id="s-link">连接中</b></span>
+      <span id="b-rssi" class="pill pill-dim"><svg class="ic"><use href="#i-wifi"/></svg><span id="s-rssi">--</span></span>
+      <span id="b-mqtt" class="pill pill-dim hide">MQTT</span>
+      <button id="btn-lang" class="lang-btn">中/EN</button>
+      <button id="btn-theme" class="icon-btn"><svg class="ic"><use href="#i-sun"/></svg></button>
     </div>
   </div>
 </header>
 
 <nav class="nav" role="tablist">
-  <button class="tab on" data-tab="dash" type="button"><svg class="ic"><use href="#i-dash"/></svg><span>Dashboard</span></button>
-  <button class="tab" data-tab="disp" type="button"><svg class="ic"><use href="#i-disp"/></svg><span>Display</span></button>
-  <button class="tab" data-tab="tasks" type="button"><svg class="ic"><use href="#i-task"/></svg><span>Tasks</span></button>
-  <button class="tab" data-tab="net" type="button"><svg class="ic"><use href="#i-wifi"/></svg><span>Network</span></button>
-  <button class="tab" data-tab="sys" type="button"><svg class="ic"><use href="#i-sys"/></svg><span>System</span></button>
+  <button class="tab on" data-tab="dash"><svg class="ic"><use href="#i-dash"/></svg><span data-i18n="Dashboard">仪表盘</span></button>
+  <button class="tab" data-tab="disp"><svg class="ic"><use href="#i-disp"/></svg><span data-i18n="Display">显示与息屏</span></button>
+  <button class="tab" data-tab="tasks"><svg class="ic"><use href="#i-task"/></svg><span data-i18n="Tasks">定时与安全</span></button>
+  <button class="tab" data-tab="net"><svg class="ic"><use href="#i-wifi"/></svg><span data-i18n="Network">网络与 HA</span></button>
+  <button class="tab" data-tab="sys"><svg class="ic"><use href="#i-sys"/></svg><span data-i18n="System">系统与 OTA</span></button>
 </nav>
 
 <main class="wrap">
-  <!-- DASHBOARD -->
   <section id="p-dash" class="pane on">
     <div id="al-fault" class="alert alert-err hide">
-      <div class="al-msg"><svg class="ic"><use href="#i-warn"/></svg><div><b>PSU Fault Detected</b><div id="d-fault-txt" class="sub"></div></div></div>
-      <button id="btn-clr-fault" class="btn btn-sm btn-err" type="button">Clear Faults</button>
+      <div class="al-msg"><svg class="ic"><use href="#i-warn"/></svg><div><b data-i18n="PSU Fault">检测到电源故障</b><div id="d-fault-txt" class="sub"></div></div></div>
+      <button id="btn-clr-fault" class="btn btn-sm btn-err" data-i18n="Clear Faults">清除故障</button>
     </div>
     <div id="al-off" class="alert alert-warn hide">
-      <div class="al-msg"><svg class="ic"><use href="#i-warn"/></svg><div><b>PSU Offline / PMBus Unreachable</b><div class="sub">Check PSU AC mains &amp; PMBus cable connection.</div></div></div>
+      <div class="al-msg"><svg class="ic"><use href="#i-warn"/></svg><div><b data-i18n="PSU Offline">电源离线 / PMBus 无响应</b><div class="sub" data-i18n="Check AC & PMBus.">请检查市电与 PMBus。</div></div></div>
     </div>
 
     <div class="card hero">
       <div class="hero-l">
-        <div class="sub">Power Output Status</div>
-        <div class="hero-st"><span id="d-pstate" class="badge b-dim">STANDBY</span><span id="d-run" class="mono sub">Run 00:00:00</span></div>
+        <div class="sub" data-i18n="Power Output">电源输出状态</div>
+        <div class="hero-st"><span id="d-pstate" class="badge b-dim">待机</span><span id="d-run" class="mono sub">运行 00:00:00</span></div>
         <div id="d-cd-bar" class="cd-bar hide">
-          <span>Auto-Off in <b id="d-cd-val" class="mono">00:00</b></span>
-          <button id="btn-cd-cancel" class="btn btn-xs" type="button">Cancel</button>
+          <span><span data-i18n="Auto-Off">自动关机</span> <b id="d-cd-val" class="mono">00:00</b></span>
+          <button id="btn-cd-cancel" class="btn btn-xs" data-i18n="Cancel">取消</button>
         </div>
       </div>
-      <button id="btn-pwr" class="pwr-btn" type="button" aria-label="Toggle Power">
-        <svg class="ic"><use href="#i-pwr"/></svg>
-        <span id="btn-pwr-lbl">Turn ON</span>
-      </button>
+      <button id="btn-pwr" class="pwr-btn"><svg class="ic"><use href="#i-pwr"/></svg><span id="btn-pwr-lbl">开启电源</span></button>
     </div>
 
-    <div class="grid g2">
+    <div class="g2">
       <div class="card m-card c-in">
-        <div class="card-h"><span>AC Input</span><span class="mono sub" id="d-kwh-in">0.000 kWh</span></div>
+        <div class="card-h"><span data-i18n="AC Input">交流输入 (AC)</span><span class="mono sub" id="d-kwh-in">0.000 kWh</span></div>
         <div class="big mono"><span id="d-win">0.0</span><small>W</small></div>
         <div class="m-row">
-          <div><span class="sub">Voltage</span><b class="mono" id="d-vin">0.0 V</b></div>
-          <div><span class="sub">Current</span><b class="mono" id="d-iin">0.00 A</b></div>
+          <div><span class="sub" data-i18n="Voltage">电压</span><b class="mono" id="d-vin">0.0 V</b></div>
+          <div><span class="sub" data-i18n="Current">电流</span><b class="mono" id="d-iin">0.00 A</b></div>
         </div>
       </div>
-
       <div class="card m-card c-out">
-        <div class="card-h"><span>DC Output</span><span class="mono sub" id="d-kwh-out">0.000 kWh</span></div>
+        <div class="card-h"><span data-i18n="DC Output">直流输出 (DC)</span><span class="mono sub" id="d-kwh-out">0.000 kWh</span></div>
         <div class="big mono"><span id="d-wout">0.0</span><small>W</small></div>
         <div class="m-row">
-          <div><span class="sub">Voltage</span><b class="mono" id="d-vout">0.00 V</b></div>
-          <div><span class="sub">Current</span><b class="mono" id="d-iout">0.00 A</b></div>
+          <div><span class="sub" data-i18n="Voltage">电压</span><b class="mono" id="d-vout">0.00 V</b></div>
+          <div><span class="sub" data-i18n="Current">电流</span><b class="mono" id="d-iout">0.00 A</b></div>
         </div>
       </div>
     </div>
 
-    <div class="grid g2">
+    <div class="g2">
       <div class="card">
-        <div class="card-h">
-          <span>Efficiency &amp; Energy</span>
-          <button id="btn-rst-kwh" class="btn btn-xs" type="button">Reset kWh</button>
-        </div>
+        <div class="card-h"><span data-i18n="Efficiency & Energy">转换效率与电量</span><button id="btn-rst-kwh" class="btn btn-xs" data-i18n="Reset kWh">电量清零</button></div>
         <div class="eff-top">
           <div class="mid mono"><span id="d-eff">0.0</span><small>%</small></div>
-          <div class="sub right">In <b class="mono" id="d-kwh-i2">0.000</b> / Out <b class="mono" id="d-kwh-o2">0.000</b> kWh</div>
+          <div class="sub right"><span data-i18n="In">输入</span> <b class="mono" id="d-kwh-i2">0.000</b> / <span data-i18n="Out">输出</span> <b class="mono" id="d-kwh-o2">0.000</b> kWh</div>
         </div>
         <div class="bar"><i id="d-eff-bar"></i></div>
       </div>
-
       <div class="card">
-        <div class="card-h"><span>Thermals &amp; Cooling</span><span class="mono sub" id="d-fan-pct">--%</span></div>
+        <div class="card-h"><span data-i18n="Thermals & Fan">温度与散热</span><span class="mono sub" id="d-fan-pct">--%</span></div>
         <div class="t-grid">
           <div class="t-box"><svg class="ic"><use href="#i-temp"/></svg><span class="sub">T1</span><b class="mono" id="d-t0">--°C</b></div>
           <div class="t-box"><svg class="ic"><use href="#i-temp"/></svg><span class="sub">T2</span><b class="mono" id="d-t1">--°C</b></div>
           <div class="t-box"><svg class="ic"><use href="#i-temp"/></svg><span class="sub">T3</span><b class="mono" id="d-t2">--°C</b></div>
-          <div class="t-box"><svg class="ic"><use href="#i-fan"/></svg><span class="sub">Fan</span><b class="mono" id="d-rpm">0 RPM</b></div>
+          <div class="t-box"><svg class="ic"><use href="#i-fan"/></svg><span class="sub" data-i18n="Fan">风扇</span><b class="mono" id="d-rpm">0 RPM</b></div>
         </div>
       </div>
     </div>
 
-    <div class="grid g2">
+    <div class="g2">
       <div class="card">
-        <div class="card-h"><span>Quick Countdown Shutdown</span><span class="sub">Auto-off timer</span></div>
+        <div class="card-h"><span data-i18n="Countdown">快速倒计时关机</span><span class="sub" data-i18n="Auto-off">自动关机</span></div>
         <div class="chips">
-          <button class="chip" data-cd="15" type="button">15m</button>
-          <button class="chip" data-cd="30" type="button">30m</button>
-          <button class="chip" data-cd="60" type="button">60m</button>
-          <button class="chip" data-cd="120" type="button">2h</button>
+          <button class="chip" data-cd="15" data-i18n="15m">15分</button>
+          <button class="chip" data-cd="30" data-i18n="30m">30分</button>
+          <button class="chip" data-cd="60" data-i18n="60m">60分</button>
+          <button class="chip" data-cd="120" data-i18n="2h">2小时</button>
         </div>
         <div class="row mt">
-          <input id="in-cd-min" class="inp" type="number" min="1" max="1440" value="30" placeholder="Minutes">
-          <button id="btn-cd-set" class="btn btn-pri" type="button">Start</button>
+          <input id="in-cd-min" class="inp" type="number" min="1" max="1440" value="30" placeholder="分钟">
+          <button id="btn-cd-set" class="btn btn-pri" data-i18n="Start">启动</button>
         </div>
       </div>
-
       <div class="card">
-        <div class="card-h"><span>OLED Quick Control</span><span id="d-oled-st" class="badge b-dim">ACTIVE</span></div>
-        <div class="row between">
-          <label class="sw-lbl"><span>Screen Power</span><input id="q-oled-on" class="sw" type="checkbox" checked></label>
-          <span class="mono" id="q-oled-bv">65%</span>
-        </div>
+        <div class="card-h"><span data-i18n="OLED Control">OLED 快捷控制</span><span id="d-oled-st" class="badge b-dim">亮屏</span></div>
+        <div class="row between"><label class="sw-lbl"><span data-i18n="Screen Power">屏幕开关</span><input id="q-oled-on" class="sw" type="checkbox" checked></label><span class="mono" id="q-oled-bv">65%</span></div>
         <input id="q-oled-br" class="rng mt" type="range" min="0" max="100" value="65">
       </div>
     </div>
   </section>
 
-  <!-- DISPLAY & SLEEP -->
   <section id="p-disp" class="pane">
     <form id="f-disp" class="card">
-      <div class="card-h"><span>OLED Display &amp; Burn-In Protection</span><button class="btn btn-xs" type="button" data-reload="cfg">Reload</button></div>
+      <div class="card-h"><span data-i18n="OLED Display">OLED 显示与防烧屏</span><button class="btn btn-xs" type="button" data-reload="cfg" data-i18n="Reload">重新加载</button></div>
       <div class="fgrid">
-        <div class="fld">
-          <label>Brightness (<b id="c-br-v" class="mono">65%</b>)</label>
-          <input id="c-br" class="rng" type="range" min="0" max="100" value="65">
-        </div>
-        <div class="fld">
-          <label for="c-dim">Dim Timeout (seconds, 0=never)</label>
-          <input id="c-dim" class="inp" type="number" min="0" max="3600" value="30">
-        </div>
-        <div class="fld">
-          <label for="c-off-on">Screen-Off When PSU ON (s, 0=never)</label>
-          <input id="c-off-on" class="inp" type="number" min="0" max="3600" value="180">
-        </div>
-        <div class="fld">
-          <label for="c-off-stb">Screen-Off When Standby (s, 0=never)</label>
-          <input id="c-off-stb" class="inp" type="number" min="0" max="3600" value="20">
-        </div>
+        <label class="fld"><span><span data-i18n="Brightness">屏幕亮度</span> (<b id="c-br-v" class="mono">65%</b>)</span><input id="c-br" class="rng" type="range" min="0" max="100" value="65"></label>
+        <label class="fld"><span data-i18n="Dim (s, 0=off)">变暗超时 (秒, 0=关)</span><input id="c-dim" class="inp" type="number" min="0" max="3600" value="30"></label>
+        <label class="fld"><span data-i18n="Off ON (s, 0=off)">开机息屏 (秒, 0=关)</span><input id="c-off-on" class="inp" type="number" min="0" max="3600" value="180"></label>
+        <label class="fld"><span data-i18n="Off Idle (s, 0=off)">待机息屏 (秒, 0=关)</span><input id="c-off-stb" class="inp" type="number" min="0" max="3600" value="20"></label>
       </div>
       <div class="sep"></div>
       <div class="fgrid">
-        <label class="sw-lbl"><span>Enable Screensaver</span><input id="c-ss" class="sw" type="checkbox"></label>
-        <label class="sw-lbl"><span>Wake on Load Change</span><input id="c-wload" class="sw" type="checkbox"></label>
-        <div class="fld">
-          <label for="c-delta">Load Change Wake Delta (W)</label>
-          <input id="c-delta" class="inp" type="number" min="1" max="2000" step="0.5" value="15">
-        </div>
+        <label class="sw-lbl"><span data-i18n="Screensaver">防烧屏屏保</span><input id="c-ss" class="sw" type="checkbox"></label>
+        <label class="sw-lbl"><span data-i18n="Wake on Load">负载变化唤醒</span><input id="c-wload" class="sw" type="checkbox"></label>
+        <label class="fld"><span data-i18n="Wake Delta (W)">唤醒功率差 (W)</span><input id="c-delta" class="inp" type="number" min="1" max="2000" step="0.5" value="15"></label>
       </div>
       <div class="sep"></div>
       <div class="fgrid">
-        <label class="sw-lbl"><span>Night Mode (Keep Screen Dim/Off)</span><input id="c-night" class="sw" type="checkbox"></label>
+        <label class="sw-lbl"><span data-i18n="Night Mode">夜间模式</span><input id="c-night" class="sw" type="checkbox"></label>
         <div class="row">
-          <div class="fld"><label for="c-ns">Start Hour (0–23)</label><input id="c-ns" class="inp" type="number" min="0" max="23" value="23"></div>
-          <div class="fld"><label for="c-ne">End Hour (0–23)</label><input id="c-ne" class="inp" type="number" min="0" max="23" value="7"></div>
+          <label class="fld"><span data-i18n="Start (0–23)">开始 (0–23)</span><input id="c-ns" class="inp" type="number" min="0" max="23" value="23"></label>
+          <label class="fld"><span data-i18n="End (0–23)">结束 (0–23)</span><input id="c-ne" class="inp" type="number" min="0" max="23" value="7"></label>
         </div>
       </div>
-      <div class="act"><button class="btn btn-pri" type="submit">Save Display Settings</button></div>
+      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存显示设置</button></div>
     </form>
   </section>
 
-  <!-- TASKS & SAFETY -->
   <section id="p-tasks" class="pane">
-    <div class="grid g2">
+    <div class="card time-bar">
+      <div class="row wrap-m">
+        <span class="sub" data-i18n="Device Time">设备时间</span>
+        <b id="t-clock" class="mono">未同步</b>
+        <span id="t-sync-st" class="badge b-dim">未同步</span>
+      </div>
+      <button class="btn btn-sm" data-sync-time data-i18n="Sync Time">同步时间</button>
+    </div>
+
+    <div class="g2">
       <div class="card">
-        <div class="card-h"><span>Power Safety</span></div>
-        <label class="sw-lbl">
-          <span><b>AC Auto Power-On</b><br><small class="sub">Automatically turn DC output ON when AC mains restores</small></span>
-          <input id="c-ac-on" class="sw" type="checkbox">
-        </label>
+        <div class="card-h" data-i18n="Power Safety">供电安全</div>
+        <label class="sw-lbl"><span><b data-i18n="AC Auto Power-On">来电自动开机</b><br><small class="sub" data-i18n="Auto 12V on AC">来电自动开 12V 输出</small></span><input id="c-ac-on" class="sw" type="checkbox"></label>
       </div>
       <div class="card">
-        <div class="card-h"><span>Manual Fan Target</span><span class="mono" id="t-fan-v">40%</span></div>
-        <div class="row">
-          <input id="t-fan" class="rng" type="range" min="0" max="100" value="40">
-          <button id="btn-fan-set" class="btn btn-pri btn-sm" type="button">Apply</button>
-        </div>
-        <div class="note mt">Dell PSU safety note: internal thermal controller overrides low fan targets whenever temperature or load requires higher cooling.</div>
+        <div class="card-h"><span data-i18n="Fan Target">手动风扇目标</span><span class="mono" id="t-fan-v">40%</span></div>
+        <div class="row"><input id="t-fan" class="rng" type="range" min="0" max="100" value="40"><button id="btn-fan-set" class="btn btn-pri btn-sm" data-i18n="Apply">应用</button></div>
+        <div class="note mt" data-i18n="Dell PSU overrides low fan under heat/load.">高温或高载时电源会覆盖低风扇目标。</div>
       </div>
     </div>
 
     <div class="card mt">
-      <div class="card-h"><span>Scheduled Period Tasks</span><button class="btn btn-xs" type="button" data-reload="tasks">Refresh</button></div>
-      <div id="list-period" class="tlist"><div class="empty">No scheduled tasks</div></div>
+      <div class="card-h"><span data-i18n="Scheduled Tasks">定时开关机任务</span><button class="btn btn-xs" data-reload="tasks" data-i18n="Refresh">刷新</button></div>
+      <div id="list-period" class="tlist"><div class="empty" data-i18n="No scheduled tasks">暂无定时任务</div></div>
       <form id="f-period" class="subform">
-        <div class="sub">Add Scheduled Task</div>
+        <div class="sub" data-i18n="Add Scheduled Task">添加定时任务</div>
         <div class="fgrid mt">
-          <div class="fld">
-            <label for="pt-type">Action</label>
-            <select id="pt-type" class="inp">
-              <option value="period">Power ON Window (Start → End)</option>
-              <option value="on">Scheduled Power ON</option>
-              <option value="off">Scheduled Power OFF</option>
-            </select>
-          </div>
-          <div class="fld">
-            <label for="pt-rep">Repeat</label>
-            <select id="pt-rep" class="inp">
-              <option value="daily">Daily</option>
-              <option value="once">Once</option>
-              <option value="weekly">Weekly</option>
-            </select>
-          </div>
-          <div class="fld">
-            <label for="pt-st">Start Time</label>
-            <input id="pt-st" class="inp" type="time" value="08:00" required>
-          </div>
-          <div class="fld" id="pt-et-w">
-            <label for="pt-et">End Time</label>
-            <input id="pt-et" class="inp" type="time" value="22:00">
-          </div>
+          <label class="fld"><span data-i18n="Action">动作</span><select id="pt-type" class="inp"><option value="period" data-i18n="ON Window (Start→End)">开机时段 (开始→结束)</option><option value="on" data-i18n="Power ON">定时开机</option><option value="off" data-i18n="Power OFF">定时关机</option></select></label>
+          <label class="fld"><span data-i18n="Repeat">重复</span><select id="pt-rep" class="inp"><option value="daily" data-i18n="Daily">每天</option><option value="once" data-i18n="Once">仅一次</option><option value="weekly" data-i18n="Weekly">每周</option></select></label>
+          <label class="fld"><span data-i18n="Start Time">开始时间</span><input id="pt-st" class="inp" type="time" value="08:00" required></label>
+          <label class="fld" id="pt-et-w"><span data-i18n="End Time">结束时间</span><input id="pt-et" class="inp" type="time" value="22:00"></label>
         </div>
         <div id="pt-wd-w" class="wdays hide">
-          <label><input type="checkbox" value="1">Su</label>
-          <label><input type="checkbox" value="2" checked>Mo</label>
-          <label><input type="checkbox" value="4" checked>Tu</label>
-          <label><input type="checkbox" value="8" checked>We</label>
-          <label><input type="checkbox" value="16" checked>Th</label>
-          <label><input type="checkbox" value="32" checked>Fr</label>
-          <label><input type="checkbox" value="64">Sa</label>
+          <label><input type="checkbox" value="1"><span data-i18n="Su">日</span></label>
+          <label><input type="checkbox" value="2" checked><span data-i18n="Mo">一</span></label>
+          <label><input type="checkbox" value="4" checked><span data-i18n="Tu">二</span></label>
+          <label><input type="checkbox" value="8" checked><span data-i18n="We">三</span></label>
+          <label><input type="checkbox" value="16" checked><span data-i18n="Th">四</span></label>
+          <label><input type="checkbox" value="32" checked><span data-i18n="Fr">五</span></label>
+          <label><input type="checkbox" value="64"><span data-i18n="Sa">六</span></label>
         </div>
-        <div class="act"><button class="btn btn-pri btn-sm" type="submit">Add Period Task</button></div>
+        <div class="act"><button class="btn btn-pri btn-sm" type="submit" data-i18n="Add Task">添加任务</button></div>
       </form>
     </div>
 
     <div class="card mt">
-      <div class="card-h"><span>Conditional Auto-Off Tasks</span><span class="sub">Runs offline without NTP</span></div>
-      <div id="list-cond" class="tlist"><div class="empty">No conditional tasks</div></div>
+      <div class="card-h"><span data-i18n="Conditional Auto-Off">条件自动关机</span><span class="sub" data-i18n="Works offline">离线独立运行</span></div>
+      <div id="list-cond" class="tlist"><div class="empty" data-i18n="No conditional tasks">暂无条件任务</div></div>
       <form id="f-cond" class="subform">
-        <div class="sub">Add Conditional Auto-Off</div>
+        <div class="sub" data-i18n="Add Conditional Task">添加条件任务</div>
         <div class="fgrid mt">
-          <div class="fld">
-            <label for="ct-src">Channel</label>
-            <select id="ct-src" class="inp"><option value="out">DC Output</option><option value="in">AC Input</option></select>
-          </div>
-          <div class="fld">
-            <label for="ct-met">Metric</label>
-            <select id="ct-met" class="inp"><option value="power">Power (W)</option><option value="current">Current (A)</option></select>
-          </div>
-          <div class="fld">
-            <label for="ct-op">Condition</label>
-            <select id="ct-op" class="inp"><option value="lt">Less than (&lt;)</option><option value="gt">Greater than (&gt;)</option></select>
-          </div>
-          <div class="fld">
-            <label for="ct-val">Threshold</label>
-            <input id="ct-val" class="inp" type="number" step="0.1" min="0" value="15" required>
-          </div>
-          <div class="fld">
-            <label for="ct-min">Hold Duration (min)</label>
-            <input id="ct-min" class="inp" type="number" min="1" max="1440" value="10" required>
-          </div>
+          <label class="fld"><span data-i18n="Channel">通道</span><select id="ct-src" class="inp"><option value="out" data-i18n="DC Output">直流输出</option><option value="in" data-i18n="AC Input">交流输入</option></select></label>
+          <label class="fld"><span data-i18n="Metric">指标</span><select id="ct-met" class="inp"><option value="power" data-i18n="Power (W)">功率 (W)</option><option value="current" data-i18n="Current (A)">电流 (A)</option></select></label>
+          <label class="fld"><span data-i18n="Condition">条件</span><select id="ct-op" class="inp"><option value="lt" data-i18n="Less (<)">小于 (&lt;)</option><option value="gt" data-i18n="Greater (>)">大于 (&gt;)</option></select></label>
+          <label class="fld"><span data-i18n="Threshold">阈值</span><input id="ct-val" class="inp" type="number" step="0.1" min="0" value="15" required></label>
+          <label class="fld"><span data-i18n="Hold (min)">持续 (分钟)</span><input id="ct-min" class="inp" type="number" min="1" max="1440" value="10" required></label>
         </div>
-        <div class="act"><button class="btn btn-pri btn-sm" type="submit">Add Conditional Task</button></div>
+        <div class="act"><button class="btn btn-pri btn-sm" type="submit" data-i18n="Add Task">添加任务</button></div>
       </form>
     </div>
   </section>
 
-  <!-- NETWORK & HOME ASSISTANT -->
   <section id="p-net" class="pane">
     <form id="f-sta" class="card">
       <div class="card-h">
-        <div class="row"><span>WiFi Station (STA)</span><span id="n-sta-st" class="badge b-dim">Disconnected</span></div>
-        <button id="btn-scan" class="btn btn-xs" type="button">Scan WiFi</button>
+        <div class="row"><span data-i18n="WiFi Station (STA)">WiFi 客户端 (STA)</span><span id="n-sta-st" class="badge b-dim">未连接</span></div>
+        <button id="btn-scan" class="btn btn-xs" type="button" data-i18n="Scan WiFi">扫描 WiFi</button>
       </div>
       <div id="wifi-list" class="wlist hide"></div>
       <div class="fgrid mt">
-        <label class="sw-lbl"><span>Enable WiFi STA</span><input id="n-sta-en" class="sw" type="checkbox"></label>
-        <div class="fld">
-          <label for="n-txp">TX Power (dBm)</label>
-          <select id="n-txp" class="inp">
-            <option value="19.5">19.5 dBm (Max)</option>
-            <option value="17">17.0 dBm</option>
-            <option value="15">15.0 dBm (Balanced)</option>
-            <option value="11">11.0 dBm</option>
-            <option value="8.5">8.5 dBm (Low)</option>
-          </select>
-        </div>
-        <div class="fld"><label for="n-ssid">SSID</label><input id="n-ssid" class="inp" type="text" maxlength="32" autocomplete="off"></div>
-        <div class="fld"><label for="n-pass">Password</label><input id="n-pass" class="inp" type="password" maxlength="64" placeholder="Leave blank to keep existing" autocomplete="new-password"></div>
+        <label class="sw-lbl"><span data-i18n="Enable STA">启用 STA</span><input id="n-sta-en" class="sw" type="checkbox"></label>
+        <label class="fld"><span data-i18n="TX Power (dBm)">发射功率 (dBm)</span><select id="n-txp" class="inp"><option value="19.5" data-i18n="19.5 dBm (Max)">19.5 dBm (最大)</option><option value="17">17.0 dBm</option><option value="15" data-i18n="15.0 dBm (Balanced)">15.0 dBm (均衡)</option><option value="11">11.0 dBm</option><option value="8.5" data-i18n="8.5 dBm (Low)">8.5 dBm (低功率)</option></select></label>
+        <label class="fld"><span data-i18n="SSID">WiFi 名称 (SSID)</span><input id="n-ssid" class="inp" maxlength="32"></label>
+        <label class="fld"><span data-i18n="Password">密码</span><input id="n-pass" class="inp" type="password" maxlength="64"></label>
       </div>
       <div class="sep"></div>
-      <label class="sw-lbl"><span>Use Static IP</span><input id="n-sip-en" class="sw" type="checkbox"></label>
+      <label class="sw-lbl"><span data-i18n="Static IP">静态 IP</span><input id="n-sip-en" class="sw" type="checkbox"></label>
       <div id="n-sip-box" class="fgrid mt hide">
-        <div class="fld"><label for="n-ip">IP Address</label><input id="n-ip" class="inp" type="text" placeholder="192.168.1.50"></div>
-        <div class="fld"><label for="n-gw">Gateway</label><input id="n-gw" class="inp" type="text" placeholder="192.168.1.1"></div>
-        <div class="fld"><label for="n-sub">Subnet Mask</label><input id="n-sub" class="inp" type="text" placeholder="255.255.255.0"></div>
-        <div class="fld"><label for="n-dns">DNS Server</label><input id="n-dns" class="inp" type="text" placeholder="192.168.1.1"></div>
+        <label class="fld"><span data-i18n="IP Address">IP 地址</span><input id="n-ip" class="inp" placeholder="192.168.1.50"></label>
+        <label class="fld"><span data-i18n="Gateway">网关</span><input id="n-gw" class="inp" placeholder="192.168.1.1"></label>
+        <label class="fld"><span data-i18n="Subnet">子网掩码</span><input id="n-sub" class="inp" placeholder="255.255.255.0"></label>
+        <label class="fld"><span>DNS</span><input id="n-dns" class="inp" placeholder="192.168.1.1"></label>
       </div>
-      <div class="act"><button class="btn btn-pri" type="submit">Save WiFi STA</button></div>
+      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save STA">保存 STA</button></div>
     </form>
 
-    <div class="grid g2 mt">
+    <div class="g2 mt">
       <form id="f-ap" class="card">
-        <div class="card-h"><span>SoftAP Hotspot</span></div>
-        <label class="sw-lbl"><span>Enable SoftAP</span><input id="n-ap-en" class="sw" type="checkbox"></label>
-        <div class="fld mt"><label for="n-ap-ssid">AP SSID</label><input id="n-ap-ssid" class="inp" type="text" maxlength="32" placeholder="MYNOVA"></div>
-        <div class="fld mt"><label for="n-ap-pass">AP Password (≥8 chars or blank)</label><input id="n-ap-pass" class="inp" type="password" maxlength="64" placeholder="Leave blank to keep existing" autocomplete="new-password"></div>
-        <div class="fld mt"><label for="n-ap-off">Auto-Off After STA Connects (s, 0=never)</label><input id="n-ap-off" class="inp" type="number" min="0" max="3600" value="300"></div>
-        <div class="act"><button class="btn btn-pri" type="submit">Save SoftAP</button></div>
+        <div class="card-h" data-i18n="SoftAP Hotspot">SoftAP 热点</div>
+        <label class="sw-lbl"><span data-i18n="Enable SoftAP">启用热点</span><input id="n-ap-en" class="sw" type="checkbox"></label>
+        <label class="fld mt"><span data-i18n="AP SSID">热点名称</span><input id="n-ap-ssid" class="inp" maxlength="32" placeholder="MYNOVA"></label>
+        <label class="fld mt"><span data-i18n="AP Password (≥8)">热点密码 (≥8位)</span><input id="n-ap-pass" class="inp" type="password" maxlength="64"></label>
+        <label class="fld mt"><span data-i18n="STA Auto-Off (s)">STA 后关热点 (秒)</span><input id="n-ap-off" class="inp" type="number" min="0" max="3600" value="300"></label>
+        <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存热点</button></div>
       </form>
 
       <form id="f-ntp" class="card">
-        <div class="card-h"><span>NTP Time Sync</span></div>
-        <div class="fld"><label for="n-ntp">NTP Server</label><input id="n-ntp" class="inp" type="text" placeholder="pool.ntp.org"></div>
-        <div class="fld mt">
-          <label for="n-tz">Timezone Offset (minutes from UTC)</label>
-          <input id="n-tz" class="inp" type="number" min="-720" max="840" step="15" value="480">
-        </div>
+        <div class="card-h"><span data-i18n="NTP Time Sync">NTP 时间同步</span><button class="btn btn-xs" type="button" data-sync-time data-i18n="Sync Time">同步时间</button></div>
+        <div class="sub mb-s"><span data-i18n="Device Time">设备时间</span>: <b id="n-clock" class="mono">未同步</b></div>
+        <label class="fld"><span data-i18n="NTP Server">NTP 服务器</span><input id="n-ntp" class="inp" placeholder="pool.ntp.org"></label>
+        <label class="fld mt"><span data-i18n="UTC Offset (min)">时区偏移 (分钟)</span><input id="n-tz" class="inp" type="number" min="-720" max="840" step="15" value="480"></label>
         <div class="chips mt">
           <button class="chip" data-tz="480" type="button">UTC+8</button>
           <button class="chip" data-tz="540" type="button">UTC+9</button>
@@ -341,86 +265,92 @@
           <button class="chip" data-tz="-300" type="button">UTC-5</button>
           <button class="chip" data-tz="-480" type="button">UTC-8</button>
         </div>
-        <div class="act"><button class="btn btn-pri" type="submit">Save NTP</button></div>
+        <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save NTP">保存 NTP</button></div>
       </form>
     </div>
 
     <form id="f-mqtt" class="card mt">
-      <div class="card-h">
-        <span>MQTT &amp; Home Assistant</span>
-        <span id="n-mqtt-st" class="badge b-dim">Disabled</span>
-      </div>
+      <div class="card-h"><span>MQTT / Home Assistant</span><span id="n-mqtt-st" class="badge b-dim">已禁用</span></div>
       <div class="fgrid">
-        <label class="sw-lbl"><span>Enable MQTT</span><input id="m-en" class="sw" type="checkbox"></label>
-        <label class="sw-lbl"><span>Home Assistant Auto-Discovery</span><input id="m-ha" class="sw" type="checkbox" checked></label>
-        <div class="fld"><label for="m-host">Broker Host / IP</label><input id="m-host" class="inp" type="text" placeholder="192.168.1.10"></div>
-        <div class="fld"><label for="m-port">Broker Port</label><input id="m-port" class="inp" type="number" min="1" max="65535" value="1883"></div>
-        <div class="fld"><label for="m-user">Username</label><input id="m-user" class="inp" type="text" autocomplete="off"></div>
-        <div class="fld"><label for="m-pass">Password</label><input id="m-pass" class="inp" type="password" placeholder="Leave blank to keep existing" autocomplete="new-password"></div>
-        <div class="fld"><label for="m-pfx">Topic Prefix</label><input id="m-pfx" class="inp" type="text" placeholder="mynova"></div>
-        <div class="fld"><label for="m-int">Publish Interval (seconds)</label><input id="m-int" class="inp" type="number" min="1" max="300" value="5"></div>
+        <label class="sw-lbl"><span data-i18n="Enable MQTT">启用 MQTT</span><input id="m-en" class="sw" type="checkbox"></label>
+        <label class="sw-lbl"><span data-i18n="HA Auto-Discovery">HA 自动发现</span><input id="m-ha" class="sw" type="checkbox" checked></label>
+        <label class="fld"><span data-i18n="Broker Host">服务器地址</span><input id="m-host" class="inp" placeholder="192.168.1.10"></label>
+        <label class="fld"><span data-i18n="Port">端口</span><input id="m-port" class="inp" type="number" min="1" max="65535" value="1883"></label>
+        <label class="fld"><span data-i18n="Username">用户名</span><input id="m-user" class="inp"></label>
+        <label class="fld"><span data-i18n="Password">密码</span><input id="m-pass" class="inp" type="password"></label>
+        <label class="fld"><span data-i18n="Topic Prefix">主题前缀</span><input id="m-pfx" class="inp" placeholder="mynova"></label>
+        <label class="fld"><span data-i18n="Interval (s)">上报间隔 (秒)</span><input id="m-int" class="inp" type="number" min="1" max="300" value="5"></label>
       </div>
-      <div class="act"><button class="btn btn-pri" type="submit">Save MQTT Config</button></div>
+      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save MQTT">保存 MQTT</button></div>
     </form>
 
     <form id="f-auth" class="card mt">
-      <div class="card-h"><span>Web Access Control (HTTP Basic Auth)</span></div>
+      <div class="card-h" data-i18n="Web Auth (Basic)">Web 访问认证 (HTTP Basic)</div>
       <div class="fgrid">
-        <label class="sw-lbl"><span>Require Login Password</span><input id="a-en" class="sw" type="checkbox"></label>
+        <label class="sw-lbl"><span data-i18n="Require Login">启用登录保护</span><input id="a-en" class="sw" type="checkbox"></label>
         <div></div>
-        <div class="fld"><label for="a-user">Username</label><input id="a-user" class="inp" type="text" value="admin" autocomplete="off"></div>
-        <div class="fld"><label for="a-pass">Password</label><input id="a-pass" class="inp" type="password" placeholder="Leave blank to keep existing" autocomplete="new-password"></div>
+        <label class="fld"><span data-i18n="Username">用户名</span><input id="a-user" class="inp" value="admin"></label>
+        <label class="fld"><span data-i18n="Password">密码</span><input id="a-pass" class="inp" type="password"></label>
       </div>
-      <div class="act"><button class="btn btn-pri" type="submit">Save Auth</button></div>
+      <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save Auth">保存认证</button></div>
     </form>
   </section>
 
-  <!-- SYSTEM & OTA -->
   <section id="p-sys" class="pane">
-    <div class="grid g2">
+    <div class="g2">
       <div class="card">
-        <div class="card-h"><span>PSU Hardware (PMBus)</span><button class="btn btn-xs" type="button" data-reload="info">Refresh</button></div>
+        <div class="card-h"><span data-i18n="PSU Info (PMBus)">电源信息 (PMBus)</span><button class="btn btn-xs" data-reload="info" data-i18n="Refresh">刷新</button></div>
         <dl class="kv">
-          <dt>Manufacturer</dt><dd id="i-mfr">--</dd>
-          <dt>Model</dt><dd id="i-mod">--</dd>
-          <dt>Revision</dt><dd id="i-rev">--</dd>
-          <dt>Location</dt><dd id="i-loc">--</dd>
-          <dt>MFR Date</dt><dd id="i-dat">--</dd>
-          <dt>Serial No.</dt><dd id="i-ser" class="mono">--</dd>
+          <dt data-i18n="Manufacturer">制造商</dt><dd id="i-mfr">--</dd>
+          <dt data-i18n="Model">型号</dt><dd id="i-mod">--</dd>
+          <dt data-i18n="Revision">版本</dt><dd id="i-rev">--</dd>
+          <dt data-i18n="Location">产地</dt><dd id="i-loc">--</dd>
+          <dt data-i18n="MFR Date">日期</dt><dd id="i-dat">--</dd>
+          <dt data-i18n="Serial No.">序列号</dt><dd id="i-ser" class="mono">--</dd>
         </dl>
       </div>
-
       <div class="card">
-        <div class="card-h"><span>ESP32-S3 System</span></div>
+        <div class="card-h" data-i18n="ESP32-S3 System">ESP32-S3 系统</div>
         <dl class="kv">
-          <dt>Firmware</dt><dd id="i-fw" class="mono">--</dd>
-          <dt>Flash Size</dt><dd id="i-fl" class="mono">--</dd>
-          <dt>Free Heap</dt><dd id="i-hp" class="mono">--</dd>
-          <dt>WiFi IP / RSSI</dt><dd id="i-wi" class="mono">--</dd>
-          <dt>Uptime</dt><dd id="i-up" class="mono">--</dd>
-          <dt>Reset Reason</dt><dd id="i-rr" class="mono">--</dd>
+          <dt data-i18n="Firmware">固件</dt><dd id="i-fw" class="mono">--</dd>
+          <dt>Flash</dt><dd id="i-fl" class="mono">--</dd>
+          <dt data-i18n="Free Heap">内存</dt><dd id="i-hp" class="mono">--</dd>
+          <dt data-i18n="WiFi IP/RSSI">WiFi / 信号</dt><dd id="i-wi" class="mono">--</dd>
+          <dt data-i18n="Uptime">运行</dt><dd id="i-up" class="mono">--</dd>
+          <dt data-i18n="Reset">复位</dt><dd id="i-rr" class="mono">--</dd>
         </dl>
       </div>
     </div>
 
     <div class="card mt">
-      <div class="card-h"><span>Web OTA Firmware Update</span><span class="sub">Upload compiled .bin</span></div>
+      <div class="card-h"><span data-i18n="Web OTA Update">Web OTA 固件升级</span><span class="sub" data-i18n="Resumable (.bin)">弱网断点续传 (.bin)</span></div>
+      <div id="ota-resume" class="alert alert-warn hide">
+        <div class="al-msg"><svg class="ic"><use href="#i-warn"/></svg><div id="ota-res-txt" class="sub"></div></div>
+        <button id="btn-ota-clear" class="btn btn-xs btn-err" data-i18n="Abort">清除断点</button>
+      </div>
       <div class="row wrap-m">
         <input id="ota-file" class="inp" type="file" accept=".bin,application/octet-stream">
-        <button id="btn-ota" class="btn btn-pri" type="button"><svg class="ic"><use href="#i-upl"/></svg>Upload &amp; Flash</button>
+        <button id="btn-ota" class="btn btn-pri"><svg class="ic"><use href="#i-upl"/></svg><span data-i18n="Upload & Flash">上传升级</span></button>
       </div>
       <div id="ota-prog" class="hide mt">
-        <div class="row between"><span id="ota-st" class="sub">Uploading...</span><b id="ota-pct" class="mono">0%</b></div>
+        <div class="row between"><span id="ota-st" class="sub">准备中...</span><b id="ota-pct" class="mono">0%</b></div>
         <div class="bar mt"><i id="ota-bar"></i></div>
+        <div class="row between wrap-m mt">
+          <span id="ota-meta" class="mono sub">0 / 0 KB · -- KB/s</span>
+          <div id="ota-ctl" class="row">
+            <button id="btn-ota-pause" class="btn btn-xs">暂停</button>
+            <button id="btn-ota-abort" class="btn btn-xs btn-err" data-i18n="Abort">取消</button>
+          </div>
+        </div>
       </div>
-      <div class="note mt">Keep power connected during OTA. Device reboots automatically after verification; bad builds roll back automatically.</div>
+      <div class="note mt" data-i18n="Keep power on; CRC32 + SHA-256 + 15s rollback.">勿断电；CRC32 重试 + SHA-256 校验，15 秒自动回滚。</div>
     </div>
 
     <div class="card mt">
-      <div class="card-h"><span>Device Maintenance</span></div>
+      <div class="card-h" data-i18n="Maintenance">设备维护</div>
       <div class="row wrap-m">
-        <button id="btn-reboot" class="btn" type="button">Reboot Device</button>
-        <button id="btn-freset" class="btn btn-err" type="button">Factory Reset</button>
+        <button id="btn-reboot" class="btn" data-i18n="Reboot">重启设备</button>
+        <button id="btn-freset" class="btn btn-err" data-i18n="Factory Reset">恢复出厂设置</button>
       </div>
     </div>
   </section>
@@ -428,12 +358,12 @@
 
 <div id="modal" class="modal hide" role="dialog" aria-modal="true">
   <div class="mbox">
-    <h3 id="m-title">Confirm</h3>
+    <h3 id="m-title">确认</h3>
     <p id="m-body" class="sub mt"></p>
-    <div id="m-in-w" class="hide mt"><input id="m-in" class="inp" type="text" autocomplete="off"></div>
+    <div id="m-in-w" class="hide mt"><input id="m-in" class="inp"></div>
     <div class="act">
-      <button id="m-no" class="btn" type="button">Cancel</button>
-      <button id="m-yes" class="btn btn-pri" type="button">Confirm</button>
+      <button id="m-no" class="btn" data-i18n="Cancel">取消</button>
+      <button id="m-yes" class="btn btn-pri" data-i18n="Confirm">确认</button>
     </div>
   </div>
 </div>
