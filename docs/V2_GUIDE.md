@@ -1,6 +1,6 @@
-# MYNOVA-SmartPower v2 / v2.1.1 升级、烧录与 Home Assistant 集成指南
+# MYNOVA-SmartPower v2 / v2.2.0 升级、烧录与 Home Assistant 集成指南
 
-本文档面向 **MYNOVA-SmartPower v2.1.1（现代化重构与安全加固版）**，全面涵盖核心升级特性、**8MB / 16MB 双 Flash** 编译与烧录方法、**Flipper Zero / USB-TTL 硬件接线与安全须知**、**OLED 双按键与防烧屏息屏操作**、**Home Assistant MQTT 自动发现集成**、**弱 WiFi 环境调优**以及 **v2.1 / v2.1.1 新增的 Mesh 漫游、软安全保护、Arm-then-Cutoff、风扇曲线、黑匣子日志、JSON 备份恢复与 OTA / 重启安全断电防护**。
+本文档面向 **MYNOVA-SmartPower v2.2.0（三槽真·不死 Boot 与安全加固版）**，全面涵盖核心升级特性、**8MB / 16MB 双 Flash** 三槽分区编译与烧录方法、**Flipper Zero / USB-TTL 硬件接线与安全须知**、**OLED 双按键与防烧屏息屏操作**、**Home Assistant MQTT 自动发现集成**、**弱 WiFi 环境调优**、**v2.1+ Mesh 漫游与软安全保护进阶特性**，以及 **v2.2.0 全新三槽真·不死 Boot（`factory` + `ota_0` + `ota_1`）与免拆壳硬件强进救援指南**。
 
 > 适用硬件：基于 `ESP32-S3-WROOM-1-N8`（8MB Flash）或 `ESP32-S3-WROOM-1-N16`（16MB Flash）的 MYNOVA-SmartPower Dell 服务器电源智能取电盒（兼容 F495E / E495E / E750E / F750E / D750E / E1100E / L1100E / D2000E 等 PMBus 电源）。
 
@@ -8,31 +8,33 @@
 
 ## 目录
 
-1. [v2 / v2.1.1 升级总览（v2.1.1 vs v1）](#1-v2--v211-升级总览v211-vs-v1)
+1. [v2 / v2.2.0 升级总览（v2.2.0 vs v1）](#1-v2--v220-升级总览v220-vs-v1)
 2. [8MB vs 16MB 编译与烧录指南](#2-8mb-vs-16mb-编译与烧录指南)
 3. [硬件串口烧录与 Flipper Zero 实战指南](#3-硬件串口烧录与-flipper-zero-实战指南)
 4. [OLED 双按键操作与防烧屏息屏指南](#4-oled-双按键操作与防烧屏息屏指南)
 5. [Home Assistant 集成指南（MQTT Auto-Discovery）](#5-home-assistant-集成指南mqtt-auto-discovery)
 6. [弱 WiFi 环境最佳实践](#6-弱-wifi-环境最佳实践)
 7. [v2.1 / v2.1.1 进阶特性详解](#7-v21--v211-进阶特性详解)
+8. [三槽真·不死 Boot 与免拆壳救援指南](#8-三槽真不死-boot-与免拆壳救援指南)
 
 ---
 
-## 1. v2 / v2.1.1 升级总览（v2.1.1 vs v1）
+## 1. v2 / v2.2.0 升级总览（v2.2.0 vs v1）
 
-v2.1.1 基于 **PlatformIO + ESP32 Arduino Core 3.x（ESP-IDF 5.x/6.x）** 重构与硬件级安全加固，保留全部既有硬件引脚与 Dell PMBus 协议兼容性的同时，针对 **OLED 防烧屏、Mesh 与弱 WiFi 可用性、软件级安全保护、Home Assistant 原生集成、免拆壳安全 OTA 与长期运行稳定性** 做了系统性升级：
+v2.2.0 基于 **PlatformIO + ESP32 Arduino Core 3.x / 纯 ESP-IDF 6.x** 双工程融合构建，保留全部既有硬件引脚与 Dell PMBus 协议兼容性的同时，在 v2.1.1 安全加固基础上全新引入 **三槽真·不死 Boot（`factory` + `ota_0` + `ota_1`）与定制 `GPIO4` 硬件强进 Bootloader**，彻底实现「一次有线刷入、终生免拆壳」：
 
-| 维度 | v1（旧版） | v2.1.1（最新安全加固版） |
+| 维度 | v1（旧版） | v2.2.0（三槽不死 Boot 版） |
 | --- | --- | --- |
-| **OLED 界面** | 静态硬编码页面、无节流全帧狂刷、纯白反显色块 | **Astra / WouoUI 风格非线性缓动动画**（30–60 FPS 过渡、按键即时响应、空闲 1–2 Hz 脏刷新）、4 页仪表盘（真实额定功率负载条、60 点功率曲线 + 会话 Wh/峰值、Mesh 节点 BSSID/信道、安全锁存告警横幅与 Arm 徽标）+ 滑动高亮菜单（锁存时 `Hold SET->Unlatch` 自动聚焦 `Unlatch Safety!`） |
+| **OLED 界面** | 静态硬编码页面、无节流全帧狂刷、纯白反显色块 | **Astra / WouoUI 风格非线性缓动动画**（30–60 FPS 过渡、按键即时响应、空闲 1–2 Hz 脏刷新）、4 页仪表盘（真实额定功率负载条、60 点功率曲线 + 会话 Wh/峰值、Mesh 节点 BSSID/信道、安全锁存告警横幅与 Arm 徽标）+ 滑动高亮菜单（锁存时自动聚焦 `Unlatch Safety!`，新增 **`Boot Rescue`** 二次确认入口） |
 | **息屏与防烧屏** | 默认 100% 亮度常亮，无息屏能力，24/7 待机极易烧屏 | **4 状态电源状态机**（`ACTIVE → DIM → SCREENSAVER → SLEEP`）、`0xAE` 硬件关屏停 I2C、60s 1px 像素微移（Orbiting）、夜间模式、默认 65% 亮度 |
-| **Web UI 与弱网体验** | Vue + Vuetify SPA，**918 KB / 7 个请求**（LittleFS/SPIFFS），弱网加载失败或白屏 | **25.25 KB 单文件 Gzipped PROGMEM 内嵌网页**（`25,860 B`、1 个请求、缩小 **~36×**），**默认简体中文**并支持顶栏 **`中/EN`** 一键双语切换；`Cache-Control: no-cache` + `ETag`（`304 Not Modified`）；实时会话统计/电费、安全保护与风扇曲线、黑匣子日志与 JSON 备份恢复；SSE `/api/events` + 自动降级轮询 |
+| **Web UI 与弱网体验** | Vue + Vuetify SPA，**918 KB / 7 个请求**（LittleFS/SPIFFS），弱网加载失败或白屏 | **25.74 KB 单文件 Gzipped PROGMEM 内嵌网页**（`26,361 B`、1 个请求、缩小 **~36×**），**默认简体中文**并支持顶栏 **`中/EN`** 一键双语切换；`Cache-Control: no-cache` + `ETag`（`304 Not Modified`）；实时会话统计/电费、安全保护与风扇曲线、黑匣子日志、JSON 备份恢复与一键**进入不死救援模式**；SSE `/api/events` + 自动降级轮询 |
 | **Mesh WiFi 与联网** | 单次扫描连首个节点，同名 Mesh 易卡死远端弱节点 | **三层 Mesh 智能漫游**（802.11k/v + 最强 BSSID 优选 + 固件 RSSI 迟滞/冷却自动切换，OTA 期间自动暂停）+ **按 BSSID 展开扫描与一键锁定指定节点** |
 | **Home Assistant** | 不支持 | **原生 ESP-IDF MQTT + HA Auto-Discovery**，LWT 离线检测、HA 重启自动重发配置、**38 个开箱实体**（含安全锁存/解锁、Arm-then-Cutoff、额定功率、会话 Wh/峰值与 Mesh BSSID/信道）+ Energy Dashboard |
-| **安全保护与黑匣子** | 仅被动读取，无软保护、无故障锁存、无日志 | **软件级 OCP/OPP/OTP/UVP + 风扇停转断电**（200ms 3 采样复检 + 浪涌消隐 + 全路径故障锁存与 NVS 掉电保持）、**重启 / OTA / 恢复出厂前自动有序安全切断 12V 输出**、**Arm-then-Cutoff 先工作后回落断电**、**32 条黑匣子事件日志**（断电保留最后跳闸/关机记录） |
+| **安全保护与黑匣子** | 仅被动读取，无软保护、无故障锁存、无日志 | **软件级 OCP/OPP/OTP/UVP + 风扇停转断电**（200ms 3 采样复检 + 浪涌消隐 + 全路径故障锁存与 NVS 掉电保持）、**重启 / OTA / 进救援 / 恢复出厂前自动有序安全切断 12V 输出**、**Arm-then-Cutoff 先工作后回落断电**、**32 条黑匣子事件日志**（断电保留最后跳闸/关机记录） |
+| **三槽真·不死 Boot（v2.2）** | 无救援分区，一旦变砖必须拆壳接 2.0mm 串口救砖 | **定制 `GPIO4` 5 秒长按硬件强进 Bootloader + `1.25 MB` 只读不可变 `factory` 救援固件**（仅清 `otadata`，**完整保留 NVS WiFi/电量**）+ 双 OTA 主槽（`app0`/`app1`）；救援模式**硬件锁死 12V 关闭（`GPIO6/7=LOW`）**，提供 `MYNOVA-Rescue`（`192.168.4.1`）弱网断点续传刷机、槽位切换、NVS 排障清空与右键 3 秒物理退出 |
 | **固件升级（OTA）** | 仅预留分区，无 OTA 代码，每次升级需拆壳接串口 | **弱网分块断点续传 Web OTA**（纯 JS CRC32 + SHA-256，明文 HTTP 局域网/AP 零 `crypto.subtle` 依赖；前端与固件双重校验 `*_ota.bin` 镜像头拒绝误刷 `*_factory.bin`；带电开机状态触发安全断电确认提示；弱网 `< -78 dBm` 自动降为 `8 KB` 分块、每块 8 次指数退避重试与 `409` 偏移同步、支持暂停/继续/取消/跨刷新续传、写完后全片 Flash SHA-256 校验）+ **15 秒健康运行自动回滚**（待验证窗口内禁止覆写回滚槽） |
 | **PMBus 故障与风扇** | 未轮询 `STATUS_WORD`，`EIN/EOUT` 读取有 Bug，风扇易被 PSU 复原 | 完整解析 `STATUS_WORD (0x79)` 与一键 `Clear Faults`、软件积分 `kWh`/电费 + 额定功率自动识别（`0xA7`/`0xA6`/型号回退）+ **风扇周期保活与 3 点温控曲线** |
-| **Flash 兼容性** | Arduino IDE 手动切换分区 | PlatformIO 原生支持 **`esp32s3_8mb` 与 `esp32s3_16mb`**，自动打包 `*_factory.bin` 和 `*_ota.bin`，CI 自动构建发布 |
+| **Flash 兼容性** | Arduino IDE 手动切换分区 | PlatformIO 原生支持 **`esp32s3_8mb` 与 `esp32s3_16mb`**，单文件 `*_factory.bin` 一体打包「定制 Bootloader + `factory` 救援固件 + `app0` 主固件」，并同步产出 `*_ota.bin`，CI 自动构建验证发布 |
 | **核心稳定性修复** | ISR 阻塞写队列、`baidu.com` 阻塞联网检测、分片 HTTP Body 截断、`weekDays==0` 死循环、明文密码回传、NVS 孤儿键 | FreeRTOS 独立按键任务、异步 SNTP、分片 Body 重组、任务看门狗 `esp_task_wdt`、可选 HTTP Basic Auth、版本化 NVS（v1→v2 无损迁移）+ 配置 JSON 一键备份恢复 |
 
 ---
@@ -43,10 +45,10 @@ v2.1.1 基于 **PlatformIO + ESP32 Arduino Core 3.x（ESP-IDF 5.x/6.x）** 重�
 
 MYNOVA-SmartPower 常见两个模组版本，**请务必选择与硬件匹配的固件**：
 
-- **`ESP32-S3-WROOM-1-N8`** → 选择 **`esp32s3_8mb`**（分区表 [`partitions/v2_8mb.csv`](../partitions/v2_8mb.csv)：双 `3.75 MB` OTA 分区 `app0`/`app1` + `nvs` + `otadata` + `64 KB coredump`）
-- **`ESP32-S3-WROOM-1-N16`** → 选择 **`esp32s3_16mb`**（分区表 [`partitions/v2_16mb.csv`](../partitions/v2_16mb.csv)：双 `7.5 MB` OTA 分区 `app0`/`app1` + `nvs` + `otadata` + `64 KB coredump`）
+- **`ESP32-S3-WROOM-1-N8`** → 选择 **`esp32s3_8mb`**（三槽分区表 [`partitions/v2_8mb.csv`](../partitions/v2_8mb.csv)：`1.25 MB` 不可变 `factory` 救援分区 + 双 `3.31 MB` OTA 分区 `app0`/`app1` + `nvs` + `otadata` + `64 KB coredump`）
+- **`ESP32-S3-WROOM-1-N16`** → 选择 **`esp32s3_16mb`**（三槽分区表 [`partitions/v2_16mb.csv`](../partitions/v2_16mb.csv)：`1.25 MB` 不可变 `factory` 救援分区 + 双 `7.31 MB` OTA 分区 `app0`/`app1` + `nvs` + `otadata` + `64 KB coredump`）
 
-> v2 的 Web UI 直接以 Gzipped PROGMEM 编入固件镜像，**不再需要 LittleFS/SPIFFS 分区**，因此单文件即可完成全部固件与网页烧录。
+> v2 的主系统与救援 Web UI 均以 Gzipped PROGMEM 直接编入固件镜像，**不再需要 LittleFS/SPIFFS 分区**，因此单个 `*_factory.bin` 即可完成「定制不死 Bootloader + 三槽分区表 + 不可变救援固件 + 主系统固件」全部烧录。
 
 不确定模组容量时，连接串口后执行以下命令读取芯片 Flash ID：
 
@@ -61,31 +63,34 @@ esptool.py --chip esp32s3 --port <串口> flash_id
 环境要求：Python 3.10+、PlatformIO（`pip install platformio`）。
 
 ```bash
-# 1. （可选）仅当你修改了 web/ 目录下的前端代码时，重新打包 include/WebAssets.h
-python3 scripts/build_web.py
+# 1. （可选）仅当你修改了 web/ 或 rescue/web/ 下的前端代码时，重新打包内嵌头文件
+python3 -B scripts/build_web.py
+python3 -B rescue/scripts/gen_web_asset.py
 
-# 2. 编译 8MB 版本
-python3 -m platformio run -e esp32s3_8mb
+# 2. 编译不死 Boot 定制 GPIO4 Bootloader 与 factory 救援固件（8MB & 16MB）
+python3 -m platformio run -d rescue -e esp32s3_rescue_8mb -e esp32s3_rescue_16mb
 
-# 3. 编译 16MB 版本
-python3 -m platformio run -e esp32s3_16mb
-
-# 或一次性编译两个版本
+# 3. 编译主固件并自动打包三槽一体 *_factory.bin 与 *_ota.bin
+#    （若跳过了第 2 步，scripts/merge_bin.py 也会自动构建缺失的 rescue/ 目标）
 python3 -m platformio run -e esp32s3_8mb -e esp32s3_16mb
 ```
 
-编译完成后，构建后脚本 [`scripts/merge_bin.py`](../scripts/merge_bin.py) 会自动在 `.pio/build/<env>/` 下生成两类镜像（也可从 GitHub Actions 的 CI 构建产物下载）：
+编译完成后，构建后脚本 [`scripts/merge_bin.py`](../scripts/merge_bin.py) 会自动在 `.pio/build/<env>/` 下生成两类镜像（也可直接从 GitHub Actions / Releases 下载）：
 
 ### 2.3 `*_factory.bin` 与 `*_ota.bin` 的区别（重要！）
 
 | 文件名 | 路径 / 来源 | 包含内容 | 使用场景 |
 | --- | --- | --- | --- |
-| `mynova_v2_esp32s3_8mb_factory.bin`<br>`mynova_v2_esp32s3_16mb_factory.bin` | `.pio/build/<env>/` 或 CI 构建产物 | 完整合并镜像：`bootloader (0x0000)` + `partitions (0x8000)` + `boot_app0 (0xe000)` + `firmware (0x10000)` | **首次有线串口烧录**、从 v1 升级到 v2、修改分区表或救砖时，**烧录到 `0x0` 偏移地址** |
-| `mynova_v2_esp32s3_8mb_ota.bin`<br>`mynova_v2_esp32s3_16mb_ota.bin` | `.pio/build/<env>/` 或 CI 构建产物 | 仅应用程序镜像（App Partition） | **刷入 v2 之后的日常无线升级**，直接在 Web 界面 **系统与 OTA → Web OTA 固件升级** 上传 |
+| `mynova_v2_esp32s3_8mb_factory.bin`<br>`mynova_v2_esp32s3_16mb_factory.bin` | `.pio/build/<env>/` 或 Release / CI 产物 | **五合一完整三槽镜像**：`定制 GPIO4 Bootloader (0x0000)` + `三槽分区表 (0x8000)` + `boot_app0 (0xe000, ota_seq=1)` + `不可变 factory 救援固件 (0x10000)` + `主系统固件 app0 (0x150000)` | **首次有线串口烧录**、从 v1 或旧版 2 分区 v2.0/v2.1.x 升级至 3 分区 v2.2.0 时，**烧录到 `0x0` 偏移地址**（首次上电直进主系统，同时永久写入不死 Boot） |
+| `mynova_v2_esp32s3_8mb_ota.bin`<br>`mynova_v2_esp32s3_16mb_ota.bin` | `.pio/build/<env>/` 或 Release / CI 产物 | 仅主应用程序镜像（`app0` / `app1`） | **刷入 v2.2.0 之后的日常无线升级与救援重刷**，在主系统 **系统与 OTA → Web OTA 固件升级** 或 **`MYNOVA-Rescue`**（`192.168.4.1`）页面上传 |
+
+> **⚠️ 从旧版 2 分区 v2.0 / v2.1.x 升级到 3 分区 v2.2.0 必读**：
+> - 由于 v2.2.0 将分区表由 2 槽（`app0`/`app1`）升级为 **3 槽真·不死架构（`factory` + `app0` + `app1`）**，并替换了支持面板左键 `SET`（`GPIO4`）5 秒强进的定制 Bootloader，而 Web OTA 无法在线改写 Bootloader 与分区表，**从 v2.0 / v2.1.x 升级到 v2.2.0 需要执行 1 次有线串口烧录（将 `*_factory.bin` 烧录到 `0x0`）**；
+> - **完成这一次烧录后，不死 Boot 永久驻留 `factory` 分区，此后终生无需再拆壳接串口！**（建议升级前先在旧版 v2.1.x 的「系统与 OTA → 导出配置 JSON」留存备份）。
 
 > **切勿混用**：
 > - **不要**把 `*_ota.bin` 烧录到串口 `0x0`（缺少 Bootloader 和分区表，无法启动）。
-> - **不要**把 `*_factory.bin` 上传到 Web OTA 页面（OTA 接口仅接受纯应用分区镜像；v2.1.1 起 Web 前端与服务端均会自动校验 `0xE9` + `ESP_APP_DESC` 魔数 `0xABCD5432` 并拦截误选的 `*_factory.bin`）。
+> - **不要**把 `*_factory.bin` 上传到 Web OTA 或 `MYNOVA-Rescue` 页面（OTA 接口仅接受纯应用分区镜像；主系统与救援端的前后端均会自动校验 `0xE9` + `ESP_APP_DESC` 魔数 `0xABCD5432` 并拦截误选的 `*_factory.bin`）。
 
 ### 2.4 首次有线烧录命令示例
 
@@ -103,6 +108,7 @@ esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --before no_reset -b 11520
   0x0 mynova_v2_esp32s3_16mb_factory.bin
 ```
 
+> - 烧录完成复位后，因镜像在 `0xe000` 内置了 `ota_seq=1` 的 `boot_app0.bin`，设备会**直接启动进入 v2.2.0 主系统（`app0 @ 0x150000`）**，同时不可变不死救援固件已永久写入 `factory @ 0x10000`（详见 [第 8 节](#8-三槽真不死-boot-与免拆壳救援指南)）。
 > - Windows 串口名通常为 `COMx`，Linux 为 `/dev/ttyACM0` 或 `/dev/ttyUSB0`，macOS 为 `/dev/cu.usbmodem*` 或 `/dev/cu.usbserial*`。
 > - 若使用乐鑫官方 **Flash Download Tool**（Windows）：选择芯片 `ESP32-S3` → 勾选对应的 `*_factory.bin` → 偏移地址填 **`0x0`** → **不要勾选 `DoNotChgBin`** → 波特率选 `115200` 或 `460800` → 点击 `START`。
 
@@ -130,7 +136,7 @@ esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --before no_reset -b 11520
 根据仓库原理图与 PCB 文件实测：
 - 主板**没有**板载 USB 口，**没有** CH340/CP2102 转串口芯片，ESP32-S3 原生 USB 引脚（`IO19`/`IO20`）未引出；
 - 主板**没有** DTR/RTS 双三极管自动下载电路，`BOOT (IO0)` 与 `EN` 直接引出到 6 孔串口头；
-- 由于 v1 固件未实现 OTA，**从 v1 升级到 v2 至少必须有线串口烧录 1 次**（此后即可长期使用 Web OTA）。
+- 由于 v1 固件未实现 OTA，且旧版 2 分区 v2.0/v2.1.x 升级到 3 分区 v2.2.0 需一次性写入定制 Bootloader 与三槽分区表，**从 v1 / v2.0 / v2.1.x 升级到 v2.2.0 需有线串口烧录 `*_factory.bin`（`0x0`）1 次**——此后既可日常 Web OTA，又拥有永久驻留的不死 Boot 救援系统，**终生不再需要拆壳接串口**。
 
 ### 3.2 烧录接口位置与精确规格（注意 2.00mm 间距！）
 
@@ -235,9 +241,10 @@ Flipper Zero 原生支持 3.3V CMOS 电平的 `USB-UART Bridge`，可直接替�
 | **亮屏主页 (`ACTIVE`)** | `Left (SET)` **长按（≥1 秒）** | 进入 **Settings 设置菜单**（安全锁存状态下自动定位到 **`Unlatch Safety!`**） |
 | **设置菜单中** | `Right (>)` **单击** | 向下移动高亮选项（平滑弹性缓动） |
 | **设置菜单中** | `Right (>)` **双击** | **立即手动息屏**（快速进入 `SLEEP`） |
-| **设置菜单中** | `Left (SET)` **单击** | 确认 / 切换当前选中项（电源、**`Unlatch Safety` 解除安全锁存**、亮度、息屏超时、来电自启、**`WiFi STA` 开关**、AP 开关、**`Fan Speed` 风扇目标转速（0–100%，步进 10%）**、清故障、息屏、重启） |
+| **设置菜单中** | `Left (SET)` **单击** | 确认 / 切换当前选中项（电源、**`Unlatch Safety` 解除安全锁存**、亮度、息屏超时、来电自启、**`WiFi STA` 开关**、AP 开关、**`Fan Speed` 风扇目标转速（0–100%，步进 10%）**、清故障、息屏、重启、**`Boot Rescue` 进入不死救援模式（二次确认）**） |
 | **设置菜单中** | `Left (SET)` 或 `Right (>)` **长按（≥1 秒）** | 退出设置菜单并返回主页 |
-| **任意状态（救援恢复）** | **`Left + Right` 双键同时长按 5 秒** | **强制开启 SoftAP 救援热点**（`MYNOVA` / `MyNova123`，`10.0.10.1`），解决改错静态 IP 或 WiFi 失联问题 |
+| **主系统运行中（配网恢复）** | **`Left + Right` 双键同时长按 5 秒** | **强制开启主系统 SoftAP 热点**（`MYNOVA` / `MyNova123`，`10.0.10.1`），解决改错静态 IP 或 WiFi 失联问题 |
+| **断电 / 终极救砖（不死 Boot）** | **拔市电 → 按住 `Left (SET)` 不放再插市电持续 5 秒** | **Bootloader 硬件强进不死救援模式**（仅清 `otadata`、**完整保留 NVS WiFi 与电量**，拉起 `MYNOVA-Rescue` @ `192.168.4.1`；救援内长按右键 `>` 3 秒可退出回主系统，详见 [第 8 节](#8-三槽真不死-boot-与免拆壳救援指南)） |
 
 ### 4.2 OLED 四大监控页面
 
@@ -408,7 +415,7 @@ actions:
 
 ## 6. 弱 WiFi 环境最佳实践
 
-由于 MYNOVA-SmartPower 原版 PCB 天线下方铺铜且紧贴 Dell 服务器电源金属壳体，在远离路由器或隔墙环境中往往处于 `-75 ~ -88 dBm` 的弱信号区。v2.1.1 已在底层内置 `WiFi.setSleep(false)`（关闭 Modem-Sleep 抖动）、指数退避自动重连、**三层 Mesh 智能漫游与 BSSID 锁定**、`25.25 KB`（`25,860 B`）单文件 Gzipped Web UI、弱网分块断点续传 Web OTA、SSE 断线自动降级轮询与原生 ESP-IDF MQTT 客户端。配合以下配置可获得最佳稳定性：
+由于 MYNOVA-SmartPower 原版 PCB 天线下方铺铜且紧贴 Dell 服务器电源金属壳体，在远离路由器或隔墙环境中往往处于 `-75 ~ -88 dBm` 的弱信号区。v2.2.0 已在底层内置 `WiFi.setSleep(false)`（关闭 Modem-Sleep 抖动）、指数退避自动重连、**三层 Mesh 智能漫游与 BSSID 锁定**、`25.74 KB`（`26,361 B`）单文件 Gzipped Web UI、弱网分块断点续传 Web OTA、SSE 断线自动降级轮询、原生 ESP-IDF MQTT 客户端以及满功率 `20 dBm` 独立 `MYNOVA-Rescue` 不死救援热点。配合以下配置可获得最佳稳定性：
 
 ### 6.1 软件与网络推荐配置
 
@@ -484,3 +491,69 @@ MYNOVA-SmartPower **v2.1 / v2.1.1** 在 v2.0 稳定内核基础上，针对多�
 
 - **黑匣子事件日志（最近 32 条）**：通过 `GET /api/log` 展示最近 32 条关键事件（开机、关机、软件保护跳闸、解除锁存、PMBus 故障、Mesh 漫游、OTA、重启），包含事件类型徽章、精确触发来源（按键 / Web / HA / 定时 / 倒计时 / Arm 断电 / 软 OCP 等）、时间戳/运行时间与详情，并支持一键刷新与清空（`DELETE /api/log`）。每次发生 `SAFETY_TRIP` 或 `POWER_OFF` 时，最后一条关键记录会磨损均衡地写入 NVS，**即便设备断电重启也可追溯上次关机或跳闸原因**。
 - **配置 JSON 导出 / 导入**：点击 **导出配置 JSON**（`GET /api/config/export`）可一键下载包含全部参数与定时/条件任务的 `mynova-config.json`（**自动脱敏，不包含 WiFi/AP/MQTT/Web 明文密码**）；点击 **导入配置 JSON**（`POST /api/config/import`）可在换板或批量部署时一键恢复全部配置与任务，导入 JSON 中留空的密码字段将自动保留设备当前已存密码。
+
+---
+
+## 8. 三槽真·不死 Boot 与免拆壳救援指南
+
+MYNOVA-SmartPower 硬件没有板载 USB 芯片，每次拆壳接 `2.00mm` 串口都非常麻烦。**v2.2.0** 彻底引入 **三槽真·不死 Boot 架构（`factory` + `ota_0` + `ota_1`）**：由定制 2 级 Bootloader 与独立的纯 ESP-IDF 只读救援固件共同组成，即便主系统两个 OTA 槽全部刷坏、WiFi 配置异常或陷入无限重启，也无需拆壳即可通过外壳面板按键强进救援热点无线救活。
+
+### 8.1 8MB / 16MB 精确三槽分区表（`factory` + `ota_0` + `ota_1`）
+
+| 分区名 | Type / SubType | 8MB 起始偏移与大小 (`partitions/v2_8mb.csv`) | 16MB 起始偏移与大小 (`partitions/v2_16mb.csv`) | 职责与保护特性 |
+| --- | --- | --- | --- | --- |
+| `nvs` | `data / nvs` | `0x9000` / `20 KB (0x5000)` | `0x9000` / `20 KB (0x5000)` | 保存 WiFi、MQTT、定时任务、安全配置与累计电量（**进入救援模式不擦除**） |
+| `otadata` | `data / ota` | `0xe000` / `8 KB (0x2000)` | `0xe000` / `8 KB (0x2000)` | 记录主系统启动槽位（`ota_0` / `ota_1`）；清空后 Bootloader 直接启动 `factory` |
+| **`factory`** | **`app / factory`** | **`0x10000` / `1.25 MB (0x140000)`** | **`0x10000` / `1.25 MB (0x140000)`** | **只读不可变不死救援固件**（纯 ESP-IDF 精简内核 ~727 KB；主系统与救援 OTA 均硬禁止覆写） |
+| **`app0`** | **`app / ota_0`** | **`0x150000` / `3.31 MB (0x350000)`** | **`0x150000` / `7.31 MB (0x750000)`** | 主系统固件槽位 A（首次烧录默认直启槽） |
+| **`app1`** | **`app / ota_1`** | **`0x4A0000` / `3.31 MB (0x350000)`** | **`0x8A0000` / `7.31 MB (0x750000)`** | 主系统固件槽位 B（日常 Web OTA 交替升级与 15 秒回滚槽） |
+| `coredump` | `data / coredump` | `0x7F0000` / `64 KB (0x10000)` | `0xFF0000` / `64 KB (0x10000)` | 崩溃现场转储 |
+
+### 8.2 单文件一体化 `*_factory.bin` 打包机制与一次性升级说明
+
+v2.2.0 构建产出的 `mynova_v2_esp32s3_8mb_factory.bin` / `mynova_v2_esp32s3_16mb_factory.bin` 将以下 **5 段内容**打包为**唯一一个完整镜像**：
+
+```text
+0x000000  定制 2 级 Bootloader (DIO, 支持 GPIO4 5 秒按住强进, 仅清 otadata 保留 NVS)
+0x008000  三槽分区表 (partitions/v2_{8,16}mb.csv)
+0x00E000  boot_app0.bin (预置 ota_seq = 1 → 首次通电直接启动 app0 主系统)
+0x010000  不可变不死救援固件 (factory, 纯 ESP-IDF, ~727 KB)
+0x150000  MYNOVA v2.2.0 主系统固件 (app0 / ota_0)
+```
+
+- **刷完即进主系统**：将 `*_factory.bin` 烧录到 `0x0` 并复位后，因 `0xe000` 已预置 `ota_seq = 1`，设备会**直接启动 `app0 (0x150000)` 进入正常主系统**（不会停留在救援界面），同时定制 Bootloader 与 `factory` 救援系统已永久写入 Flash；
+- **⚠️ 旧版 2 分区 v2.0 / v2.1.x 升级必读**：Web OTA 仅能刷写 `ota_0`/`ota_1`，无法修改 Bootloader 与分区表。因此**从旧版 2 分区 v2.0 / v2.1.x 升级到 3 分区 v2.2.0 需要且仅需要执行 1 次有线串口烧录（`*_factory.bin` @ `0x0`）**；完成这一次有线刷机后，**此后终生不再需要拆壳接串口**！
+
+### 8.3 进入不死救援模式的 3 种方式
+
+无论主系统处于正常运行、配网失联还是彻底变砖状态，均有可靠路径进入 `factory` 救援模式：
+
+1. **方式 1 — 硬件终极强进（断电免拆壳，主固件完全损坏也 100% 有效）**：
+   - 拔掉 Dell 电源市电插头使主板彻底断电；
+   - **按住外壳面板左键 `SET`（`GPIO4`）不放**，重新插上市电并**持续按住 5 秒**，待 OLED 显示救援界面后松开；
+   - 定制 Bootloader 在加载任何主固件代码之前检测 `GPIO4` 低电平持续 5 秒，**仅擦除 `otadata`（`0xe000`）**后立即启动 `factory` 槽位——**完整保留 `nvs`（`0x9000`）中的 WiFi 账号密码、MQTT/HA 配置、定时任务与累计电量（`kWh`）**！
+2. **方式 2 — 软件主动进入（无需拔电）**：
+   - **Web 界面**：进入 **系统与 OTA → 设备维护 → 进入不死救援模式**（`POST /api/system/rescue`），弹窗确认后执行；
+   - **OLED 面板菜单**：长按左键 `SET`（或在 Page 0 长按右键 `>`）打开设置菜单 → 选中 **`Boot Rescue`** 并二次确认；
+   - 两种软件入口均会**先按顺序安全切断 12V 输出**（如果当前带载）并记录黑匣子日志，随后切换启动分区到 `factory` 并重启进入救援模式。
+3. **方式 3 — 自动兜底（双 OTA 槽全毁自动回退）**：
+   - 当 `app0 (ota_0)` 与 `app1 (ota_1)` 两个槽位均为空、镜像校验失败或因启动崩溃被回滚标记为无效时，Bootloader 会**自动回退启动 `factory` 不死救援固件**，杜绝永久变砖。
+
+### 8.4 `MYNOVA-Rescue` 救援界面功能与安全保证
+
+进入救援模式后，设备会立即点亮 OLED 显示救援状态，并拉起独立 WPA2 SoftAP 热点（纯 RAM 配置、不依赖 NVS，即便 NVS 损坏也能正常启动）：
+
+- **热点名称（SSID）**：`MYNOVA-Rescue`
+- **连接密码**：`MyNova123`（20 dBm 全功率无休眠）
+- **管理地址**：`http://192.168.4.1`（内置 Captive Portal DNS 自动劫持弹窗，中英文双语内嵌网页）
+
+在救援模式中提供以下核心能力与安全保证：
+
+1. **12V 硬件级锁死关断（Safety First）**：救援固件在 `app_main()` 第一行即将 `GPIO6 (PS_ON_L)` 与 `GPIO7 (PS_KILL_L)` 强制配置为 `OUTPUT LOW`（带下拉并在主循环中持续复写），确保整个救援与刷机过程中 **Dell 12V 主输出绝对保持关闭**，杜绝误上电风险。
+2. **弱网断点续传刷入 `ota_0` / `ota_1`**：
+   - 选择对应 Flash 容量的 **`*_ota.bin`**（硬拒绝覆写 `factory` 槽，并严格校验 `0xE9`、应用魔数 `0xABCD5432`、芯片型号与 Flash 容量匹配，误选 `*_factory.bin` 会被立即拦截）；
+   - 可指定刷入 `自动（优先 app0）`、`app0 (ota_0)` 或 `app1 (ota_1)`；
+   - 采用 `16 KB` 分块 + 纯 JS IEEE CRC32（单块最多 8 次重试与 `409` 偏移同步，支持暂停 / 继续 / 中止 / 跨刷新续传），写入完毕后全片回读 Flash 执行 **SHA-256** 校验，通过后自动切换启动槽位并重启进入新主固件。
+3. **一键切换回主系统**：页面顶部实时展示 `app0 (ota_0)` 与 `app1 (ota_1)` 的可用状态、固件版本、工程名与大小，点击任意有效槽位下方的 **从此槽位启动** 即可立即切回主系统。
+4. **清空损坏 NVS（排障专用）**：若因极端异常导致 NVS 数据损坏引发主系统反复崩溃重启，可在「维护与排障」卡片点击 **清空 NVS 配置**（双重确认，提交 `CLEAR_NVS`）重置 NVS 后重启。*注意：仅在排查 NVS 损坏时使用；正常进入救援与重刷固件均不会清除 NVS。*
+5. **免手机物理退出与 OLED 防烧屏**：若仅误触进入救援模式，直接在面板上**长按右键 `>` 持续 3 秒**即可自动扫描并重启进入 `ota_0`/`ota_1` 中最新的有效主固件；救援模式 OLED 同样内置 **60 秒自动变暗、5 分钟 `0xAE` 硬件息屏**防烧屏保护（按任意键或访问网页自动唤醒）。

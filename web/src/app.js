@@ -129,9 +129,9 @@
     const d = M.floor(s / 86400);
     return (d ? `${d}d ` : '') + `${p2(M.floor((s % 86400) / 3600))}:${p2(M.floor((s % 3600) / 60))}:${p2(s % 60)}`;
   };
-  function toast(msg, err = 0) {
+  function toast(msg, err = 0, ms = 0) {
     txt('toast', msg); cls('toast', 'toast' + (err ? ' err' : ''));
-    clearTimeout(S.tt); S.tt = setTimeout(() => hide('toast', 1), err ? 4200 : 2400);
+    clearTimeout(S.tt); S.tt = setTimeout(() => hide('toast', 1), ms || (err ? 4200 : 2400));
   }
   const run = (fn) => Promise.resolve().then(fn).catch((e) => toast(e.message, 1));
   function ask(title, body, okText, danger = 0, match = '') {
@@ -210,6 +210,7 @@
     if (y.ip) txt('i-wi', `${y.ip}${fin(y.rssi) && +y.rssi < 0 ? ` (${y.rssi} dBm)` : ''}`);
     if (fin(y.uptime)) txt('i-up', fmtDur(y.uptime));
     if (y.resetReason) txt('i-rr', y.resetReason);
+    if ('hasRescue' in y) { const hr = !!y.hasRescue; hide('btn-rescue', !hr); $('btn-rescue').disabled = !hr; }
   }
   function renderClock(sync, s) {
     const t = str(s).trim(), ok = !!sync && !!t, v = ok ? t : L('未同步', 'Unsynced');
@@ -746,6 +747,14 @@
       const body = pwrOn ? L('将先安全切断 12V 输出再重启。', 'Safely cuts 12V before reboot.') : L('控制器将重启。', 'Restart now.');
       if (!await ask(L('重启设备？', 'Reboot?'), body, L('重启', 'Reboot'), pwrOn ? 1 : 0)) return;
       await post('/api/reboot'); toast(L('重启中...', 'Rebooting...'));
+    });
+    $('btn-rescue').onclick = () => run(async () => {
+      const pwrOn = !!(S.tel && S.tel.powerOn), rUrl = 'http:' + '//192.168.4.1';
+      const body = L(`${pwrOn ? '警告：当前带载，' : '如果当前带载，'}12V 输出将被安全关闭。\n设备将重启进入不死救援热点 MYNOVA-Rescue（密码 MyNova123，地址 ${rUrl}），用于刷写主固件或切换 ota_0/ota_1 槽位。`,
+        `${pwrOn ? 'Warning: 12V is ON and ' : '12V output '}will be safely shut off${pwrOn ? '' : ' if active'}.\nDevice will reboot into MYNOVA-Rescue (pass MyNova123, ${rUrl}) to flash firmware or switch ota_0/ota_1 slots.`);
+      if (!await ask(L('进入不死救援模式？', 'Enter Boot Rescue?'), body, L('进入救援', 'Boot Rescue'), 1)) return;
+      await post('/api/system/rescue');
+      toast(L(`正在进入救援模式，请连接 MYNOVA-Rescue 访问 ${rUrl}`, `Entering Rescue: join MYNOVA-Rescue & open ${rUrl}`), 0, 10000);
     });
     $('btn-freset').onclick = () => run(async () => {
       if (!await ask(L('恢复出厂？', 'Factory Reset?'), L('清空全部配置与电量。', 'Erase all settings.'), L('继续', 'Continue'), 1)) return;
