@@ -1,5 +1,6 @@
 #include "rescue_dns.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/time.h>
@@ -46,22 +47,29 @@ static size_t build_dns_response(const uint8_t *req, size_t req_len, uint8_t *re
     if (pos + 4 > req_len) {
         return 0;
     }
+    const uint16_t qtype = (uint16_t)(((uint16_t)req[pos] << 8) | req[pos + 1]);
+    const bool want_a = (qtype == 1U || qtype == 255U); /* Type A or ANY */
     const size_t q_end = pos + 4;
-    if (q_end + 16 > resp_cap) {
+    const size_t need = want_a ? (q_end + 16U) : q_end;
+    if (need > resp_cap) {
         return 0;
     }
 
     /* Copy header + first question verbatim */
     memcpy(resp, req, q_end);
 
-    /* Flags: QR=1, AA=1, RD copied, RA=1, RCODE=0 */
+    /* Flags: QR=1, AA=1, RD copied, RA=1, RCODE=0 (NOERROR) */
     resp[2] = (uint8_t)(0x84U | (req[2] & 0x01U));
     resp[3] = 0x80U;
-    /* QDCOUNT=1, ANCOUNT=1, NSCOUNT=0, ARCOUNT=0 */
+    /* QDCOUNT=1, ANCOUNT=1 (for A/ANY) or 0 (for AAAA/HTTPS/other), NSCOUNT=0, ARCOUNT=0 */
     resp[4] = 0x00; resp[5] = 0x01;
-    resp[6] = 0x00; resp[7] = 0x01;
+    resp[6] = 0x00; resp[7] = want_a ? 0x01U : 0x00U;
     resp[8] = 0x00; resp[9] = 0x00;
     resp[10] = 0x00; resp[11] = 0x00;
+
+    if (!want_a) {
+        return q_end;
+    }
 
     /* Answer RR: pointer to offset 12 (0xC00C), Type A, Class IN, TTL 60s, 192.168.4.1 */
     static const uint8_t answer[16] = {

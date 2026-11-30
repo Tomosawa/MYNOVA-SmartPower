@@ -124,7 +124,7 @@ let out="";for(let i=0;i<8;i++)out+=h[i].toString(16).padStart(8,"0");return out
 }
 let lg=(()=>{try{const s=localStorage.getItem("mn_rl");if(s==="zh"||s==="en")return s;}catch(_){}return(navigator.language||"zh").toLowerCase().startsWith("zh")?"zh":"en";})();
 const $=(i)=>document.getElementById(i),T=()=>L[lg],fb=(n)=>n>=1048576?(n/1048576).toFixed(2)+" MB":(n/1024).toFixed(1)+" KB",slp=(m)=>new Promise((r)=>setTimeout(r,m));
-let info=null,busy=false,paused=false,aborted=false,cFile=null,cSha="";
+let info=null,busy=false,paused=false,aborted=false,curAc=null,cFile=null,cSha="";
 function msg(i,s,c){const e=$(i);e.textContent=s;e.className="mg "+(c||"mm");}
 function setLang(){
 const t=T();document.documentElement.lang=lg==="zh"?"zh-CN":"en";
@@ -133,14 +133,15 @@ document.querySelectorAll("[data-i]").forEach((e)=>{const k=e.getAttribute("data
 $("pa").textContent=paused?t.rs:t.ps0;
 if(info)drawInfo(info);
 }
-async function fj(u,o,ms=10000){
+async function fj(u,o,ms=10000,tr=false){
 const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),ms);
+if(tr)curAc=ac;
 try{
 const r=await fetch(u,Object.assign({cache:"no-store",signal:ac.signal},o||{}));
 const tx=await r.text();let j={};try{j=tx?JSON.parse(tx):{};}catch(_){}
 if(!r.ok){const e=new Error(j.error||("HTTP "+r.status));e.st=r.status;e.d=j;throw e;}
 return j;
-}finally{clearTimeout(tm);}
+}finally{clearTimeout(tm);if(tr&&curAc===ac)curAc=null;}
 }
 function drawInfo(d){
 info=d;const t=T();$("vt").textContent=d.rescueVersion||"Rescue";$("sy").textContent=t.sy(d);
@@ -172,6 +173,7 @@ catch(e){msg("mm",t.ep+e.message,"me");}
 async function hashFile(f){
 const h=createSha256();
 for(let o=0;o<f.size;o+=65536){
+if(aborted)return "";
 h.update(new Uint8Array(await f.slice(o,Math.min(o+65536,f.size)).arrayBuffer()));
 if((o&0x3FFFF)===0)await slp(0);
 }
@@ -188,50 +190,69 @@ busy=v;$("go").disabled=v;$("ff").disabled=v;$("ss").disabled=v;$("pa").disabled
 if(info)drawInfo(info);
 }
 async function flash(){
+if(busy)return;
 const t=T(),f=$("ff").files&&$("ff").files[0];
 if(!f){msg("om",t.pf,"mw");return;}
-paused=false;aborted=false;$("pa").textContent=t.ps0;setBusy(true);
+paused=false;aborted=false;curAc=null;$("pa").textContent=t.ps0;setBusy(true);
 try{
 await precheck(f);
+if(aborted)return;
 let sha=cSha;
-if(cFile!==f||!sha){msg("om",t.hs,"mm");sha=await hashFile(f);cFile=f;cSha=sha;}
+if(cFile!==f||!sha){msg("om",t.hs,"mm");sha=await hashFile(f);if(aborted)return;cFile=f;cSha=sha;}
+if(aborted)return;
 $("fi").textContent=`${f.name} · ${fb(f.size)} · SHA256 ${sha.slice(0,16)}...`;
 msg("om",t.bg,"mm");
-const bg=await fj("/api/ota/begin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({size:f.size,sha256:sha,chunkSize:16384,slot:$("ss").value})},10000);
+const bg=await fj("/api/ota/begin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({size:f.size,sha256:sha,chunkSize:16384,slot:$("ss").value})},10000,true);
+if(aborted)return;
 let off=bg.received||0,cs=bg.chunkSize||16384,ret=0,t0=Date.now(),so=off;
 if(bg.resumed&&off>0)msg("om",t.rm(off,f.size),"mo");
 while(off<f.size){
 if(aborted)return;
 while(paused){await slp(150);if(aborted)return;}
-const end=Math.min(off+cs,f.size),ch=new Uint8Array(await f.slice(off,end).arrayBuffer()),crc=crc32Bytes(ch);
+const end=Math.min(off+cs,f.size),ch=new Uint8Array(await f.slice(off,end).arrayBuffer());
+if(aborted)return;
+const crc=crc32Bytes(ch);
 let ok=false;
 for(let a=1;a<=8;a++){
 if(aborted)return;
 try{
-const r=await fj(`/api/ota/chunk?offset=${off}&crc32=${crc}`,{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:ch},12000);
+const r=await fj(`/api/ota/chunk?offset=${off}&crc32=${crc}`,{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:ch},12000,true);
+if(aborted)return;
 off=(typeof r.received==="number")?r.received:end;ok=true;break;
 }catch(e){
+if(aborted)return;
 if(e.st===409&&e.d&&typeof e.d.expected==="number"){off=e.d.expected;ok=true;break;}
 if(e.st===400&&e.message&&!e.message.toLowerCase().includes("crc"))throw e;
-ret++;if(a===8)throw e;await slp(Math.min(300*a,2400));
+ret++;if(a===8)throw e;
+for(let w=Math.min(300*a,2400);w>0&&!aborted;w-=100)await slp(Math.min(100,w));
 }
 }
+if(aborted)return;
 if(!ok)throw new Error("Chunk transfer failed");
 const pc=Math.min(100,Math.round((off*100)/f.size)),dt=Math.max(0.2,(Date.now()-t0)/1000),kb=((off-so)/1024/dt).toFixed(1);
 $("pf").style.width=pc+"%";$("pp").textContent=pc+"%";$("ps").textContent=`${fb(off)} / ${fb(f.size)}`;
 msg("om",t.up(pc,kb,ret),"mm");
 }
+if(aborted)return;
 msg("om",t.vf,"mw");
-await fj("/api/ota/finish",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"},30000);
+await fj("/api/ota/finish",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"},30000,true);
+if(aborted)return;
 $("pf").style.width="100%";$("pp").textContent="100%";msg("om",t.dn,"mo");
-}catch(e){if(!aborted)msg("om",T().ep+e.message,"me");}finally{setBusy(false);}
+}catch(e){if(!aborted)msg("om",T().ep+e.message,"me");}finally{
+curAc=null;
+if(aborted){
+try{await fj("/api/ota/abort",{method:"POST",body:"{}"},5000);}catch(_){}
+$("pf").style.width="0%";$("pp").textContent="0%";$("ps").textContent="";msg("om",T().ac,"mw");
+}
+aborted=false;paused=false;$("pa").textContent=T().ps0;setBusy(false);
+}
 }
 $("lb").onclick=()=>{lg=lg==="zh"?"en":"zh";try{localStorage.setItem("mn_rl",lg);}catch(_){}setLang();};
 $("rb").onclick=load;
 $("ff").onchange=()=>{cFile=null;cSha="";const f=$("ff").files&&$("ff").files[0];$("fi").textContent=f?`${f.name} · ${fb(f.size)}`:"";};
 $("go").onclick=flash;
-$("pa").onclick=()=>{paused=!paused;$("pa").textContent=paused?T().rs:T().ps0;if(paused)msg("om",T().pd,"mw");};
-$("ab").onclick=async()=>{aborted=true;paused=false;try{await fj("/api/ota/abort",{method:"POST",body:"{}"},5000);}catch(_){}$("pf").style.width="0%";$("pp").textContent="0%";msg("om",T().ac,"mw");setBusy(false);};
+$("pa").onclick=()=>{if(!busy||aborted)return;paused=!paused;$("pa").textContent=paused?T().rs:T().ps0;if(paused)msg("om",T().pd,"mw");};
+$("ab").onclick=()=>{aborted=true;paused=false;$("ab").disabled=true;$("pa").disabled=true;if(curAc)curAc.abort();};
 $("bt").onclick=async()=>{if(!confirm(T().rc))return;try{await fj("/api/reboot",{method:"POST",body:"{}"},5000);msg("mm",T().ri,"mo");}catch(e){msg("mm",T().ep+e.message,"me");}};
 $("nv").onclick=async()=>{const t=T();if(!confirm(t.n1)||!confirm(t.n2))return;try{await fj("/api/nvs/clear",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirm:"CLEAR_NVS"})},10000);msg("mm",t.nd,"mo");}catch(e){msg("mm",T().ep+e.message,"me");}};
 setLang();load();

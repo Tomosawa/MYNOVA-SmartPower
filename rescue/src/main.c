@@ -4,6 +4,7 @@
 #include "rescue_oled.h"
 #include "rescue_ota.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,11 +24,11 @@
 
 static const char *TAG = "mynova_rescue";
 
-static volatile int64_t s_reboot_at_us = 0;
+static _Atomic bool s_reboot_req = false;
 
 static void schedule_delayed_reboot(void)
 {
-    s_reboot_at_us = esp_timer_get_time() + ((int64_t)RESCUE_REBOOT_DELAY_MS * 1000LL);
+    atomic_store(&s_reboot_req, true);
 }
 
 static void init_psu_safety_lock_off(void)
@@ -137,6 +138,8 @@ void app_main(void)
     bool r_armed = !prev_r; /* require release once if held during power-on */
     bool r_triggered = false;
     int64_t r_press_us = 0;
+    bool reboot_pending = false;
+    int64_t reboot_deadline_us = 0;
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -146,7 +149,11 @@ void app_main(void)
         gpio_set_level(RESCUE_PIN_SW_PSKILL, 0);
 
         const int64_t now_us = esp_timer_get_time();
-        if (s_reboot_at_us > 0 && now_us >= s_reboot_at_us) {
+        if (!reboot_pending && atomic_load(&s_reboot_req)) {
+            reboot_pending = true;
+            reboot_deadline_us = now_us + ((int64_t)RESCUE_REBOOT_DELAY_MS * 1000LL);
+        }
+        if (reboot_pending && now_us >= reboot_deadline_us) {
             ESP_LOGI(TAG, "Executing scheduled reboot...");
             esp_restart();
         }
