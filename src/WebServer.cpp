@@ -6,7 +6,6 @@
 #include <Update.h>
 #include <WiFi.h>
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <climits>
@@ -1237,10 +1236,10 @@ struct WebServer::Impl {
     AuthConfig       auth;
     bool             started = false;
 
-    // Safe SSE client tracking (avoids ESPAsyncWebServer 3.12.1 AsyncEventSource::close() UAF)
+    // Safe SSE client tracking (avoids ESPAsyncWebServer 3.12.1 AsyncEventSource::close() UAF).
+    // Strictly mutated/closed on async_tcp (Core 0) so AsyncEventSourceClient::close() is never
+    // invoked cross-core from loopTask (Core 1).
     std::vector<AsyncEventSourceClient*> sseClients;
-    std::atomic<uint32_t>                sseAuthGeneration{0};
-    std::atomic<bool>                    sseClosePending{false};
 
     // Deferred system action (allows HTTP 200 response to flush cleanly before restart)
     PendingAction    pendingAction     = PendingAction::NONE;
@@ -1296,6 +1295,8 @@ struct WebServer::Impl {
     }
 
     void safeCloseSseClients() {
+        // Must ONLY be called from async_tcp (Core 0) handlers so close() is strictly serialized
+        // with AsyncEventSourceClient ctor, _poll, _sent, _fin, _error, and _onTimeout.
         // Never call ESPAsyncWebServer 3.12.1 AsyncEventSource::close(), which UAF-crashes
         // by erasing from std::list inside a range-for loop during synchronous onDisconnect.
         LockGuard lock(sseMutex);
@@ -1311,6 +1312,25 @@ struct WebServer::Impl {
                     sseClients.erase(it);
                 }
             }
+        }
+    }
+
+    // Must ONLY be called from async_tcp (Core 0) HTTP handlers (handlePostConfig /
+    // handlePostConfigImport). Updates auth under mutex and revokes existing SSE streams
+    // right on Core 0 whenever auth changed and is enabled.
+    void applyAuthOnCore0(const AuthConfig& newAuth) {
+        bool shouldCloseSse = false;
+        {
+            LockGuard lock(mutex);
+            const bool changed = (auth != newAuth);
+            if (changed && newAuth.enabled) {
+                // Revoke existing SSE streams whenever auth is enabled or credentials change
+                shouldCloseSse = true;
+            }
+            auth = newAuth;
+        }
+        if (shouldCloseSse && started) {
+            safeCloseSseClients();
         }
     }
 
@@ -1396,7 +1416,7 @@ struct WebServer::Impl {
             armRemain = deps.scheduler->getArmCutoffRemainingSec();
         }
         if (deps.configStore) {
-            price = deps.configStore->getConfig().electricityPrice;
+            price = deps.configStore->getElectricityPrice();
         }
 
         JsonDocument doc;
@@ -1451,15 +1471,22 @@ struct WebServer::Impl {
         }
 
         // Atomically mutate and persist config under ConfigStore mutex (prevents cross-core RMW lost updates)
+        AuthConfig committedAuth;
         const JsonObjectConst rootObj = doc.as<JsonObjectConst>();
-        const bool saved = deps.configStore->updateConfig([&rootObj](AppConfig& cfg) {
+        const bool saved = deps.configStore->updateConfig([&rootObj, &committedAuth](AppConfig& cfg) {
             applyConfigJsonToAppConfig(rootObj, cfg, false);
+            committedAuth = cfg.auth;
         });
 
         if (!saved) {
             sendError(req, 500, "Failed to save config");
             return;
         }
+
+        if (committedAuth.user[0] == '\0') {
+            copyStr(committedAuth.user, sizeof(committedAuth.user), "admin");
+        }
+        applyAuthOnCore0(committedAuth);
 
         if (deps.postEvent) {
             AppEvent ev;
@@ -1694,14 +1721,20 @@ struct WebServer::Impl {
         bool configCommitted = false;
         if (hasConfig) {
             // Preserve existing stored passwords whenever import omits or leaves them empty
-            const bool saved = deps.configStore->updateConfig([&cfgObj](AppConfig& cfg) {
+            AuthConfig committedAuth;
+            const bool saved = deps.configStore->updateConfig([&cfgObj, &committedAuth](AppConfig& cfg) {
                 applyConfigJsonToAppConfig(cfgObj, cfg, true);
+                committedAuth = cfg.auth;
             });
             if (!saved) {
                 sendError(req, 500, "Failed to save imported config");
                 return;
             }
+            if (committedAuth.user[0] == '\0') {
+                copyStr(committedAuth.user, sizeof(committedAuth.user), "admin");
+            }
             configCommitted = true;
+            applyAuthOnCore0(committedAuth);
         }
 
         auto emitConfigChanged = [this]() {
@@ -2876,7 +2909,6 @@ bool WebServer::begin(const WebServerDeps& deps) {
     // Send immediate telemetry snapshot upon SSE connect
     _impl->events.onConnect([this](AsyncEventSourceClient* client) {
         if (!client) return;
-        const uint32_t gen = _impl->sseAuthGeneration.load(std::memory_order_acquire);
         String snap = _impl->buildLiveTelemetryString();
         client->send(snap.c_str(), "telemetry", millis(), 3000);
         {
@@ -2884,9 +2916,6 @@ bool WebServer::begin(const WebServerDeps& deps) {
             if (client->connected() &&
                 std::find(_impl->sseClients.begin(), _impl->sseClients.end(), client) == _impl->sseClients.end()) {
                 _impl->sseClients.push_back(client);
-            }
-            if (_impl->sseAuthGeneration.load(std::memory_order_acquire) != gen) {
-                _impl->sseClosePending.store(true, std::memory_order_release);
             }
         }
     });
@@ -3261,20 +3290,11 @@ bool WebServer::begin(const WebServerDeps& deps) {
 }
 
 void WebServer::applyAuthConfig(const AuthConfig& auth) {
-    bool shouldCloseSse = false;
-    {
-        LockGuard lock(_impl->mutex);
-        const bool changed = (_impl->auth != auth);
-        if (changed && auth.enabled) {
-            // Revoke existing SSE streams whenever auth is enabled or credentials change
-            shouldCloseSse = true;
-        }
-        _impl->auth = auth;
-    }
-    if (shouldCloseSse && _impl->started) {
-        _impl->sseAuthGeneration.fetch_add(1, std::memory_order_acq_rel);
-        _impl->safeCloseSseClients();
-    }
+    // Called from loopTask (Core 1): ONLY update the cached auth config under mutex.
+    // NEVER call AsyncEventSourceClient::close() from Core 1 (AsyncTCP runs on Core 0;
+    // SSE stream revocation runs on Core 0 in handlePostConfig / handlePostConfigImport).
+    LockGuard lock(_impl->mutex);
+    _impl->auth = auth;
 }
 
 void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
@@ -3302,7 +3322,7 @@ void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
 
     float price = 0.60f;
     if (_impl->deps.configStore) {
-        price = _impl->deps.configStore->getConfig().electricityPrice;
+        price = _impl->deps.configStore->getElectricityPrice();
     }
 
     JsonDocument doc;
@@ -3323,10 +3343,6 @@ void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
 
 void WebServer::loop() {
     if (!_impl->started) return;
-
-    if (_impl->sseClosePending.exchange(false, std::memory_order_acq_rel)) {
-        _impl->safeCloseSseClients();
-    }
 
     PendingAction actionToRun = PendingAction::NONE;
     bool          otaExpired  = false;
@@ -3351,47 +3367,44 @@ void WebServer::loop() {
     }
 
     if (actionToRun != PendingAction::NONE) {
-        // Safe sequenced 12V shutdown (PS_ON_L -> 20ms -> PS_KILL_L) before any delayed
-        // Web Reboot, OTA Reboot, or Factory Reset so ESP.restart() never hard-drops a live 12V bus.
-        if (_impl->deps.pmbus) {
-            const PsuTelemetry t = _impl->deps.pmbus->getTelemetry();
-            const bool wasOn     = t.powerOn;
-            _impl->deps.pmbus->powerOff();
-            if (wasOn && _impl->deps.eventLog) {
-                int64_t epochSec = 0;
-                if (_impl->deps.netManager && _impl->deps.netManager->isTimeSynced()) {
-                    time_t nowSec = 0;
-                    time(&nowSec);
-                    epochSec = static_cast<int64_t>(nowSec);
-                }
-                const char* srcStr = (actionToRun == PendingAction::OTA_REBOOT) ? "OTA" : "Web";
-                const char* detail = (actionToRun == PendingAction::OTA_REBOOT)
-                                         ? "Safe power-off before OTA reboot"
-                                         : (actionToRun == PendingAction::FACTORY_RESET
-                                                ? "Safe power-off before factory reset"
-                                                : "Safe power-off before Web reboot");
-                _impl->deps.eventLog->record(EventType::POWER_OFF, srcStr, detail, epochSec);
-            }
-        }
-
-        if (actionToRun == PendingAction::REBOOT || actionToRun == PendingAction::OTA_REBOOT) {
-            if (_impl->deps.postEvent) {
-                AppEvent ev;
-                ev.type   = AppEventType::REBOOT;
-                ev.source = (actionToRun == PendingAction::OTA_REBOOT) ? EventSource::OTA : EventSource::WEB;
-                _impl->deps.postEvent(ev);
-            } else {
-                ESP.restart();
-            }
-        } else if (actionToRun == PendingAction::FACTORY_RESET) {
-            if (_impl->deps.postEvent) {
-                AppEvent ev;
+        if (_impl->deps.postEvent) {
+            // main.cpp REBOOT / FACTORY_RESET handlers already perform sequenced
+            // gPmbus.powerOff() and record a single POWER_OFF entry before ESP.restart().
+            AppEvent ev;
+            if (actionToRun == PendingAction::FACTORY_RESET) {
                 ev.type   = AppEventType::FACTORY_RESET;
                 ev.source = EventSource::WEB;
-                _impl->deps.postEvent(ev);
             } else {
-                ESP.restart();
+                ev.type   = AppEventType::REBOOT;
+                ev.source = (actionToRun == PendingAction::OTA_REBOOT) ? EventSource::OTA : EventSource::WEB;
             }
+            _impl->deps.postEvent(ev);
+        } else {
+            // Fallback when postEvent is unwired: perform safe sequenced 12V shutdown
+            // (PS_ON_L -> 20ms -> PS_KILL_L) + Black-Box log before direct ESP.restart().
+            if (_impl->deps.pmbus) {
+                const PsuTelemetry t = _impl->deps.pmbus->getTelemetry();
+                const bool wasOn     = t.powerOn || _impl->deps.pmbus->isCommandedOn();
+                _impl->deps.pmbus->powerOff();
+                if (wasOn && _impl->deps.eventLog) {
+                    int64_t epochSec = 0;
+                    if (_impl->deps.netManager && _impl->deps.netManager->isTimeSynced()) {
+                        time_t nowSec = 0;
+                        time(&nowSec);
+                        if (nowSec > 1672531200) {
+                            epochSec = static_cast<int64_t>(nowSec);
+                        }
+                    }
+                    const char* srcStr = (actionToRun == PendingAction::OTA_REBOOT) ? "OTA" : "Web";
+                    const char* detail = (actionToRun == PendingAction::OTA_REBOOT)
+                                             ? "Safe power-off before OTA reboot"
+                                             : (actionToRun == PendingAction::FACTORY_RESET
+                                                    ? "Safe power-off before factory reset"
+                                                    : "Safe power-off before Web reboot");
+                    _impl->deps.eventLog->record(EventType::POWER_OFF, srcStr, detail, epochSec);
+                }
+            }
+            ESP.restart();
         }
     }
 }
