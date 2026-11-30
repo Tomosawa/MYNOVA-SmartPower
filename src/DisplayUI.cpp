@@ -85,6 +85,7 @@ private:
 };
 
 inline float clampf(float v, float lo, float hi) {
+    if (!std::isfinite(v)) return lo;
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
@@ -98,6 +99,12 @@ inline int16_t clampi16(int16_t v, int16_t lo, int16_t hi) {
 
 // Frame-rate-independent exponential smoothing (Astra/WouoUI feel)
 inline bool easeTo(float& cur, float target, float speed, float dt, float eps = 0.05f) {
+    if (!std::isfinite(target)) return false;
+    if (!std::isfinite(cur)) {
+        cur = target;
+        return true;
+    }
+    if (!std::isfinite(dt) || dt <= 0.0f) return false;
     const float diff = target - cur;
     if (std::fabs(diff) <= eps) {
         if (cur != target) {
@@ -108,7 +115,7 @@ inline bool easeTo(float& cur, float target, float speed, float dt, float eps = 
     }
     const float alpha = 1.0f - std::exp(-speed * dt);
     cur += diff * alpha;
-    if (std::fabs(target - cur) <= eps) {
+    if (!std::isfinite(cur) || std::fabs(target - cur) <= eps) {
         cur = target;
     }
     return true;
@@ -261,6 +268,7 @@ struct DisplayUI::Impl {
     float    curContrast      = 140.0f;
     uint8_t  hwContrast       = 140;
     bool     dirty            = true;
+    bool     urgentRedraw     = false;
 
     // Smooth animation state (Astra / WouoUI)
     float   pagePos           = 0.0f;  // Smooth horizontal page position
@@ -298,6 +306,7 @@ struct DisplayUI::Impl {
     bool     lastPowerOn      = false;
     uint16_t lastFaultMask    = 0;
     uint16_t lastRatedPowerW  = 0;
+    uint8_t  lastAppliedFanPct = 0;
     uint32_t lastCountdown    = 0;
     ArmState lastArmState     = ArmState::OFF;
     uint32_t lastArmRemain    = 0;
@@ -386,6 +395,7 @@ struct DisplayUI::Impl {
         status.state           = DisplayState::ACTIVE;
         status.screenOn        = true;
         dirty                  = true;
+        urgentRedraw           = true;
 
         if (!initialized) {
             return;
@@ -401,6 +411,18 @@ struct DisplayUI::Impl {
             const bool wantUltra = nightActive || (status.brightness <= 5);
             applyUltraDimLocked(wantUltra, false);
         }
+    }
+
+    void openMenuLocked(const PsuTelemetry& telem) {
+        powerConfirmUntilMs  = 0;
+        rebootConfirmUntilMs = 0;
+        if (safetyLatched || telem.safetyLatched) {
+            menuIdx    = MENU_UNLATCH_SAFETY;
+            menuTopIdx = 0;
+        }
+        menuOpen     = true;
+        dirty        = true;
+        urgentRedraw = true;
     }
 
     void showToastLocked(const char* msg, uint16_t durationMs, uint32_t nowMs) {
@@ -760,7 +782,7 @@ struct DisplayUI::Impl {
                 const int16_t rw = static_cast<int16_t>(u8g2.getStrWidth(reasonBuf));
                 u8g2.drawStr(baseX + (DISP_W - rw) / 2, 41 + oy, reasonBuf);
 
-                const char* hint = "Hold SET: Unlatch";
+                const char* hint = "Hold SET->Unlatch";
                 const int16_t hw = static_cast<int16_t>(u8g2.getStrWidth(hint));
                 u8g2.drawStr(baseX + (DISP_W - hw) / 2, 59 + oy, hint);
                 return;
@@ -1033,7 +1055,8 @@ struct DisplayUI::Impl {
         char tRow1[32];
         char tRow2[32];
         std::snprintf(tRow1, sizeof(tRow1), "T1:%2.0fC T2:%2.0fC", telem.temp[0], telem.temp[1]);
-        const float dispFanPct = (telem.fanPct > 0.5f) ? telem.fanPct : static_cast<float>(telem.appliedFanPct);
+        const float dispFanPct = (telem.appliedFanPct > 0) ? static_cast<float>(telem.appliedFanPct)
+                                                           : ((telem.fanPct > 0.5f) ? telem.fanPct : 0.0f);
         if (dispFanPct > 0.5f) {
             std::snprintf(tRow2, sizeof(tRow2), "T3:%2.0fC  F:%.0f%%", telem.temp[2], dispFanPct);
         } else {
@@ -1181,10 +1204,12 @@ struct DisplayUI::Impl {
                 copyStr(out, outSize, safetyLatched ? "Unlatch Safety!" : "Unlatch Safety");
                 break;
             case MENU_FAN_SPEED:
-                if (fanTargetPct == 0) {
-                    copyStr(out, outSize, "Fan Speed: Auto");
-                } else {
+                if (fanTargetPct > 0) {
                     std::snprintf(out, outSize, "Fan Speed: %u%%", static_cast<unsigned>(fanTargetPct));
+                } else if (telem.appliedFanPct > 0) {
+                    std::snprintf(out, outSize, "Fan Curve: %u%%", static_cast<unsigned>(telem.appliedFanPct));
+                } else {
+                    copyStr(out, outSize, "Fan Speed: Auto");
                 }
                 break;
             case MENU_BRIGHTNESS:
@@ -1294,8 +1319,28 @@ struct DisplayUI::Impl {
         if (toastY >= 64.5f || toastMsg[0] == '\0') return;
 
         u8g2.setFont(u8g2_font_5x7_tf);
-        const int16_t tw   = static_cast<int16_t>(u8g2.getStrWidth(toastMsg));
-        const int16_t boxW = clampi16(static_cast<int16_t>(tw + 12), 40, 122);
+        constexpr int16_t MAX_BOX_W  = 124;
+        constexpr int16_t MAX_TEXT_W = MAX_BOX_W - 10;
+        char dispMsg[sizeof(toastMsg)];
+        copyStr(dispMsg, sizeof(dispMsg), toastMsg);
+        size_t mLen      = std::strlen(dispMsg);
+        bool   truncated = false;
+        while (mLen > 3 && static_cast<int16_t>(u8g2.getStrWidth(dispMsg)) > MAX_TEXT_W) {
+            dispMsg[--mLen] = '\0';
+            truncated       = true;
+        }
+        if (truncated && mLen >= 2) {
+            dispMsg[mLen - 2] = '.';
+            dispMsg[mLen - 1] = '.';
+            while (mLen > 3 && static_cast<int16_t>(u8g2.getStrWidth(dispMsg)) > MAX_TEXT_W) {
+                dispMsg[--mLen]   = '\0';
+                dispMsg[mLen - 2] = '.';
+                dispMsg[mLen - 1] = '.';
+            }
+        }
+
+        const int16_t tw   = static_cast<int16_t>(u8g2.getStrWidth(dispMsg));
+        const int16_t boxW = clampi16(static_cast<int16_t>(tw + 10), 40, MAX_BOX_W);
         const int16_t boxH = 13;
         const int16_t boxX = clampi16(static_cast<int16_t>((DISP_W - boxW) / 2 + ox), 2, DISP_W - boxW - 2);
         const int16_t boxY = static_cast<int16_t>(std::lround(toastY));
@@ -1306,7 +1351,15 @@ struct DisplayUI::Impl {
         u8g2.setDrawColor(1);
         u8g2.setFontMode(1);
         u8g2.drawRFrame(boxX, boxY, boxW, boxH, 3);
-        u8g2.drawStr(boxX + (boxW - tw) / 2, boxY + 9, toastMsg);
+        if (boxY < DISP_H && (boxY + boxH) > 0) {
+            u8g2.setClipWindow(boxX + 2,
+                               clampi16(boxY, 0, DISP_H - 1),
+                               boxX + boxW - 3,
+                               clampi16(static_cast<int16_t>(boxY + boxH - 1), 0, DISP_H - 1));
+            const int16_t textX = static_cast<int16_t>(boxX + std::max<int16_t>(3, static_cast<int16_t>((boxW - tw) / 2)));
+            u8g2.drawStr(textX, boxY + 9, dispMsg);
+            u8g2.setMaxClipWindow();
+        }
     }
 
     void drawAlertOverlay(int16_t ox, uint32_t nowMs) {
@@ -1409,9 +1462,10 @@ bool DisplayUI::begin(const DisplayConfig& cfg) {
     _impl->status.screenOn   = true;
     _impl->status.activePage = 0;
 
-    Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL, OLED_I2C_FREQ_HZ);
     _impl->u8g2.setBusClock(OLED_I2C_FREQ_HZ);
     _impl->u8g2.begin();
+    _impl->u8g2.setBusClock(OLED_I2C_FREQ_HZ);
+    Wire.setClock(OLED_I2C_FREQ_HZ);
     _impl->u8g2.setPowerSave(0);
     _impl->initialized = true;
 
@@ -1593,6 +1647,7 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
         // Reset inactivity timer on active interaction
         _impl->lastActivityMs = nowMs;
         _impl->dirty          = true;
+        _impl->urgentRedraw   = true;
 
         // Ignore DUAL_HOLD_5S here (main.cpp handles WIFI_AP_RECOVERY + toast)
         if (ev.id == ButtonId::BOTH) {
@@ -1625,13 +1680,11 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                     _impl->status.activePage = 0;
                     _impl->pageTarget        = 0.0f;
                 } else {
-                    _impl->menuOpen = true;
+                    _impl->openMenuLocked(telem);
                 }
             } else if (ev.id == ButtonId::LEFT && ev.action == ButtonAction::LONG_PRESS) {
                 // Enter Settings Menu Overlay
-                _impl->powerConfirmUntilMs  = 0;
-                _impl->rebootConfirmUntilMs = 0;
-                _impl->menuOpen             = true;
+                _impl->openMenuLocked(telem);
             } else if (ev.id == ButtonId::LEFT && ev.action == ButtonAction::DOUBLE_CLICK) {
                 // Quick power toggle shortcut (blocked if safety latched)
                 _impl->powerConfirmUntilMs = 0;
@@ -1943,8 +1996,9 @@ void DisplayUI::update(const PsuTelemetry& telem,
     if (_impl->status.state == DisplayState::SCREENSAVER) {
         const bool ssRelocate = (nowMs - _impl->lastSsMoveMs) >= SS_MOVE_INTERVAL_MS;
         if (_impl->dirty || ssRelocate || (nowMs - _impl->lastDrawMs) >= FRAME_HEARTBEAT_MS) {
-            _impl->lastDrawMs = nowMs;
-            _impl->dirty      = false;
+            _impl->lastDrawMs   = nowMs;
+            _impl->dirty        = false;
+            _impl->urgentRedraw = false;
             _impl->drawScreensaver(nowMs, telem);
         }
         return;
@@ -2047,6 +2101,7 @@ void DisplayUI::update(const PsuTelemetry& telem,
         telem.powerOn != _impl->lastPowerOn ||
         faultMask != _impl->lastFaultMask ||
         telem.ratedPowerW != _impl->lastRatedPowerW ||
+        telem.appliedFanPct != _impl->lastAppliedFanPct ||
         countdownSec != _impl->lastCountdown ||
         _impl->armState != _impl->lastArmState ||
         _impl->armCutoffRemainSec != _impl->lastArmRemain ||
@@ -2056,29 +2111,32 @@ void DisplayUI::update(const PsuTelemetry& telem,
         wifi.channel != _impl->lastChannel ||
         std::strcmp(wifi.bssid, _impl->lastBssid) != 0 ||
         mqtt.connected != _impl->lastMqttConn) {
-        _impl->lastTelemMs     = telem.lastUpdateMs;
-        _impl->lastOnline      = telem.online;
-        _impl->lastPowerOn     = telem.powerOn;
-        _impl->lastFaultMask   = faultMask;
-        _impl->lastRatedPowerW = telem.ratedPowerW;
-        _impl->lastCountdown   = countdownSec;
-        _impl->lastArmState    = _impl->armState;
-        _impl->lastArmRemain   = _impl->armCutoffRemainSec;
-        _impl->lastStaConn     = wifi.staConnected;
-        _impl->lastApActive    = wifi.apActive;
-        _impl->lastRssi        = wifi.rssi;
-        _impl->lastChannel     = wifi.channel;
+        _impl->lastTelemMs       = telem.lastUpdateMs;
+        _impl->lastOnline        = telem.online;
+        _impl->lastPowerOn       = telem.powerOn;
+        _impl->lastFaultMask     = faultMask;
+        _impl->lastRatedPowerW   = telem.ratedPowerW;
+        _impl->lastAppliedFanPct = telem.appliedFanPct;
+        _impl->lastCountdown     = countdownSec;
+        _impl->lastArmState      = _impl->armState;
+        _impl->lastArmRemain     = _impl->armCutoffRemainSec;
+        _impl->lastStaConn       = wifi.staConnected;
+        _impl->lastApActive      = wifi.apActive;
+        _impl->lastRssi          = wifi.rssi;
+        _impl->lastChannel       = wifi.channel;
         copyStr(_impl->lastBssid, sizeof(_impl->lastBssid), wifi.bssid);
-        _impl->lastMqttConn    = mqtt.connected;
-        _impl->dirty           = true;
+        _impl->lastMqttConn      = mqtt.connected;
+        _impl->dirty             = true;
     }
 
-    // 8. Adaptive frame cadence: 60 FPS animating, ~12.5 FPS fan icon, 1-2 Hz idle dirty redraw
+    // 8. Adaptive frame cadence: immediate on button interaction, 60 FPS animating, ~12.5 FPS fan icon, 1-2 Hz idle dirty redraw
     const uint32_t elapsed = nowMs - _impl->lastDrawMs;
     const bool     hasFaultBlink = (faultMask != 0) || _impl->safetyLatched;
     bool           shouldDraw    = false;
 
-    if (animating) {
+    if (_impl->urgentRedraw) {
+        shouldDraw = (elapsed >= FRAME_ANIM_MS);
+    } else if (animating) {
         shouldDraw = (elapsed >= FRAME_ANIM_MS);
     } else if (fanSpinVisible) {
         shouldDraw = (elapsed >= FRAME_FAN_MS);
@@ -2094,8 +2152,9 @@ void DisplayUI::update(const PsuTelemetry& telem,
         return;
     }
 
-    _impl->lastDrawMs = nowMs;
-    _impl->dirty      = false;
+    _impl->lastDrawMs   = nowMs;
+    _impl->dirty        = false;
+    _impl->urgentRedraw = false;
 
     // 9. Render frame into 1KB framebuffer & flush over 400kHz Hardware I2C
     const int16_t ox = ORBIT_DX[_impl->orbitIdx];

@@ -36,14 +36,15 @@ body{font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--txt);m
 .lang-btn:hover,.icon-btn:hover,.chip:hover{border-color:var(--pri);color:var(--pri)}
 .time-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px}
 
-.nav{margin-top:10px;display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.nav{margin-top:10px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
 .tab{
-  display:flex;align-items:center;justify-content:center;gap:6px;padding:9px 6px;
+  display:flex;align-items:center;justify-content:center;gap:6px;padding:9px 6px;min-width:0;
   border:1px solid var(--bd);border-radius:var(--r);background:var(--card);color:var(--sub);
   font:600 13px/1 inherit;cursor:pointer;
 }
 .tab.on{color:var(--pri);border-color:var(--pri);background:color-mix(in srgb,var(--pri) 15%,var(--card))}
 @media (max-width:560px){.tab{flex-direction:column;gap:3px;font-size:11px;padding:7px 2px;white-space:nowrap}}
+@media (max-width:420px){.nav{gap:4px;padding:0 8px}.tab{font-size:10px;padding:6px 2px;overflow:hidden;text-overflow:ellipsis}.tab span{max-width:100%;overflow:hidden;text-overflow:ellipsis}}
 
 .wrap{margin:12px auto}
 .pane{display:none}
@@ -155,9 +156,11 @@ body{font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--txt);m
 
 .modal{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.62);display:flex;align-items:center;justify-content:center;padding:16px}
 .mbox{width:100%;max-width:380px;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px}
+.mbox p{white-space:pre-line}
 .toast{
   position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:60;
-  padding:8px 14px;border-radius:99px;font-size:13px;font-weight:600;
+  max-width:calc(100vw - 24px);text-align:center;
+  padding:8px 14px;border-radius:18px;font-size:13px;font-weight:600;
   background:var(--card);color:var(--txt);border:1px solid var(--pri);box-shadow:0 6px 20px rgba(0,0,0,.35);
 }
 .toast.err{border-color:var(--err);color:var(--err)}

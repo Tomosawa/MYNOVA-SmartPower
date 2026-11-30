@@ -38,7 +38,8 @@ def minify_css(css: str) -> str:
 def minify_js(js: str) -> str:
     """
     Token-aware conservative JS minifier:
-    - Preserves single/double strings, template literals, and regex literals verbatim.
+    - Preserves single/double strings, nested template literals (${...} brace stacks),
+      and regex literals verbatim.
     - Strips // line comments and /* */ block comments.
     - Strips leading/trailing whitespace on each line and removes blank lines.
     - Collapses horizontal whitespace outside literals while preserving newlines (100% ASI-safe).
@@ -49,39 +50,89 @@ def minify_js(js: str) -> str:
     # Track last non-whitespace char/token to disambiguate regex literal vs division
     prev_non_ws = ""
     prev_word = ""
+    saw_ws = False
     regex_prev_chars = set("([{:;,=!&|?+-*%^~<>")
-    regex_prev_words = {"return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "else", "do", "yield", "await"}
+    regex_prev_words = {
+        "return", "case", "throw", "in", "of", "typeof", "void",
+        "delete", "new", "else", "do", "yield", "await",
+    }
+    # Stack of nested template literals: each frame is {"in_tpl": bool, "brace_depth": int}
+    tpl_stack = []
+
+    def is_ident_char(ch: str) -> bool:
+        return ch.isalnum() or ch in ("_", "$")
 
     def update_prev(ch: str):
-        nonlocal prev_non_ws, prev_word
-        if ch.isalnum() or ch in ("_", "$"):
-            prev_word += ch
-        else:
-            if not ch.isspace():
-                prev_word = ""
+        nonlocal prev_non_ws, prev_word, saw_ws
+        if is_ident_char(ch):
+            prev_word = ch if saw_ws else (prev_word + ch)
+            saw_ws = False
+        elif not ch.isspace():
+            prev_word = ""
+            saw_ws = False
         if not ch.isspace():
             prev_non_ws = ch
 
     while i < n:
         c = js[i]
 
+        # Raw text inside a template literal (not inside an active ${...} expression)
+        if tpl_stack and tpl_stack[-1]["in_tpl"]:
+            if c == "\\" and i + 1 < n:
+                out.append(c)
+                out.append(js[i + 1])
+                i += 2
+                continue
+            if c == "`":
+                out.append(c)
+                tpl_stack.pop()
+                prev_non_ws = "`"
+                prev_word = ""
+                saw_ws = False
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and js[i + 1] == "{":
+                out.append("${")
+                tpl_stack[-1]["in_tpl"] = False
+                tpl_stack[-1]["brace_depth"] = 0
+                prev_non_ws = "{"
+                prev_word = ""
+                saw_ws = False
+                i += 2
+                continue
+            out.append(c)
+            i += 1
+            continue
+
         # Line comment
         if c == "/" and i + 1 < n and js[i + 1] == "/":
             i += 2
             while i < n and js[i] != "\n":
                 i += 1
+            saw_ws = True
             continue
 
         # Block comment
         if c == "/" and i + 1 < n and js[i + 1] == "*":
             i += 2
+            had_nl = False
             while i + 1 < n and not (js[i] == "*" and js[i + 1] == "/"):
+                if js[i] == "\n":
+                    had_nl = True
                 i += 1
             i += 2
+            saw_ws = True
+            if had_nl:
+                while out and out[-1] == " ":
+                    out.pop()
+                if out and out[-1] != "\n":
+                    out.append("\n")
+            elif out and is_ident_char(out[-1]) and i < n and is_ident_char(js[i]):
+                out.append(" ")
             continue
 
-        # String or template literal
-        if c in ("'", '"', "`"):
+        # Single or double quoted string literal
+        if c in ("'", '"'):
             quote = c
             out.append(c)
             update_prev(c)
@@ -97,6 +148,39 @@ def minify_js(js: str) -> str:
                     i += 1
                     break
                 i += 1
+            continue
+
+        # Template literal start (including nested inside ${...})
+        if c == "`":
+            out.append(c)
+            tpl_stack.append({"in_tpl": True, "brace_depth": 0})
+            prev_non_ws = "`"
+            prev_word = ""
+            saw_ws = False
+            i += 1
+            continue
+
+        # Brace depth tracking inside ${...} template expressions
+        if c == "{" and tpl_stack:
+            tpl_stack[-1]["brace_depth"] += 1
+            out.append(c)
+            update_prev(c)
+            i += 1
+            continue
+
+        if c == "}" and tpl_stack:
+            if tpl_stack[-1]["brace_depth"] == 0:
+                out.append(c)
+                tpl_stack[-1]["in_tpl"] = True
+                prev_non_ws = "}"
+                prev_word = ""
+                saw_ws = False
+                i += 1
+                continue
+            tpl_stack[-1]["brace_depth"] -= 1
+            out.append(c)
+            update_prev(c)
+            i += 1
             continue
 
         # Regex literal heuristic
@@ -121,6 +205,7 @@ def minify_js(js: str) -> str:
                         i += 1
                     prev_non_ws = "/"
                     prev_word = ""
+                    saw_ws = False
                     break
                 elif ch == "\n":
                     i += 1
@@ -130,6 +215,7 @@ def minify_js(js: str) -> str:
 
         # Whitespace handling
         if c in (" ", "\t", "\r"):
+            saw_ws = True
             # Look ahead to next non-horizontal-ws char
             j = i + 1
             while j < n and js[j] in (" ", "\t", "\r"):
@@ -149,6 +235,7 @@ def minify_js(js: str) -> str:
             continue
 
         if c == "\n":
+            saw_ws = True
             while out and out[-1] == " ":
                 out.pop()
             if out and out[-1] != "\n":
@@ -160,10 +247,12 @@ def minify_js(js: str) -> str:
         update_prev(c)
         i += 1
 
-    # Clean up spaces around safe punctuation on each line (preserving strings/regex already emitted? No, do it per-token? Safer: only trim line edges!)
-    lines = [ln.strip() for ln in "".join(out).splitlines()]
-    lines = [ln for ln in lines if ln]
-    return "\n".join(lines)
+    if tpl_stack:
+        raise RuntimeError("Unterminated template literal in JS")
+
+    while out and out[-1] in (" ", "\n"):
+        out.pop()
+    return "".join(out)
 
 
 def minify_html_shell(html: str) -> str:
@@ -178,8 +267,8 @@ def minify_html_shell(html: str) -> str:
     html = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", stash, html, flags=re.S | re.I)
     # Strip HTML comments
     html = re.sub(r"<!--.*?-->", "", html, flags=re.S)
-    # Collapse whitespace between tags and trim lines
-    html = re.sub(r">\s+<", "><", html)
+    # Collapse inter-line whitespace between tags while preserving intentional horizontal inline spaces
+    html = re.sub(r">\s*\n\s*<", "><", html)
     html = re.sub(r"\s{2,}", " ", html).strip()
 
     for idx, content in enumerate(blocks):

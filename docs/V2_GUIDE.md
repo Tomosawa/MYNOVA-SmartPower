@@ -1,6 +1,6 @@
-# MYNOVA-SmartPower v2 / v2.1 升级、烧录与 Home Assistant 集成指南
+# MYNOVA-SmartPower v2 / v2.1.1 升级、烧录与 Home Assistant 集成指南
 
-本文档面向 **MYNOVA-SmartPower v2 / v2.1（现代化重构与安全增强版）**，全面涵盖核心升级特性、**8MB / 16MB 双 Flash** 编译与烧录方法、**Flipper Zero / USB-TTL 硬件接线与安全须知**、**OLED 双按键与防烧屏息屏操作**、**Home Assistant MQTT 自动发现集成**、**弱 WiFi 环境调优**以及 **v2.1 新增的 Mesh 漫游、软安全保护、Arm-then-Cutoff、风扇曲线、黑匣子日志与 JSON 备份恢复**。
+本文档面向 **MYNOVA-SmartPower v2.1.1（现代化重构与安全加固版）**，全面涵盖核心升级特性、**8MB / 16MB 双 Flash** 编译与烧录方法、**Flipper Zero / USB-TTL 硬件接线与安全须知**、**OLED 双按键与防烧屏息屏操作**、**Home Assistant MQTT 自动发现集成**、**弱 WiFi 环境调优**以及 **v2.1 / v2.1.1 新增的 Mesh 漫游、软安全保护、Arm-then-Cutoff、风扇曲线、黑匣子日志、JSON 备份恢复与 OTA / 重启安全断电防护**。
 
 > 适用硬件：基于 `ESP32-S3-WROOM-1-N8`（8MB Flash）或 `ESP32-S3-WROOM-1-N16`（16MB Flash）的 MYNOVA-SmartPower Dell 服务器电源智能取电盒（兼容 F495E / E495E / E750E / F750E / D750E / E1100E / L1100E / D2000E 等 PMBus 电源）。
 
@@ -8,29 +8,29 @@
 
 ## 目录
 
-1. [v2 / v2.1 升级总览（v2.1 vs v1）](#1-v2--v21-升级总览v21-vs-v1)
+1. [v2 / v2.1.1 升级总览（v2.1.1 vs v1）](#1-v2--v211-升级总览v211-vs-v1)
 2. [8MB vs 16MB 编译与烧录指南](#2-8mb-vs-16mb-编译与烧录指南)
 3. [硬件串口烧录与 Flipper Zero 实战指南](#3-硬件串口烧录与-flipper-zero-实战指南)
 4. [OLED 双按键操作与防烧屏息屏指南](#4-oled-双按键操作与防烧屏息屏指南)
 5. [Home Assistant 集成指南（MQTT Auto-Discovery）](#5-home-assistant-集成指南mqtt-auto-discovery)
 6. [弱 WiFi 环境最佳实践](#6-弱-wifi-环境最佳实践)
-7. [v2.1 进阶特性详解](#7-v21-进阶特性详解)
+7. [v2.1 / v2.1.1 进阶特性详解](#7-v21--v211-进阶特性详解)
 
 ---
 
-## 1. v2 / v2.1 升级总览（v2.1 vs v1）
+## 1. v2 / v2.1.1 升级总览（v2.1.1 vs v1）
 
-v2 / v2.1 基于 **PlatformIO + ESP32 Arduino Core 3.x（ESP-IDF 5.x）** 重构，保留全部既有硬件引脚与 Dell PMBus 协议兼容性的同时，针对 **OLED 防烧屏、Mesh 与弱 WiFi 可用性、软件级安全保护、Home Assistant 原生集成、免拆壳 OTA 与长期运行稳定性** 做了系统性升级：
+v2.1.1 基于 **PlatformIO + ESP32 Arduino Core 3.x（ESP-IDF 5.x/6.x）** 重构与硬件级安全加固，保留全部既有硬件引脚与 Dell PMBus 协议兼容性的同时，针对 **OLED 防烧屏、Mesh 与弱 WiFi 可用性、软件级安全保护、Home Assistant 原生集成、免拆壳安全 OTA 与长期运行稳定性** 做了系统性升级：
 
-| 维度 | v1（旧版） | v2.1（最新重构版） |
+| 维度 | v1（旧版） | v2.1.1（最新安全加固版） |
 | --- | --- | --- |
-| **OLED 界面** | 静态硬编码页面、无节流全帧狂刷、纯白反显色块 | **Astra / WouoUI 风格非线性缓动动画**（30–60 FPS 过渡、空闲 1–2 Hz 脏刷新）、4 页仪表盘（真实额定功率负载条、60 点功率曲线 + 会话 Wh/峰值、Mesh 节点 BSSID/信道、安全锁存告警横幅与 Arm 徽标）+ 滑动高亮菜单 |
+| **OLED 界面** | 静态硬编码页面、无节流全帧狂刷、纯白反显色块 | **Astra / WouoUI 风格非线性缓动动画**（30–60 FPS 过渡、按键即时响应、空闲 1–2 Hz 脏刷新）、4 页仪表盘（真实额定功率负载条、60 点功率曲线 + 会话 Wh/峰值、Mesh 节点 BSSID/信道、安全锁存告警横幅与 Arm 徽标）+ 滑动高亮菜单（锁存时 `Hold SET->Unlatch` 自动聚焦 `Unlatch Safety!`） |
 | **息屏与防烧屏** | 默认 100% 亮度常亮，无息屏能力，24/7 待机极易烧屏 | **4 状态电源状态机**（`ACTIVE → DIM → SCREENSAVER → SLEEP`）、`0xAE` 硬件关屏停 I2C、60s 1px 像素微移（Orbiting）、夜间模式、默认 65% 亮度 |
-| **Web UI 与弱网体验** | Vue + Vuetify SPA，**918 KB / 7 个请求**（LittleFS/SPIFFS），弱网加载失败或白屏 | **24.99 KB 单文件 Gzipped PROGMEM 内嵌网页**（`25,586 B`、1 个请求、缩小 **~36×**），**默认简体中文**并支持顶栏 **`中/EN`** 一键双语切换；`Cache-Control: no-cache` + `ETag`（`304 Not Modified`）；实时会话统计/电费、安全保护与风扇曲线、黑匣子日志与 JSON 备份恢复；SSE `/api/events` + 自动降级轮询 |
+| **Web UI 与弱网体验** | Vue + Vuetify SPA，**918 KB / 7 个请求**（LittleFS/SPIFFS），弱网加载失败或白屏 | **25.25 KB 单文件 Gzipped PROGMEM 内嵌网页**（`25,860 B`、1 个请求、缩小 **~36×**），**默认简体中文**并支持顶栏 **`中/EN`** 一键双语切换；`Cache-Control: no-cache` + `ETag`（`304 Not Modified`）；实时会话统计/电费、安全保护与风扇曲线、黑匣子日志与 JSON 备份恢复；SSE `/api/events` + 自动降级轮询 |
 | **Mesh WiFi 与联网** | 单次扫描连首个节点，同名 Mesh 易卡死远端弱节点 | **三层 Mesh 智能漫游**（802.11k/v + 最强 BSSID 优选 + 固件 RSSI 迟滞/冷却自动切换，OTA 期间自动暂停）+ **按 BSSID 展开扫描与一键锁定指定节点** |
 | **Home Assistant** | 不支持 | **原生 ESP-IDF MQTT + HA Auto-Discovery**，LWT 离线检测、HA 重启自动重发配置、**38 个开箱实体**（含安全锁存/解锁、Arm-then-Cutoff、额定功率、会话 Wh/峰值与 Mesh BSSID/信道）+ Energy Dashboard |
-| **安全保护与黑匣子** | 仅被动读取，无软保护、无故障锁存、无日志 | **软件级 OCP/OPP/OTP/UVP + 风扇停转断电**（200ms 3 采样复检 + 浪涌消隐 + 全路径故障锁存）、**Arm-then-Cutoff 先工作后回落断电**、**32 条黑匣子事件日志**（断电保留最后跳闸/关机记录） |
-| **固件升级（OTA）** | 仅预留分区，无 OTA 代码，每次升级需拆壳接串口 | **弱网分块断点续传 Web OTA**（纯 JS CRC32 + SHA-256，明文 HTTP 局域网/AP 零 `crypto.subtle` 依赖；弱网 `< -78 dBm` 自动降为 `8 KB` 分块、每块 8 次指数退避重试与 `409` 偏移同步、支持暂停/继续/跨刷新续传、写完后全片 Flash SHA-256 校验）+ **15 秒健康运行自动回滚**（`esp_ota_mark_app_valid_cancel_rollback`） |
+| **安全保护与黑匣子** | 仅被动读取，无软保护、无故障锁存、无日志 | **软件级 OCP/OPP/OTP/UVP + 风扇停转断电**（200ms 3 采样复检 + 浪涌消隐 + 全路径故障锁存与 NVS 掉电保持）、**重启 / OTA / 恢复出厂前自动有序安全切断 12V 输出**、**Arm-then-Cutoff 先工作后回落断电**、**32 条黑匣子事件日志**（断电保留最后跳闸/关机记录） |
+| **固件升级（OTA）** | 仅预留分区，无 OTA 代码，每次升级需拆壳接串口 | **弱网分块断点续传 Web OTA**（纯 JS CRC32 + SHA-256，明文 HTTP 局域网/AP 零 `crypto.subtle` 依赖；前端与固件双重校验 `*_ota.bin` 镜像头拒绝误刷 `*_factory.bin`；带电开机状态触发安全断电确认提示；弱网 `< -78 dBm` 自动降为 `8 KB` 分块、每块 8 次指数退避重试与 `409` 偏移同步、支持暂停/继续/取消/跨刷新续传、写完后全片 Flash SHA-256 校验）+ **15 秒健康运行自动回滚**（待验证窗口内禁止覆写回滚槽） |
 | **PMBus 故障与风扇** | 未轮询 `STATUS_WORD`，`EIN/EOUT` 读取有 Bug，风扇易被 PSU 复原 | 完整解析 `STATUS_WORD (0x79)` 与一键 `Clear Faults`、软件积分 `kWh`/电费 + 额定功率自动识别（`0xA7`/`0xA6`/型号回退）+ **风扇周期保活与 3 点温控曲线** |
 | **Flash 兼容性** | Arduino IDE 手动切换分区 | PlatformIO 原生支持 **`esp32s3_8mb` 与 `esp32s3_16mb`**，自动打包 `*_factory.bin` 和 `*_ota.bin`，CI 自动构建发布 |
 | **核心稳定性修复** | ISR 阻塞写队列、`baidu.com` 阻塞联网检测、分片 HTTP Body 截断、`weekDays==0` 死循环、明文密码回传、NVS 孤儿键 | FreeRTOS 独立按键任务、异步 SNTP、分片 Body 重组、任务看门狗 `esp_task_wdt`、可选 HTTP Basic Auth、版本化 NVS（v1→v2 无损迁移）+ 配置 JSON 一键备份恢复 |
@@ -85,7 +85,7 @@ python3 -m platformio run -e esp32s3_8mb -e esp32s3_16mb
 
 > **切勿混用**：
 > - **不要**把 `*_ota.bin` 烧录到串口 `0x0`（缺少 Bootloader 和分区表，无法启动）。
-> - **不要**把 `*_factory.bin` 上传到 Web OTA 页面（OTA 接口仅接受纯应用分区镜像）。
+> - **不要**把 `*_factory.bin` 上传到 Web OTA 页面（OTA 接口仅接受纯应用分区镜像；v2.1.1 起 Web 前端与服务端均会自动校验 `0xE9` + `ESP_APP_DESC` 魔数 `0xABCD5432` 并拦截误选的 `*_factory.bin`）。
 
 ### 2.4 首次有线烧录命令示例
 
@@ -94,12 +94,12 @@ python3 -m platformio run -e esp32s3_8mb -e esp32s3_16mb
 ```bash
 # 8MB 版本（N8）
 esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --before no_reset -b 115200 \
-  write_flash --flash_mode qio --flash_freq 80m --flash_size 8MB \
+  write_flash --flash_mode dio --flash_freq 80m --flash_size 8MB \
   0x0 mynova_v2_esp32s3_8mb_factory.bin
 
 # 16MB 版本（N16）
 esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --before no_reset -b 115200 \
-  write_flash --flash_mode qio --flash_freq 80m --flash_size 16MB \
+  write_flash --flash_mode dio --flash_freq 80m --flash_size 16MB \
   0x0 mynova_v2_esp32s3_16mb_factory.bin
 ```
 
@@ -113,11 +113,13 @@ esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --before no_reset -b 11520
 1. 浏览器访问 `http://mynova.local` 或设备局域网 IP（Web 界面默认简体中文，可在顶栏点击 **`中/EN`** 切换中英文），切换到 **系统与 OTA** 标签页；
 2. 若上次升级因断网中断，页面会自动提示未完成的断点续传进度（支持点击**清除断点**重置，或重新选择同一 `.bin` 文件自动续传）；
 3. 在 **Web OTA 固件升级** 区域选择对应容量的 `mynova_v2_esp32s3_<8mb|16mb>_ota.bin` 并点击 **上传升级**：
+   - **`*_ota.bin` 强校验防误刷**：上传前浏览器先检查文件头字节 `0x00 = 0xE9` 与 `0x20..0x23 = 0xABCD5432`（`ESP_APP_DESC_MAGIC_WORD`），若误选 `*_factory.bin` 会立即弹出错误提示并阻止上传；服务端写入首块及收尾校验同样校验应用描述魔数、芯片型号与 Flash 容量匹配；
+   - **12V 安全断电确认与保护**：若点击上传时 12V 主输出处于开启状态，浏览器确认弹窗会醒目提示「OTA 完成重启前将自动安全切断 12V 输出」；实际完成校验准备重启前（以及手动重启 / 恢复出厂前），固件都会先按顺序安全关断 12V（`PS_ON_L → 20ms → PS_KILL_L`）并写入 `POWER_OFF` 黑匣子事件日志，避免带载硬重启冲击负载；
    - 浏览器内置纯 JS **CRC32 + SHA-256**（不依赖 HTTPS / `crypto.subtle`，明文 `http://` 局域网与 SoftAP 均可直接使用）；
    - 默认 `16 KB` 分块传输，当实时 WiFi `RSSI < -78 dBm` 时自动切换为 `8 KB` 小块；
-   - 每块独立进行 IEEE CRC32 校验，超时或丢包自动执行最多 8 次指数退避重试（`1s → 2s → 4s → 6s`）及 `409` 偏移同步，传输期间支持 **暂停 / 继续 / 取消**；
-4. 全部分块写入完成后，ESP32-S3 会回读目标 OTA 分区并执行整包 **Flash SHA-256** 校验，校验通过后自动重启进入新固件；
-5. **防变砖回滚保护**：新固件启动后需健康运行满 **15 秒** 才会调用 `esp_ota_mark_app_valid_cancel_rollback()` 确认生效；若新固件因异常在 15 秒内崩溃重启，Bootloader 会自动回滚至上一个可用版本。
+   - 每块独立进行 IEEE CRC32 校验，超时或丢包自动执行最多 8 次指数退避重试（`1s → 2s → 4s → 6s`）及 `409` 偏移同步，传输期间支持 **暂停 / 继续 / 取消**（点击取消将有序终止服务端会话并立即恢复 Mesh 漫游）；
+4. 全部分块写入完成后，ESP32-S3 会回读目标 OTA 分区并执行整包 **Flash SHA-256** 校验，校验通过后安全切断 12V 输出并自动重启进入新固件；
+5. **防变砖回滚保护**：新固件启动后需健康运行满 **15 秒** 且 PMBus 任务正常工作后，才会调用 `esp_ota_mark_app_valid_cancel_rollback()` 确认生效（待验证的 15 秒窗口内，服务端会拒绝新的 OTA 请求以防止覆写回滚分区）；若新固件因异常在 15 秒内崩溃重启，Bootloader 会自动回滚至上一个可用版本。
 
 ---
 
@@ -230,7 +232,7 @@ Flipper Zero 原生支持 3.3V CMOS 电平的 `USB-UART Bridge`，可直接替�
 | **亮屏主页 (`ACTIVE`)** | `Right (>)` **长按（≥1 秒）** | 非 Page 0 时快速返回 **Page 0**；已在 Page 0 时进入 **Settings 设置菜单** |
 | **亮屏主页 (`ACTIVE`)** | `Left (SET)` **单击** | **两步安全开关机确认**：首次点击弹出 3 秒确认提示，3 秒内再次单击切换主 12V 电源输出 ON / OFF |
 | **亮屏主页 (`ACTIVE`)** | `Left (SET)` **双击** | **立即切换**主 12V 电源输出 ON / OFF（跳过二次确认，带弹窗提示） |
-| **亮屏主页 (`ACTIVE`)** | `Left (SET)` **长按（≥1 秒）** | 进入 **Settings 设置菜单** |
+| **亮屏主页 (`ACTIVE`)** | `Left (SET)` **长按（≥1 秒）** | 进入 **Settings 设置菜单**（安全锁存状态下自动定位到 **`Unlatch Safety!`**） |
 | **设置菜单中** | `Right (>)` **单击** | 向下移动高亮选项（平滑弹性缓动） |
 | **设置菜单中** | `Right (>)` **双击** | **立即手动息屏**（快速进入 `SLEEP`） |
 | **设置菜单中** | `Left (SET)` **单击** | 确认 / 切换当前选中项（电源、**`Unlatch Safety` 解除安全锁存**、亮度、息屏超时、来电自启、**`WiFi STA` 开关**、AP 开关、**`Fan Speed` 风扇目标转速（0–100%，步进 10%）**、清故障、息屏、重启） |
@@ -406,7 +408,7 @@ actions:
 
 ## 6. 弱 WiFi 环境最佳实践
 
-由于 MYNOVA-SmartPower 原版 PCB 天线下方铺铜且紧贴 Dell 服务器电源金属壳体，在远离路由器或隔墙环境中往往处于 `-75 ~ -88 dBm` 的弱信号区。v2.1 已在底层内置 `WiFi.setSleep(false)`（关闭 Modem-Sleep 抖动）、指数退避自动重连、**三层 Mesh 智能漫游与 BSSID 锁定**、`24.99 KB` 单文件 Gzipped Web UI、弱网分块断点续传 Web OTA、SSE 断线自动降级轮询与原生 ESP-IDF MQTT 客户端。配合以下配置可获得最佳稳定性：
+由于 MYNOVA-SmartPower 原版 PCB 天线下方铺铜且紧贴 Dell 服务器电源金属壳体，在远离路由器或隔墙环境中往往处于 `-75 ~ -88 dBm` 的弱信号区。v2.1.1 已在底层内置 `WiFi.setSleep(false)`（关闭 Modem-Sleep 抖动）、指数退避自动重连、**三层 Mesh 智能漫游与 BSSID 锁定**、`25.25 KB`（`25,860 B`）单文件 Gzipped Web UI、弱网分块断点续传 Web OTA、SSE 断线自动降级轮询与原生 ESP-IDF MQTT 客户端。配合以下配置可获得最佳稳定性：
 
 ### 6.1 软件与网络推荐配置
 
@@ -432,9 +434,9 @@ actions:
 
 ---
 
-## 7. v2.1 进阶特性详解
+## 7. v2.1 / v2.1.1 进阶特性详解
 
-MYNOVA-SmartPower **v2.1** 在 v2.0 稳定内核基础上，针对多节点家庭 Mesh 网络、主动软保护、智能作业断电、风扇策略与运维可观测性进行了五大增强，且 NVS 配置从 v1/v2.0 **自动无损迁移至 Schema v2**（原有 WiFi、MQTT、定时任务与累计电量完整保留）。
+MYNOVA-SmartPower **v2.1 / v2.1.1** 在 v2.0 稳定内核基础上，针对多节点家庭 Mesh 网络、主动软保护（含 NVS 掉电锁存与重启/OTA 安全断电）、智能作业断电、风扇策略与运维可观测性进行了系统性增强，且 NVS 配置从 v1/v2.0 **自动无损迁移至 Schema v2**（原有 WiFi、MQTT、定时任务与累计电量完整保留）。
 
 ### 7.1 三层 Mesh WiFi 智能漫游与 BSSID 锁定
 
