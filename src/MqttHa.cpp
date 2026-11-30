@@ -4,6 +4,9 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +15,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <memory>
 #include <mqtt_client.h>
 #include <new>
 #include <vector>
@@ -76,6 +80,28 @@ bool parseBoolPayload(const char* s, bool& out) {
     return false;
 }
 
+bool parseIntPayload(const char* s, long& out) {
+    if (!s || s[0] == '\0') return false;
+    while (*s != '\0' && std::isspace(static_cast<unsigned char>(*s))) {
+        ++s;
+    }
+    if (*s == '\0') return false;
+    errno = 0;
+    char* endPtr = nullptr;
+    const long val = std::strtol(s, &endPtr, 10);
+    if (endPtr == s || errno == ERANGE) {
+        return false;
+    }
+    while (*endPtr != '\0') {
+        if (!std::isspace(static_cast<unsigned char>(*endPtr))) {
+            return false;
+        }
+        ++endPtr;
+    }
+    out = val;
+    return true;
+}
+
 void trimTrailingSlash(char* buf) {
     if (!buf) return;
     size_t len = std::strlen(buf);
@@ -91,25 +117,31 @@ void feedWatchdogIfSubscribed() {
 }
 
 struct MqttCleanupCtx {
-    esp_mqtt_client_handle_t client       = nullptr;
-    bool                     wasConnected = false;
-    char                     availTopic[96] = "";
+    esp_mqtt_client_handle_t           client       = nullptr;
+    bool                               wasConnected = false;
+    char                               availTopic[96] = "";
+    std::shared_ptr<std::atomic<bool>> cleanupFlag;
 };
 
 // Detached short-lived cleanup task so esp_mqtt_client_stop() waiting on a blocked
 // getaddrinfo()/connect() can never stall loopTask and trip the 15s TWDT.
 void mqttCleanupTaskFunc(void* arg) {
     auto* ctx = static_cast<MqttCleanupCtx*>(arg);
-    if (ctx && ctx->client) {
-        if (ctx->wasConnected && ctx->availTopic[0] != '\0') {
-            esp_mqtt_client_enqueue(ctx->client, ctx->availTopic, "offline", 7, 1, 1, true);
-            vTaskDelay(pdMS_TO_TICKS(50));
+    if (ctx) {
+        if (ctx->client) {
+            if (ctx->wasConnected && ctx->availTopic[0] != '\0') {
+                esp_mqtt_client_enqueue(ctx->client, ctx->availTopic, "offline", 7, 1, 1, true);
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            esp_mqtt_client_stop(ctx->client);
+            esp_mqtt_client_destroy(ctx->client);
+            Serial.println("[MqttHa] Retired client cleaned up asynchronously");
         }
-        esp_mqtt_client_stop(ctx->client);
-        esp_mqtt_client_destroy(ctx->client);
-        Serial.println("[MqttHa] Retired client cleaned up asynchronously");
+        if (ctx->cleanupFlag) {
+            ctx->cleanupFlag->store(false, std::memory_order_release);
+        }
+        delete ctx;
     }
-    delete ctx;
     vTaskDelete(nullptr);
 }
 
@@ -120,15 +152,17 @@ struct MqttHa::Impl {
 
     MqttConfig cfg;
     MqttStatus status;
-    char       deviceId[32]     = "mynova";
-    char       baseTopic[80]    = "";
-    char       availTopic[96]   = "";
-    char       stateTopic[96]   = "";
-    char       cmdPrefix[96]    = "";
-    char       cmdWildcard[96]  = "";
-    char       haBirthTopic[64] = "homeassistant/status";
+    char       deviceId[32]         = "mynova";
+    char       baseTopic[80]        = "";
+    char       availTopic[96]       = "";
+    char       activeAvailTopic[96] = "";
+    char       stateTopic[96]       = "";
+    char       cmdPrefix[96]        = "";
+    char       cmdWildcard[96]      = "";
+    char       haBirthTopic[64]     = "homeassistant/status";
 
-    esp_mqtt_client_handle_t client = nullptr;
+    esp_mqtt_client_handle_t           client = nullptr;
+    std::shared_ptr<std::atomic<bool>> cleanupInProgress;
     bool     clientStarted      = false;
     bool     staConnected       = false;
     bool     configDirty        = false;
@@ -156,8 +190,13 @@ struct MqttHa::Impl {
     std::vector<PendingMqttCmd> pendingCmds;
 
     Impl() {
-        mutex = xSemaphoreCreateRecursiveMutex();
+        mutex             = xSemaphoreCreateRecursiveMutex();
+        cleanupInProgress = std::make_shared<std::atomic<bool>>(false);
         pendingCmds.reserve(MAX_PENDING_CMDS);
+    }
+
+    bool isCleanupInProgress() const {
+        return cleanupInProgress && cleanupInProgress->load(std::memory_order_acquire);
     }
 
     ~Impl() {
@@ -288,6 +327,10 @@ struct MqttHa::Impl {
             }
 
             case MQTT_EVENT_ERROR: {
+                {
+                    LockGuard lock(mutex);
+                    if (ev->client != client) return;
+                }
                 if (ev->error_handle) {
                     Serial.printf("[MqttHa] Transport/protocol error type=%d code=%d\n",
                                   static_cast<int>(ev->error_handle->error_type),
@@ -315,29 +358,39 @@ struct MqttHa::Impl {
             discoveryPending = false;
             discoveryIndex   = 0;
             lastStateFailMs  = 0;
-            copyStr(avail, sizeof(avail), availTopic);
+            // Always publish "offline" to the OLD broker's OLD availability topic
+            const char* oldAvail = (activeAvailTopic[0] != '\0') ? activeAvailTopic : availTopic;
+            copyStr(avail, sizeof(avail), oldAvail);
+            activeAvailTopic[0] = '\0';
         }
 
         if (!oldClient) {
             return;
         }
 
-        if (!synchronous) {
+        // Unregister event handler before retiring so oldClient can never invoke mqttEventHandler
+        // on stale/destroyed Impl state.
+        esp_mqtt_client_unregister_event(oldClient, MQTT_EVENT_ANY, &Impl::mqttEventHandler);
+
+        if (!synchronous && cleanupInProgress) {
             auto* ctx = new (std::nothrow) MqttCleanupCtx();
             if (ctx) {
                 ctx->client       = oldClient;
                 ctx->wasConnected = wasConnected;
                 copyStr(ctx->availTopic, sizeof(ctx->availTopic), avail);
-                if (xTaskCreate(mqttCleanupTaskFunc, "MqttCleanup", 3072, ctx, 1, nullptr) == pdPASS) {
+                ctx->cleanupFlag  = cleanupInProgress;
+                cleanupInProgress->store(true, std::memory_order_release);
+                if (xTaskCreate(mqttCleanupTaskFunc, "MqttCleanup", 4096, ctx, 1, nullptr) == pdPASS) {
                     Serial.println("[MqttHa] Scheduled async client teardown");
                     return;
                 }
+                cleanupInProgress->store(false, std::memory_order_release);
                 delete ctx;
             }
         }
 
         // Synchronous fallback (destructor or task-creation OOM)
-        if (wasConnected) {
+        if (wasConnected && avail[0] != '\0') {
             esp_mqtt_client_enqueue(oldClient, avail, "offline", 7, 1, 1, true);
             vTaskDelay(pdMS_TO_TICKS(50));
         }
@@ -360,10 +413,16 @@ struct MqttHa::Impl {
             if (client != nullptr) {
                 return;
             }
+            // Serialize teardown: never allocate a replacement client while an old cleanup task is running
+            if (isCleanupInProgress()) {
+                startPending = true;
+                return;
+            }
             rebuildTopicsLocked();
+            copyStr(activeAvailTopic, sizeof(activeAvailTopic), availTopic);
             c = cfg;
             copyStr(devId, sizeof(devId), deviceId);
-            copyStr(avail, sizeof(avail), availTopic);
+            copyStr(avail, sizeof(avail), activeAvailTopic);
         }
 
         esp_mqtt_client_config_t mc{};
@@ -415,7 +474,7 @@ struct MqttHa::Impl {
                           c.host, static_cast<unsigned>(c.port), devId);
         } else {
             Serial.println("[MqttHa] esp_mqtt_client_start failed");
-            stopClient();
+            stopClient(true);
         }
     }
 
@@ -867,7 +926,8 @@ void MqttHa::applyConfig(const MqttConfig& cfg) {
     }
     _impl->cfg            = cfg;
     _impl->status.enabled = cfg.enabled;
-    _impl->rebuildTopicsLocked();
+    // Defer rebuildTopicsLocked() to startClientIfReady() so teardown always publishes
+    // "offline" to the OLD broker's OLD availability topic (activeAvailTopic).
     _impl->configDirty = true;
 }
 
@@ -911,26 +971,35 @@ void MqttHa::loop(const PsuTelemetry& telem,
     esp_mqtt_client_handle_t reconnHandle = nullptr;
     {
         LockGuard lock(_impl->mutex);
-        if (_impl->configDirty) {
-            _impl->configDirty      = false;
-            _impl->startPending     = false;
-            _impl->reconnectPending = false;
-            needRestart             = true;
-            shouldRun               = _impl->cfg.enabled && (_impl->cfg.host[0] != '\0') && _impl->staConnected;
-        } else if (_impl->startPending) {
-            _impl->startPending = false;
-            needStart           = _impl->cfg.enabled && (_impl->cfg.host[0] != '\0') && _impl->staConnected;
-        } else if (_impl->reconnectPending) {
-            _impl->reconnectPending = false;
-            if (_impl->client && !_impl->status.connected && _impl->staConnected) {
-                reconnHandle = _impl->client;
+        // Wait for any in-flight async MqttCleanup teardown to finish before starting or
+        // stopping again so cleanup tasks and client allocations can never stack on 0MB PSRAM.
+        if (!_impl->isCleanupInProgress()) {
+            if (_impl->configDirty) {
+                _impl->configDirty      = false;
+                _impl->startPending     = false;
+                _impl->reconnectPending = false;
+                needRestart             = true;
+                shouldRun               = _impl->cfg.enabled && (_impl->cfg.host[0] != '\0') && _impl->staConnected;
+            } else if (_impl->startPending) {
+                _impl->startPending = false;
+                needStart           = _impl->cfg.enabled && (_impl->cfg.host[0] != '\0') && _impl->staConnected;
+            } else if (_impl->reconnectPending) {
+                _impl->reconnectPending = false;
+                if (_impl->client && !_impl->status.connected && _impl->staConnected) {
+                    reconnHandle = _impl->client;
+                }
             }
         }
     }
     if (needRestart) {
         _impl->stopClient(false);
         if (shouldRun) {
-            _impl->startClientIfReady();
+            if (_impl->isCleanupInProgress()) {
+                LockGuard lock(_impl->mutex);
+                _impl->startPending = true;
+            } else {
+                _impl->startClientIfReady();
+            }
         }
     } else if (needStart) {
         _impl->startClientIfReady();
@@ -967,45 +1036,53 @@ void MqttHa::loop(const PsuTelemetry& telem,
                 onDisplayCmd(on, 255u);  // 255 = keep existing brightness
             }
         } else if (std::strcmp(cmd.entity, "oled_bri") == 0) {
-            long bri = std::strtol(cmd.payload, nullptr, 10);
-            if (bri < 0) bri = 0;
-            if (bri > 100) bri = 100;
-            if (onDisplayCmd) {
-                onDisplayCmd(bri > 0, static_cast<uint8_t>(bri));
+            long bri = 0;
+            if (parseIntPayload(cmd.payload, bri)) {
+                if (bri < 0) bri = 0;
+                if (bri > 100) bri = 100;
+                if (onDisplayCmd) {
+                    onDisplayCmd(bri > 0, static_cast<uint8_t>(bri));
+                }
             }
         } else if (std::strcmp(cmd.entity, "screen_off_timeout") == 0) {
-            long sec = std::strtol(cmd.payload, nullptr, 10);
-            if (sec < 0) sec = 0;
-            if (sec > 3600) sec = 3600;
-            {
-                LockGuard lock(_impl->mutex);
-                _impl->cachedScreenOffSec = static_cast<uint16_t>(sec);
-            }
-            if (onScreenOffTimeoutCmd) {
-                onScreenOffTimeoutCmd(static_cast<uint16_t>(sec));
+            long sec = 0;
+            if (parseIntPayload(cmd.payload, sec)) {
+                if (sec < 0) sec = 0;
+                if (sec > 3600) sec = 3600;
+                {
+                    LockGuard lock(_impl->mutex);
+                    _impl->cachedScreenOffSec = static_cast<uint16_t>(sec);
+                }
+                if (onScreenOffTimeoutCmd) {
+                    onScreenOffTimeoutCmd(static_cast<uint16_t>(sec));
+                }
             }
         } else if (std::strcmp(cmd.entity, "countdown") == 0) {
-            long mins = std::strtol(cmd.payload, nullptr, 10);
-            if (mins < 0) mins = 0;
-            if (mins > 1440) mins = 1440;
-            if (onCountdownCmd) {
-                onCountdownCmd(static_cast<uint32_t>(mins) * 60UL);
+            long mins = 0;
+            if (parseIntPayload(cmd.payload, mins)) {
+                if (mins < 0) mins = 0;
+                if (mins > 1440) mins = 1440;
+                if (onCountdownCmd) {
+                    onCountdownCmd(static_cast<uint32_t>(mins) * 60UL);
+                }
             }
         } else if (std::strcmp(cmd.entity, "fan_speed") == 0) {
-            long pct = std::strtol(cmd.payload, nullptr, 10);
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
-            if (onFanCmd) {
-                onFanCmd(static_cast<uint8_t>(pct));
+            long pct = 0;
+            if (parseIntPayload(cmd.payload, pct)) {
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                if (onFanCmd) {
+                    onFanCmd(static_cast<uint8_t>(pct));
+                }
             }
         } else if (std::strcmp(cmd.entity, "clear_faults") == 0) {
-            if (onFaultClearCmd) onFaultClearCmd();
+            if (strcasecmp(cmd.payload, "PRESS") == 0 && onFaultClearCmd) onFaultClearCmd();
         } else if (std::strcmp(cmd.entity, "wake_display") == 0) {
-            if (onWakeDisplayCmd) onWakeDisplayCmd();
+            if (strcasecmp(cmd.payload, "PRESS") == 0 && onWakeDisplayCmd) onWakeDisplayCmd();
         } else if (std::strcmp(cmd.entity, "reboot") == 0) {
-            if (onRebootCmd) onRebootCmd();
+            if (strcasecmp(cmd.payload, "PRESS") == 0 && onRebootCmd) onRebootCmd();
         } else if (std::strcmp(cmd.entity, "unlatch_safety") == 0) {
-            if (onSafetyUnlatchCmd) onSafetyUnlatchCmd();
+            if (strcasecmp(cmd.payload, "PRESS") == 0 && onSafetyUnlatchCmd) onSafetyUnlatchCmd();
         } else if (std::strcmp(cmd.entity, "arm_cutoff") == 0) {
             bool en = false;
             if (parseBoolPayload(cmd.payload, en)) {
@@ -1110,13 +1187,14 @@ void MqttHa::publishImmediate(const PsuTelemetry& telem,
     bool connected = false;
     {
         LockGuard lock(_impl->mutex);
-        connected = _impl->status.connected;
-        if (!connected) {
+        // Do not publish to a retiring client while configDirty awaits restart in loop()
+        if (_impl->configDirty || !_impl->status.connected) {
             _impl->immediatePubNeeded = true;
             return;
         }
+        connected = _impl->status.connected;
     }
-    if (!_impl->publishState(telem, disp, wifi, countdownSec, armState, armCutoffRemainSec)) {
+    if (connected && !_impl->publishState(telem, disp, wifi, countdownSec, armState, armCutoffRemainSec)) {
         LockGuard lock(_impl->mutex);
         _impl->immediatePubNeeded = true;
     }

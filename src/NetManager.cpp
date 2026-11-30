@@ -49,7 +49,8 @@ struct LockGuard {
 };
 
 wifi_power_t mapTxPower(int8_t dbm) {
-    if (dbm >= 19) return WIFI_POWER_19_5dBm;
+    if (dbm >= 20) return WIFI_POWER_20dBm;
+    if (dbm == 19) return WIFI_POWER_19_5dBm;
     if (dbm == 18) return WIFI_POWER_18_5dBm;
     if (dbm == 17) return WIFI_POWER_17dBm;
     if (dbm >= 15) return WIFI_POWER_15dBm;
@@ -170,10 +171,11 @@ struct NetManager::Impl {
     char     sntpServer[64]     = "pool.ntp.org";
 
     // Async user WiFi scan state (guarded by mutex; radio APIs executed ONLY on loopTask outside mutex)
-    bool     scanRequested      = false;
-    bool     scanInProgress     = false;
-    bool     scanForcedStaMode  = false;
-    uint32_t scanStartedMs      = 0;
+    bool     scanRequested       = false;
+    bool     scanInProgress      = false;
+    bool     scanForcedStaMode   = false;
+    bool     scanDisconnectedSta = false;
+    uint32_t scanStartedMs       = 0;
     String   cachedScanJson;
     uint32_t cachedScanMs       = 0;
     bool     cachedScanConsumed = true;
@@ -282,6 +284,10 @@ struct NetManager::Impl {
             {
                 LockGuard lock(mutex);
                 status.apActive = true;
+                if (status.staConnected) {
+                    // Reset AP auto-off countdown whenever SoftAP is started while STA is connected
+                    staConnectedAtMs = millis();
+                }
                 copyStr(status.apIp, sizeof(status.apIp), ipBuf);
                 copyStr(status.apSsid, sizeof(status.apSsid), apSsid);
             }
@@ -326,9 +332,32 @@ struct NetManager::Impl {
         }
     }
 
+    void scheduleReconnectOnFailure(const char* context) {
+        uint32_t retryInMs = 0;
+        bool     scheduled = false;
+        {
+            LockGuard lock(mutex);
+            if (staWanted && !status.staConnected && !reconnectScheduled) {
+                const uint32_t nowMs = millis();
+                roamHandoffActive    = false;
+                retryInMs            = backoffMs;
+                reconnectScheduled   = true;
+                nextReconnectMs      = nowMs + backoffMs;
+                backoffMs            = std::min(backoffMs * 2UL, BACKOFF_MAX_MS);
+                scheduled            = true;
+            }
+        }
+        if (scheduled) {
+            Serial.printf("[NetManager] STA connect (%s) failed synchronously, retry in %lu ms\n",
+                          context ? context : "sta",
+                          static_cast<unsigned long>(retryInMs));
+        }
+    }
+
     // Must be called on loopTask WITHOUT holding mutex.
     // Layer 1: Strongest BSSID selection + 802.11k/v (or strict BSSID lock / roam override).
-    static void connectStaWithPolicy(const WifiConfig& cfg,
+    // Returns false if driver config or esp_wifi_connect() failed synchronously (caller must reschedule backoff).
+    static bool connectStaWithPolicy(const WifiConfig& cfg,
                                      const uint8_t* overrideBssid = nullptr,
                                      uint8_t overrideChannel = 0) {
         WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
@@ -338,24 +367,64 @@ struct NetManager::Impl {
         const bool useOverride = (overrideBssid != nullptr) && isNonZeroMac(overrideBssid);
         const bool useLock     = !useOverride && cfg.bssidLock && parseMacBytes(cfg.lockedBssid, lockedBytes);
 
-        const uint8_t* targetBssid = useOverride ? overrideBssid : (useLock ? lockedBytes : nullptr);
-        const int32_t  targetCh    = useOverride ? static_cast<int32_t>(overrideChannel) : 0;
+        if (useOverride) {
+            // Mesh roam handoff: configure wifi_config_t directly via esp_wifi_set_config +
+            // esp_wifi_connect() instead of calling esp_wifi_disconnect() followed by WiFi.begin()
+            // (which triggers STAClass::connect()'s blocking 1s disconnect(true, 1000) double-disconnect).
+            wifi_config_t staCfg{};
+            if (esp_wifi_get_config(WIFI_IF_STA, &staCfg) != ESP_OK) {
+                std::memset(&staCfg, 0, sizeof(staCfg));
+                const size_t ssidLen = std::min(std::strlen(cfg.staSsid), sizeof(staCfg.sta.ssid));
+                const size_t passLen = std::min(std::strlen(cfg.staPass), sizeof(staCfg.sta.password));
+                std::memcpy(staCfg.sta.ssid, cfg.staSsid, ssidLen);
+                std::memcpy(staCfg.sta.password, cfg.staPass, passLen);
+                staCfg.sta.threshold.rssi  = -127;
+                staCfg.sta.pmf_cfg.capable = true;
+            }
+            staCfg.sta.scan_method       = WIFI_ALL_CHANNEL_SCAN;
+            staCfg.sta.sort_method       = WIFI_CONNECT_AP_BY_SIGNAL;
+            staCfg.sta.failure_retry_cnt = 3;
+            staCfg.sta.bssid_set         = true;
+            std::memcpy(staCfg.sta.bssid, overrideBssid, 6);
+            staCfg.sta.channel           = overrideChannel;
+            staCfg.sta.rm_enabled        = 0;
+            staCfg.sta.btm_enabled       = 0;
 
-        // Populate Arduino WiFi STA config without starting connect yet
-        WiFi.begin(cfg.staSsid, cfg.staPass, targetCh, targetBssid, false);
+            esp_wifi_disconnect();
+            const esp_err_t cfgErr = esp_wifi_set_config(WIFI_IF_STA, &staCfg);
+            if (cfgErr != ESP_OK) {
+                Serial.printf("[NetManager] Roam esp_wifi_set_config failed (err=%d)\n",
+                              static_cast<int>(cfgErr));
+                return false;
+            }
+            applyRadioTuning(cfg.txPowerDbm);
+            const esp_err_t connErr = esp_wifi_connect();
+            if (connErr != ESP_OK) {
+                Serial.printf("[NetManager] Roam esp_wifi_connect failed (err=%d)\n",
+                              static_cast<int>(connErr));
+                return false;
+            }
+            return true;
+        }
+
+        const uint8_t* targetBssid = useLock ? lockedBytes : nullptr;
+        const int32_t  targetCh    = 0;
+
+        // Populate Arduino WiFi STA config without starting connect yet.
+        // Use WiFi.STA.begin/connect directly so we get an unambiguous bool instead of
+        // WiFi.begin() returning stale WL_CONNECT_FAILED from a previous disconnect.
+        if (!WiFi.STA.begin() ||
+            !WiFi.STA.connect(cfg.staSsid, cfg.staPass, targetCh, targetBssid, false)) {
+            Serial.println("[NetManager] WiFi.STA.connect config failed");
+            return false;
+        }
 
         wifi_config_t staCfg{};
         if (esp_wifi_get_config(WIFI_IF_STA, &staCfg) == ESP_OK) {
             staCfg.sta.scan_method       = WIFI_ALL_CHANNEL_SCAN;
             staCfg.sta.sort_method       = WIFI_CONNECT_AP_BY_SIGNAL;
             staCfg.sta.failure_retry_cnt = 3;
-            if (useOverride) {
-                staCfg.sta.bssid_set   = true;
-                std::memcpy(staCfg.sta.bssid, overrideBssid, 6);
-                staCfg.sta.channel     = overrideChannel;
-                staCfg.sta.rm_enabled  = 0;
-                staCfg.sta.btm_enabled = 0;
-            } else if (useLock) {
+            if (useLock) {
                 staCfg.sta.bssid_set   = true;
                 std::memcpy(staCfg.sta.bssid, lockedBytes, 6);
                 staCfg.sta.channel     = 0;
@@ -369,11 +438,22 @@ struct NetManager::Impl {
                 staCfg.sta.rm_enabled  = 1;
                 staCfg.sta.btm_enabled = 1;
             }
-            esp_wifi_set_config(WIFI_IF_STA, &staCfg);
+            const esp_err_t cfgErr = esp_wifi_set_config(WIFI_IF_STA, &staCfg);
+            if (cfgErr != ESP_OK) {
+                Serial.printf("[NetManager] esp_wifi_set_config failed (err=%d)\n",
+                              static_cast<int>(cfgErr));
+                return false;
+            }
         }
 
         applyRadioTuning(cfg.txPowerDbm);
-        esp_wifi_connect();
+        const esp_err_t connErr = esp_wifi_connect();
+        if (connErr != ESP_OK) {
+            Serial.printf("[NetManager] esp_wifi_connect failed (err=%d)\n",
+                          static_cast<int>(connErr));
+            return false;
+        }
+        return true;
     }
 
     // Must be called on loopTask WITHOUT holding mutex
@@ -392,6 +472,7 @@ struct NetManager::Impl {
 
         const char* host = (cfg.hostname[0] != '\0') ? cfg.hostname : "mynova";
         WiFi.setHostname(host);
+        WiFi.STA.setHostname(host);
 
         if (cfg.useStaticIp) {
             IPAddress ip, gw, sn, dns;
@@ -410,7 +491,9 @@ struct NetManager::Impl {
             WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, INADDR_NONE);
         }
 
-        connectStaWithPolicy(cfg);
+        if (!connectStaWithPolicy(cfg)) {
+            scheduleReconnectOnFailure("startSta");
+        }
         Serial.printf("[NetManager] Connecting STA to SSID=%s (TX=%d dBm, bssidLock=%d)\n",
                       cfg.staSsid, static_cast<int>(cfg.txPowerDbm), cfg.bssidLock ? 1 : 0);
     }
@@ -534,10 +617,18 @@ struct NetManager::Impl {
 
         {
             LockGuard lock(mutex);
+            const uint32_t nowMs = millis();
             scanInProgress     = false;
             cachedScanJson     = std::move(jsonOut);
-            cachedScanMs       = millis();
+            cachedScanMs       = nowMs;
             cachedScanConsumed = false;
+            if (scanDisconnectedSta) {
+                scanDisconnectedSta = false;
+                if (staWanted && !status.staConnected && !reconnectScheduled) {
+                    reconnectScheduled = true;
+                    nextReconnectMs    = nowMs + BACKOFF_INITIAL_MS;
+                }
+            }
         }
     }
 
@@ -658,10 +749,11 @@ struct NetManager::Impl {
             copyStr(status.ssid, sizeof(status.ssid), wifiCfg.staSsid);
 
             if (scanInProgress || roamScanInProgress) {
-                cancelScan         = true;
-                scanInProgress     = false;
-                roamScanInProgress = false;
-                scanForcedStaMode  = false;
+                cancelScan          = true;
+                scanInProgress      = false;
+                roamScanInProgress  = false;
+                scanForcedStaMode   = false;
+                scanDisconnectedSta = false;
             }
             scanRequested     = false;
             lowRssiSinceMs    = 0;
@@ -680,6 +772,7 @@ struct NetManager::Impl {
         }
 
         if (cancelScan) {
+            esp_wifi_scan_stop();
             WiFi.scanDelete();
         }
 
@@ -735,6 +828,7 @@ NetManager::~NetManager() {
             esp_sntp_stop();
         }
         if (_impl->scanInProgress || _impl->roamScanInProgress) {
+            esp_wifi_scan_stop();
             WiFi.scanDelete();
         }
         delete _impl;
@@ -761,6 +855,10 @@ bool NetManager::begin(const WifiConfig& wifiCfg, const NtpConfig& ntpCfg) {
         });
     }
 
+    // Set hostname BEFORE first WiFi.mode(WIFI_STA) so esp_netif_set_hostname() applies it to DHCP Option 12
+    const char* host = (wifiCfg.hostname[0] != '\0') ? wifiCfg.hostname : "mynova";
+    WiFi.setHostname(host);
+
     // Initialize radio to read MAC address cleanly (outside mutex)
     WiFi.mode(WIFI_STA);
     Impl::applyRadioTuning(wifiCfg.txPowerDbm);
@@ -782,9 +880,9 @@ bool NetManager::begin(const WifiConfig& wifiCfg, const NtpConfig& ntpCfg) {
 
 void NetManager::applyWifiConfig(const WifiConfig& wifiCfg) {
     WifiConfig prev;
-    bool staWantedNow = false;
-    bool staConnNow   = false;
-    bool apActiveNow  = false;
+    bool staWantedNow    = false;
+    bool staCredsChanged = false;
+    bool apChanged       = false;
     {
         LockGuard lock(_impl->mutex);
         // Return early when WiFi config is unchanged so unrelated config saves
@@ -793,34 +891,37 @@ void NetManager::applyWifiConfig(const WifiConfig& wifiCfg) {
             return;
         }
 
-        prev                    = _impl->wifiCfg;
-        _impl->wifiCfg          = wifiCfg;
-        _impl->apRecoveryForced = false;
-        _impl->apManualOverride = false;
-        _impl->apFallbackActive = false;
-        _impl->lowRssiSinceMs   = 0;
-        staWantedNow            = _impl->staWanted;
-        staConnNow              = _impl->status.staConnected;
-        apActiveNow             = _impl->status.apActive;
+        prev = _impl->wifiCfg;
+
+        staCredsChanged =
+            prev.staEnabled != wifiCfg.staEnabled ||
+            std::strcmp(prev.staSsid, wifiCfg.staSsid) != 0 ||
+            std::strcmp(prev.staPass, wifiCfg.staPass) != 0 ||
+            prev.useStaticIp != wifiCfg.useStaticIp ||
+            std::strcmp(prev.staticIp, wifiCfg.staticIp) != 0 ||
+            std::strcmp(prev.gateway, wifiCfg.gateway) != 0 ||
+            std::strcmp(prev.subnet, wifiCfg.subnet) != 0 ||
+            std::strcmp(prev.dns, wifiCfg.dns) != 0 ||
+            std::strcmp(prev.hostname, wifiCfg.hostname) != 0 ||
+            prev.bssidLock != wifiCfg.bssidLock ||
+            std::strcmp(prev.lockedBssid, wifiCfg.lockedBssid) != 0;
+
+        apChanged =
+            prev.apEnabled != wifiCfg.apEnabled ||
+            std::strcmp(prev.apSsid, wifiCfg.apSsid) != 0 ||
+            std::strcmp(prev.apPass, wifiCfg.apPass) != 0;
+
+        _impl->wifiCfg = wifiCfg;
+        // Clear rescue/manual AP overrides ONLY when AP or STA credentials actually change,
+        // so editing txPowerDbm or Mesh roam thresholds never kills an active rescue AP.
+        if (apChanged || staCredsChanged) {
+            _impl->apRecoveryForced = false;
+            _impl->apManualOverride = false;
+            _impl->apFallbackActive = false;
+        }
+        _impl->lowRssiSinceMs = 0;
+        staWantedNow          = _impl->staWanted;
     }
-
-    const bool staCredsChanged =
-        prev.staEnabled != wifiCfg.staEnabled ||
-        std::strcmp(prev.staSsid, wifiCfg.staSsid) != 0 ||
-        std::strcmp(prev.staPass, wifiCfg.staPass) != 0 ||
-        prev.useStaticIp != wifiCfg.useStaticIp ||
-        std::strcmp(prev.staticIp, wifiCfg.staticIp) != 0 ||
-        std::strcmp(prev.gateway, wifiCfg.gateway) != 0 ||
-        std::strcmp(prev.subnet, wifiCfg.subnet) != 0 ||
-        std::strcmp(prev.dns, wifiCfg.dns) != 0 ||
-        std::strcmp(prev.hostname, wifiCfg.hostname) != 0 ||
-        prev.bssidLock != wifiCfg.bssidLock ||
-        std::strcmp(prev.lockedBssid, wifiCfg.lockedBssid) != 0;
-
-    const bool apChanged =
-        prev.apEnabled != wifiCfg.apEnabled ||
-        std::strcmp(prev.apSsid, wifiCfg.apSsid) != 0 ||
-        std::strcmp(prev.apPass, wifiCfg.apPass) != 0;
 
     if (staCredsChanged) {
         _impl->reconfigureNetwork();
@@ -833,10 +934,13 @@ void NetManager::applyWifiConfig(const WifiConfig& wifiCfg) {
                 _impl->stopAp();
             }
         }
-        // Reset auto-off countdown if user changed apAutoOffSec while connected
-        if (staConnNow && apActiveNow) {
+        // Reset auto-off countdown using LIVE status.apActive (covers freshly started AP
+        // as well as apAutoOffSec edits while connected).
+        {
             LockGuard lock(_impl->mutex);
-            _impl->staConnectedAtMs = millis();
+            if (_impl->status.staConnected && _impl->status.apActive) {
+                _impl->staConnectedAtMs = millis();
+            }
         }
     }
 }
@@ -900,6 +1004,8 @@ void NetManager::loop() {
 
     // 2. Snapshot deferred flags & timers under a brief mutex lock
     bool       doStartScan        = false;
+    bool       staWantedForScan   = false;
+    bool       staConnForScan     = false;
     bool       doPollScan         = false;
     uint32_t   scanStartedMs      = 0;
     bool       doStartRoamScan    = false;
@@ -947,6 +1053,8 @@ void NetManager::loop() {
         } else if (_impl->scanRequested) {
             _impl->scanRequested = false;
             doStartScan          = true;
+            staWantedForScan     = _impl->staWanted;
+            staConnForScan       = _impl->status.staConnected;
         }
 
         if (_impl->mdnsNeedsStop) {
@@ -1133,46 +1241,61 @@ void NetManager::loop() {
             if (onMeshRoam) {
                 onMeshRoam(roamOldBssid, bestBssid, liveRssi, static_cast<int8_t>(bestRssi));
             }
-            esp_wifi_disconnect();
-            Impl::connectStaWithPolicy(roamCfg, bestBytes, bestChannel);
+            if (!Impl::connectStaWithPolicy(roamCfg, bestBytes, bestChannel)) {
+                _impl->scheduleReconnectOnFailure("roam");
+            }
         }
     };
 
     // 3. Execute deferred user scan or Layer 2 roam scan OUTSIDE mutex (never blocks network_event task)
     if (doStartScan) {
-        bool forcedSta = false;
+        bool forcedSta       = false;
+        bool disconnectedSta = false;
         if (WiFi.getMode() == WIFI_AP) {
             WiFi.mode(WIFI_AP_STA);
             Impl::applyRadioTuning(txPowerDbm);
             forcedSta = true;
+        } else if (!staConnForScan) {
+            // Stop any mid-connect STA association scan before starting a user scan so
+            // ESP-IDF does not reject WiFi.scanNetworks() with ESP_ERR_WIFI_STATE.
+            esp_wifi_disconnect();
+            disconnectedSta = staWantedForScan;
         }
         const int16_t res = WiFi.scanNetworks(true, false);
         if (res == WIFI_SCAN_RUNNING) {
             LockGuard lock(_impl->mutex);
-            _impl->scanInProgress    = true;
-            _impl->scanForcedStaMode = forcedSta;
-            _impl->scanStartedMs     = nowMs;
+            _impl->scanInProgress      = true;
+            _impl->scanForcedStaMode   = forcedSta;
+            _impl->scanDisconnectedSta = disconnectedSta;
+            _impl->scanStartedMs       = nowMs;
         } else if (res >= 0) {
             {
                 LockGuard lock(_impl->mutex);
-                _impl->scanForcedStaMode = forcedSta;
+                _impl->scanForcedStaMode   = forcedSta;
+                _impl->scanDisconnectedSta = disconnectedSta;
             }
             _impl->harvestScanResults(res);
         } else {
+            esp_wifi_scan_stop();
             WiFi.scanDelete();
             bool restoreAp = false;
             {
                 LockGuard lock(_impl->mutex);
-                _impl->scanInProgress    = false;
-                _impl->scanForcedStaMode = false;
+                _impl->scanInProgress      = false;
+                _impl->scanForcedStaMode   = false;
+                _impl->scanDisconnectedSta = false;
                 if (forcedSta && !_impl->staWanted && _impl->status.apActive) {
                     restoreAp = true;
                 }
-                if (_impl->cachedScanJson.isEmpty()) {
-                    _impl->cachedScanJson = "{\"scanning\":false,\"networks\":[]}";
-                }
+                // Always replace cachedScanJson on failure so stale networks are never served as fresh
+                _impl->cachedScanJson     = "{\"scanning\":false,\"error\":\"WiFi scan failed\",\"networks\":[]}";
                 _impl->cachedScanMs       = nowMs;
                 _impl->cachedScanConsumed = false;
+                if (disconnectedSta && _impl->staWanted && !_impl->status.staConnected &&
+                    !_impl->reconnectScheduled) {
+                    _impl->reconnectScheduled = true;
+                    _impl->nextReconnectMs    = nowMs + BACKOFF_INITIAL_MS;
+                }
             }
             if (restoreAp) {
                 WiFi.mode(WIFI_AP);
@@ -1184,6 +1307,8 @@ void NetManager::loop() {
         if (n >= 0) {
             _impl->harvestScanResults(n);
         } else if (n == WIFI_SCAN_FAILED || (nowMs - scanStartedMs) >= SCAN_TIMEOUT_MS) {
+            const bool timedOut = (n != WIFI_SCAN_FAILED);
+            esp_wifi_scan_stop();
             WiFi.scanDelete();
             bool restoreAp = false;
             {
@@ -1195,11 +1320,19 @@ void NetManager::loop() {
                         restoreAp = true;
                     }
                 }
-                if (_impl->cachedScanJson.isEmpty()) {
-                    _impl->cachedScanJson = "{\"scanning\":false,\"networks\":[]}";
-                }
+                const bool hadDisconnect   = _impl->scanDisconnectedSta;
+                _impl->scanDisconnectedSta = false;
+                // Always replace cachedScanJson on failure/timeout so stale networks are never served as fresh
+                _impl->cachedScanJson     = timedOut
+                                                ? "{\"scanning\":false,\"error\":\"WiFi scan timed out\",\"networks\":[]}"
+                                                : "{\"scanning\":false,\"error\":\"WiFi scan failed\",\"networks\":[]}";
                 _impl->cachedScanMs       = nowMs;
                 _impl->cachedScanConsumed = false;
+                if (hadDisconnect && _impl->staWanted && !_impl->status.staConnected &&
+                    !_impl->reconnectScheduled) {
+                    _impl->reconnectScheduled = true;
+                    _impl->nextReconnectMs    = nowMs + BACKOFF_INITIAL_MS;
+                }
             }
             if (restoreAp) {
                 WiFi.mode(WIFI_AP);
@@ -1221,6 +1354,7 @@ void NetManager::loop() {
         } else if (res >= 0) {
             finishRoamScan(res);
         } else {
+            esp_wifi_scan_stop();
             WiFi.scanDelete();
             LockGuard lock(_impl->mutex);
             _impl->roamScanInProgress = false;
@@ -1232,6 +1366,7 @@ void NetManager::loop() {
         if (n >= 0) {
             finishRoamScan(n);
         } else if (n == WIFI_SCAN_FAILED || (nowMs - roamScanStartedMs) >= SCAN_TIMEOUT_MS) {
+            esp_wifi_scan_stop();
             WiFi.scanDelete();
             LockGuard lock(_impl->mutex);
             _impl->roamScanInProgress = false;
@@ -1267,7 +1402,9 @@ void NetManager::loop() {
 
     // 5. STA reconnect OUTSIDE mutex (restores bssid_set=false & 802.11k/v unless bssidLock enabled)
     if (doReconnect) {
-        Impl::connectStaWithPolicy(reconnCfg, nullptr, 0);
+        if (!Impl::connectStaWithPolicy(reconnCfg, nullptr, 0)) {
+            _impl->scheduleReconnectOnFailure("reconnect");
+        }
     }
 
     // 6. Fallback SoftAP & Auto-off AP OUTSIDE mutex
