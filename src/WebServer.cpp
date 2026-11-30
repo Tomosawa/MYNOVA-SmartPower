@@ -4,14 +4,18 @@
 #include <ArduinoJson.h>
 #include <ESPAsyncWebServer.h>
 #include <Update.h>
+#include <WiFi.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <esp_app_format.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_rom_crc.h>
@@ -19,6 +23,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <mbedtls/base64.h>
 #include <mbedtls/build_info.h>
 #if MBEDTLS_VERSION_MAJOR >= 4
 #include <psa/crypto.h>
@@ -28,6 +33,7 @@
 #include <memory>
 #include <new>
 #include <strings.h>
+#include <vector>
 
 #include "ConfigStore.h"
 #include "DisplayUI.h"
@@ -437,29 +443,39 @@ RepeatType parseRepeatType(JsonVariantConst v) {
 enum class PendingAction : uint8_t {
     NONE = 0,
     REBOOT,
+    OTA_REBOOT,
     FACTORY_RESET
 };
 
+constexpr size_t OTA_HEADER_CAPTURE_LEN =
+    sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t);
+
 struct OtaRequestState {
-    bool ownsSession  = false;
-    bool success      = false;
-    bool authFailed   = false;
-    bool originFailed = false;
-    bool busy         = false;
-    char error[96]    = "";
+    bool    ownsSession     = false;
+    bool    success         = false;
+    bool    authFailed      = false;
+    bool    originFailed    = false;
+    bool    busy            = false;
+    int     errorCode       = 400;
+    char    error[96]       = "";
+    uint8_t headerBuf[OTA_HEADER_CAPTURE_LEN] = {};
+    size_t  headerCaptured  = 0;
+    bool    headerValidated = false;
 };
 
 struct OtaChunkBuffer {
-    uint8_t* data         = nullptr;
-    size_t   capacity     = 0;
-    size_t   length       = 0;
-    bool     exactSize    = true;
-    bool     overflow     = false;
-    bool     allocErr     = false;
-    bool     authFailed   = false;
-    bool     originFailed = false;
-    bool     noSession    = false;
-    bool     verifying    = false;
+    uint8_t* data            = nullptr;
+    size_t   capacity        = 0;
+    size_t   length          = 0;
+    bool     exactSize       = true;
+    bool     overflow        = false;
+    bool     allocErr        = false;
+    bool     authFailed      = false;
+    bool     originFailed    = false;
+    bool     noSession       = false;
+    bool     verifying       = false;
+    bool     busy            = false;
+    bool     holdsFlightLock = false;
 
     ~OtaChunkBuffer() {
         delete[] data;
@@ -467,11 +483,189 @@ struct OtaChunkBuffer {
     }
 };
 
-void cleanupOtaChunkBuffer(AsyncWebServerRequest* req) {
-    if (!req || !req->_tempObject) return;
-    auto* buf = static_cast<OtaChunkBuffer*>(req->_tempObject);
-    req->_tempObject = nullptr;
-    delete buf;
+// Constant-time byte comparison of two exact strings (avoids early-exit timing oracle)
+bool constantTimeEqual(const char* a, size_t aLen, const char* b, size_t bLen) {
+    if (!a || !b) return false;
+    uint8_t diff = (aLen != bLen) ? 1u : 0u;
+    for (size_t i = 0; i < bLen; ++i) {
+        const uint8_t ca = (aLen > 0) ? static_cast<uint8_t>(a[i < aLen ? i : 0]) : 0u;
+        const uint8_t cb = static_cast<uint8_t>(b[i]);
+        diff |= static_cast<uint8_t>(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+// Strict RFC 7617 HTTP Basic Auth verifier with exact case-sensitive, constant-time Base64 comparison.
+// Replaces ESPAsyncWebServer's req->authenticate() which uses case-insensitive Base64 matching.
+bool verifyBasicAuthHeader(const AsyncWebServerRequest* req, const AuthConfig& a) {
+    if (!a.enabled || a.user[0] == '\0') {
+        return true;
+    }
+    if (!req || !req->hasHeader("Authorization")) {
+        return false;
+    }
+
+    const String hdr = req->header("Authorization");
+    if (hdr.length() < 6) {
+        return false;
+    }
+    const char* s = hdr.c_str();
+    if (strncasecmp(s, "Basic", 5) != 0 || s[5] != ' ') {
+        return false;
+    }
+
+    const char* token = s + 6;
+    while (*token == ' ') {
+        ++token;
+    }
+    size_t tokenLen = std::strlen(token);
+    while (tokenLen > 0 && (token[tokenLen - 1] == ' ' || token[tokenLen - 1] == '\t')) {
+        --tokenLen;
+    }
+    if (tokenLen == 0) {
+        return false;
+    }
+
+    char plain[sizeof(a.user) + sizeof(a.pass) + 2];
+    const int plainLen = std::snprintf(plain, sizeof(plain), "%s:%s", a.user, a.pass);
+    if (plainLen <= 0 || static_cast<size_t>(plainLen) >= sizeof(plain)) {
+        return false;
+    }
+
+    unsigned char expectedB64[160];
+    size_t expectedLen = 0;
+    const int rc = mbedtls_base64_encode(expectedB64, sizeof(expectedB64), &expectedLen,
+                                         reinterpret_cast<const unsigned char*>(plain),
+                                         static_cast<size_t>(plainLen));
+    volatile char* pWipe = plain;
+    for (size_t i = 0; i < sizeof(plain); ++i) {
+        pWipe[i] = 0;
+    }
+    if (rc != 0 || expectedLen == 0) {
+        return false;
+    }
+
+    const bool ok = constantTimeEqual(token, tokenLen,
+                                      reinterpret_cast<const char*>(expectedB64), expectedLen);
+    volatile unsigned char* bWipe = expectedB64;
+    for (size_t i = 0; i < sizeof(expectedB64); ++i) {
+        bWipe[i] = 0;
+    }
+    return ok;
+}
+
+bool isRunningOtaPendingVerify() {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    if (!running) return false;
+    esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
+    return (esp_ota_get_state_partition(running, &st) == ESP_OK &&
+            st == ESP_OTA_IMG_PENDING_VERIFY);
+}
+
+uint32_t decodeImageFlashSizeBytes(uint8_t spiSize) {
+    if (spiSize >= ESP_IMAGE_FLASH_SIZE_MAX) {
+        return UINT32_MAX;
+    }
+    return (1UL << (20u + spiSize));
+}
+
+bool validateOtaImageHeaderBytes(const uint8_t* data, size_t len, const char*& errMsg) {
+    if (!data || len < 1 || data[0] != ESP_IMAGE_HEADER_MAGIC) {
+        errMsg = "Invalid ESP32 firmware image header";
+        return false;
+    }
+    if (len >= sizeof(esp_image_header_t)) {
+        esp_image_header_t hdr{};
+        std::memcpy(&hdr, data, sizeof(hdr));
+        if (hdr.magic != ESP_IMAGE_HEADER_MAGIC) {
+            errMsg = "Invalid ESP32 firmware image header";
+            return false;
+        }
+        if (static_cast<uint16_t>(hdr.chip_id) != CONFIG_IDF_FIRMWARE_CHIP_ID) {
+            errMsg = "Firmware chip ID mismatch (expected ESP32-S3)";
+            return false;
+        }
+        const uint32_t imgFlashBytes = decodeImageFlashSizeBytes(hdr.spi_size);
+        if (imgFlashBytes == 0 || imgFlashBytes > ESP.getFlashChipSize()) {
+            errMsg = "Firmware flash size exceeds device flash";
+            return false;
+        }
+    }
+    if (len >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(uint32_t)) {
+        uint32_t appMagic = 0;
+        std::memcpy(&appMagic, data + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t),
+                    sizeof(appMagic));
+        if (appMagic != ESP_APP_DESC_MAGIC_WORD) {
+            errMsg = "Invalid app image (factory.bin not allowed; use *_ota.bin)";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validateOtaHeaderBuffer(const uint8_t* buf, size_t len, const char*& errMsg) {
+    if (!validateOtaImageHeaderBytes(buf, len, errMsg)) {
+        return false;
+    }
+    if (len < OTA_HEADER_CAPTURE_LEN) {
+        errMsg = "Firmware image too small";
+        return false;
+    }
+    esp_image_header_t hdr{};
+    std::memcpy(&hdr, buf, sizeof(hdr));
+    esp_app_desc_t desc{};
+    std::memcpy(&desc, buf + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t), sizeof(desc));
+    if (desc.magic_word != ESP_APP_DESC_MAGIC_WORD) {
+        errMsg = "Invalid app image (factory.bin not allowed; use *_ota.bin)";
+        return false;
+    }
+    const esp_err_t validErr = esp_ota_check_image_validity(ESP_PARTITION_TYPE_APP, &hdr, &desc);
+    if (validErr != ESP_OK) {
+        errMsg = (validErr == ESP_ERR_OTA_SPI_MODE_MISMATCH)
+                     ? "Firmware SPI flash mode mismatch"
+                     : "Firmware image invalid for this chip";
+        return false;
+    }
+    return true;
+}
+
+bool validateOtaPartitionImage(const esp_partition_t* part, const char*& errMsg) {
+    if (!part) {
+        errMsg = "No OTA update partition available";
+        return false;
+    }
+    esp_image_header_t hdr{};
+    if (esp_partition_read(part, 0, &hdr, sizeof(hdr)) != ESP_OK) {
+        errMsg = "Failed to read firmware image header";
+        return false;
+    }
+    if (hdr.magic != ESP_IMAGE_HEADER_MAGIC) {
+        errMsg = "Invalid ESP32 firmware image header";
+        return false;
+    }
+    if (static_cast<uint16_t>(hdr.chip_id) != CONFIG_IDF_FIRMWARE_CHIP_ID) {
+        errMsg = "Firmware chip ID mismatch (expected ESP32-S3)";
+        return false;
+    }
+    const uint32_t imgFlashBytes = decodeImageFlashSizeBytes(hdr.spi_size);
+    if (imgFlashBytes == 0 || imgFlashBytes > ESP.getFlashChipSize()) {
+        errMsg = "Firmware flash size exceeds device flash";
+        return false;
+    }
+    esp_app_desc_t desc{};
+    if (esp_ota_get_partition_description(part, &desc) != ESP_OK ||
+        desc.magic_word != ESP_APP_DESC_MAGIC_WORD) {
+        errMsg = "Invalid app image (factory.bin not allowed; use *_ota.bin)";
+        return false;
+    }
+    const esp_err_t validErr = esp_ota_check_image_validity(ESP_PARTITION_TYPE_APP, &hdr, &desc);
+    if (validErr != ESP_OK) {
+        errMsg = (validErr == ESP_ERR_OTA_SPI_MODE_MISMATCH)
+                     ? "Firmware SPI flash mode mismatch"
+                     : "Firmware image invalid for this chip";
+        return false;
+    }
+    return true;
 }
 
 bool isValidHexString(const char* s, size_t expectedLen) {
@@ -631,9 +825,11 @@ void populateConfigJson(JsonObject root, const AppConfig& cfg) {
     w["staEnabled"]       = cfg.wifi.staEnabled;
     w["ssid"]             = cfg.wifi.staSsid;
     w["hasPassword"]      = (cfg.wifi.staPass[0] != '\0');
-    w["txPowerDbm"]       = (cfg.wifi.txPowerDbm >= 19)
-                                ? 19.5f
-                                : (cfg.wifi.txPowerDbm <= 8 ? 8.5f : static_cast<float>(cfg.wifi.txPowerDbm));
+    w["txPowerDbm"]       = (cfg.wifi.txPowerDbm >= 20)
+                                ? 20.0f
+                                : (cfg.wifi.txPowerDbm == 19
+                                       ? 19.5f
+                                       : (cfg.wifi.txPowerDbm <= 8 ? 8.5f : static_cast<float>(cfg.wifi.txPowerDbm)));
     w["staticIp"]         = cfg.wifi.useStaticIp;
     w["ip"]               = cfg.wifi.staticIp;
     w["gateway"]          = cfg.wifi.gateway;
@@ -736,15 +932,21 @@ void applyConfigJsonToAppConfig(JsonObjectConst doc, AppConfig& cfg, bool preser
         if (!d["wakeOnLoad"].isNull())  cfg.display.wakeOnLoad  = d["wakeOnLoad"].as<bool>();
         if (!d["loadDeltaW"].isNull())  cfg.display.loadDeltaW  = d["loadDeltaW"].as<float>();
         if (!d["nightMode"].isNull())   cfg.display.nightMode   = d["nightMode"].as<bool>();
+        auto clampHour = [](JsonVariantConst v) -> uint8_t {
+            int h = v.as<int>();
+            if (h < 0) h = 0;
+            if (h > 23) h = 23;
+            return static_cast<uint8_t>(h);
+        };
         if (!d["nightStart"].isNull()) {
-            cfg.display.nightStartHour = d["nightStart"].as<uint8_t>();
+            cfg.display.nightStartHour = clampHour(d["nightStart"]);
         } else if (!d["nightStartHour"].isNull()) {
-            cfg.display.nightStartHour = d["nightStartHour"].as<uint8_t>();
+            cfg.display.nightStartHour = clampHour(d["nightStartHour"]);
         }
         if (!d["nightEnd"].isNull()) {
-            cfg.display.nightEndHour = d["nightEnd"].as<uint8_t>();
+            cfg.display.nightEndHour = clampHour(d["nightEnd"]);
         } else if (!d["nightEndHour"].isNull()) {
-            cfg.display.nightEndHour = d["nightEndHour"].as<uint8_t>();
+            cfg.display.nightEndHour = clampHour(d["nightEndHour"]);
         }
     }
 
@@ -948,8 +1150,8 @@ void applyConfigJsonToAppConfig(JsonObjectConst doc, AppConfig& cfg, bool preser
             if (v < 0) v = 0;
             if (v > 100) v = 100;
             cfg.fan.manualPct = static_cast<uint8_t>(v);
-            cfg.fanTargetPct  = static_cast<uint8_t>(v);
         }
+        cfg.fanTargetPct = (cfg.fan.mode == FanMode::MANUAL) ? cfg.fan.manualPct : 0;
         if (!f["keepAliveSec"].isNull()) {
             int v = f["keepAliveSec"].as<int>();
             if (v <= 0) {
@@ -1026,7 +1228,8 @@ void populateTasksJson(JsonObject root,
 }  // namespace
 
 struct WebServer::Impl {
-    mutable SemaphoreHandle_t mutex = nullptr;
+    mutable SemaphoreHandle_t mutex    = nullptr;
+    mutable SemaphoreHandle_t sseMutex = nullptr;
 
     AsyncWebServer   server{80};
     AsyncEventSource events{"/api/events"};
@@ -1034,17 +1237,25 @@ struct WebServer::Impl {
     AuthConfig       auth;
     bool             started = false;
 
+    // Safe SSE client tracking (avoids ESPAsyncWebServer 3.12.1 AsyncEventSource::close() UAF)
+    std::vector<AsyncEventSourceClient*> sseClients;
+    std::atomic<uint32_t>                sseAuthGeneration{0};
+    std::atomic<bool>                    sseClosePending{false};
+
     // Deferred system action (allows HTTP 200 response to flush cleanly before restart)
     PendingAction    pendingAction     = PendingAction::NONE;
     uint32_t         pendingActionAtMs = 0;
 
     // Web OTA exclusive session lock (per-request state lives in req->_tempObject)
     bool             otaActive         = false;
+    bool             otaIoBusy         = false;
+    bool             chunkBodyInFlight = false;
 
     // Resumable chunked Web OTA session state (guarded by mutex)
     struct ChunkedOtaSession {
         bool                   active             = false;
         bool                   verifying          = false;
+        bool                   ioBusy             = false;
         const esp_partition_t* part               = nullptr;
         size_t                 totalSize          = 0;
         size_t                 received           = 0;
@@ -1056,6 +1267,7 @@ struct WebServer::Impl {
         void reset() {
             active            = false;
             verifying         = false;
+            ioBusy            = false;
             part              = nullptr;
             totalSize         = 0;
             received          = 0;
@@ -1068,14 +1280,50 @@ struct WebServer::Impl {
     ChunkedOtaSession chunkOta;
 
     Impl() {
-        mutex = xSemaphoreCreateRecursiveMutex();
+        mutex    = xSemaphoreCreateRecursiveMutex();
+        sseMutex = xSemaphoreCreateRecursiveMutex();
     }
 
     ~Impl() {
+        if (sseMutex) {
+            vSemaphoreDelete(sseMutex);
+            sseMutex = nullptr;
+        }
         if (mutex) {
             vSemaphoreDelete(mutex);
             mutex = nullptr;
         }
+    }
+
+    void safeCloseSseClients() {
+        // Never call ESPAsyncWebServer 3.12.1 AsyncEventSource::close(), which UAF-crashes
+        // by erasing from std::list inside a range-for loop during synchronous onDisconnect.
+        LockGuard lock(sseMutex);
+        while (!sseClients.empty()) {
+            AsyncEventSourceClient* c = sseClients.front();
+            const size_t before       = sseClients.size();
+            if (c && c->connected()) {
+                c->close();
+            }
+            if (sseClients.size() == before || (!sseClients.empty() && sseClients.front() == c)) {
+                auto it = std::find(sseClients.begin(), sseClients.end(), c);
+                if (it != sseClients.end()) {
+                    sseClients.erase(it);
+                }
+            }
+        }
+    }
+
+    void releaseOtaChunkBuffer(AsyncWebServerRequest* req) {
+        if (!req || !req->_tempObject) return;
+        auto* buf = static_cast<OtaChunkBuffer*>(req->_tempObject);
+        req->_tempObject = nullptr;
+        if (buf->holdsFlightLock) {
+            LockGuard lock(mutex);
+            chunkBodyInFlight    = false;
+            buf->holdsFlightLock = false;
+        }
+        delete buf;
     }
 
     AuthConfig getAuthSnapshot() const {
@@ -1085,10 +1333,7 @@ struct WebServer::Impl {
 
     bool checkAuth(AsyncWebServerRequest* req) const {
         const AuthConfig a = getAuthSnapshot();
-        if (!a.enabled || a.user[0] == '\0') {
-            return true;
-        }
-        if (req->authenticate(a.user, a.pass)) {
+        if (verifyBasicAuthHeader(req, a)) {
             return true;
         }
         req->requestAuthentication(AsyncAuthType::AUTH_BASIC, AUTH_REALM);
@@ -1282,6 +1527,16 @@ struct WebServer::Impl {
             }
         }
 
+        const bool hasConfigKey = !doc["config"].isNull();
+        const bool hasTasksKey  = !doc["tasks"].isNull();
+        if (hasConfigKey && !doc["config"].is<JsonObject>()) {
+            sendError(req, 400, "Invalid 'config' field (expected object)");
+            return;
+        }
+        if (hasTasksKey && !doc["tasks"].is<JsonObject>()) {
+            sendError(req, 400, "Invalid 'tasks' field (expected object)");
+            return;
+        }
         const bool hasConfig = doc["config"].is<JsonObject>();
         const bool hasTasks  = doc["tasks"].is<JsonObject>();
         if (!hasConfig && !hasTasks) {
@@ -1289,8 +1544,10 @@ struct WebServer::Impl {
             return;
         }
 
+        // Upfront validation of config and tasks BEFORE mutating NVS or Scheduler
+        JsonObjectConst cfgObj;
         if (hasConfig) {
-            JsonObjectConst cfgObj = doc["config"].as<JsonObjectConst>();
+            cfgObj = doc["config"].as<JsonObjectConst>();
             if (cfgObj["wifi"].is<JsonObjectConst>()) {
                 JsonObjectConst w = cfgObj["wifi"].as<JsonObjectConst>();
                 if (w["apPassword"].is<const char*>()) {
@@ -1301,7 +1558,141 @@ struct WebServer::Impl {
                     }
                 }
             }
+        }
 
+        bool hasPeriodArr = false;
+        bool hasCondArr   = false;
+        std::vector<PeriodTask> newPeriodTasks;
+        std::vector<CondTask>   newCondTasks;
+        if (hasTasks) {
+            JsonObjectConst tasksObj = doc["tasks"].as<JsonObjectConst>();
+            if (!tasksObj["period"].isNull() && !tasksObj["period"].is<JsonArrayConst>()) {
+                sendError(req, 400, "Invalid 'tasks.period' field (expected array)");
+                return;
+            }
+            if (!tasksObj["cond"].isNull() && !tasksObj["cond"].is<JsonArrayConst>()) {
+                sendError(req, 400, "Invalid 'tasks.cond' field (expected array)");
+                return;
+            }
+            hasPeriodArr = tasksObj["period"].is<JsonArrayConst>();
+            hasCondArr   = tasksObj["cond"].is<JsonArrayConst>();
+
+            if (deps.scheduler && (hasPeriodArr || hasCondArr)) {
+                // Only replace the task lists whose JSON array keys are explicitly present;
+                // importing {"tasks":{}} preserves all existing scheduled tasks.
+                if (!hasPeriodArr) {
+                    newPeriodTasks = deps.scheduler->getPeriodTasks();
+                }
+                if (!hasCondArr) {
+                    newCondTasks = deps.scheduler->getCondTasks();
+                }
+
+                uint32_t nextId = 1;
+                for (const auto& existing : newPeriodTasks) {
+                    if (existing.id >= nextId) nextId = existing.id + 1;
+                }
+                for (const auto& existing : newCondTasks) {
+                    if (existing.id >= nextId) nextId = existing.id + 1;
+                }
+
+                if (hasPeriodArr) {
+                    JsonArrayConst pArr = tasksObj["period"].as<JsonArrayConst>();
+                    for (JsonVariantConst item : pArr) {
+                        if (newPeriodTasks.size() >= Scheduler::MAX_PERIOD_TASKS) break;
+                        if (!item.is<JsonObjectConst>()) continue;
+                        JsonObjectConst o = item.as<JsonObjectConst>();
+
+                        PeriodTask t;
+                        t.type = !o["taskType"].isNull()
+                                     ? parseTimeTaskType(o["taskType"])
+                                     : (!o["type"].isNull() ? parseTimeTaskType(o["type"])
+                                                            : TimeTaskType::PERIOD);
+                        const int sh = o["startHour"] | 0;
+                        const int sm = o["startMinute"] | 0;
+                        int eh       = o["endHour"] | 0;
+                        int em       = o["endMinute"] | 0;
+                        if (t.type == TimeTaskType::TIMER_OFF && o["endHour"].isNull()) {
+                            eh = sh;
+                            em = sm;
+                        }
+                        if (sh < 0 || sh > 23 || sm < 0 || sm > 59 ||
+                            eh < 0 || eh > 23 || em < 0 || em > 59) {
+                            continue;
+                        }
+                        if (t.type == TimeTaskType::PERIOD && sh == eh && sm == em) {
+                            continue;
+                        }
+                        t.startHour   = static_cast<uint8_t>(sh);
+                        t.startMinute = static_cast<uint8_t>(sm);
+                        t.endHour     = static_cast<uint8_t>(eh);
+                        t.endMinute   = static_cast<uint8_t>(em);
+                        t.repeatType  = !o["repeat"].isNull() ? parseRepeatType(o["repeat"])
+                                                              : parseRepeatType(o["repeatType"]);
+                        t.weekDays    = static_cast<uint8_t>((o["weekDays"] | static_cast<int>(WDAY_ALL)) & 0x7F);
+                        if (t.repeatType == RepeatType::WEEKLY && t.weekDays == 0) {
+                            continue;
+                        }
+                        t.enabled = o["enabled"] | true;
+                        t.started = false;
+                        t.id      = nextId++;
+                        newPeriodTasks.push_back(t);
+                    }
+                }
+
+                if (hasCondArr) {
+                    JsonArrayConst cArr = tasksObj["cond"].as<JsonArrayConst>();
+                    for (JsonVariantConst item : cArr) {
+                        if (newCondTasks.size() >= Scheduler::MAX_COND_TASKS) break;
+                        if (!item.is<JsonObjectConst>()) continue;
+                        JsonObjectConst o = item.as<JsonObjectConst>();
+
+                        CondTask t;
+                        if (o["target"].is<const char*>()) {
+                            t.source = (std::strcmp(o["target"].as<const char*>(), "in") == 0)
+                                           ? CondSource::SRC_INPUT
+                                           : CondSource::SRC_OUTPUT;
+                        } else if (!o["conditionType"].isNull()) {
+                            t.source = (o["conditionType"].as<int>() == 0)
+                                           ? CondSource::SRC_INPUT
+                                           : CondSource::SRC_OUTPUT;
+                        }
+                        if (o["metric"].is<const char*>()) {
+                            t.metric = (std::strcmp(o["metric"].as<const char*>(), "current") == 0)
+                                           ? CondMetric::CURRENT
+                                           : CondMetric::POWER;
+                        } else if (!o["conditionQuantity"].isNull()) {
+                            t.metric = (o["conditionQuantity"].as<int>() == 0)
+                                           ? CondMetric::CURRENT
+                                           : CondMetric::POWER;
+                        }
+                        if (o["op"].is<const char*>()) {
+                            t.compare = (std::strcmp(o["op"].as<const char*>(), "gt") == 0)
+                                            ? CompareOp::GREATER_THAN
+                                            : CompareOp::LESS_THAN;
+                        } else if (!o["compareType"].isNull()) {
+                            t.compare = (o["compareType"].as<int>() == 0)
+                                            ? CompareOp::GREATER_THAN
+                                            : CompareOp::LESS_THAN;
+                        }
+                        t.threshold = !o["value"].isNull() ? o["value"].as<float>()
+                                                           : (o["conditionValue"] | 0.0f);
+                        t.durationMin = !o["minutes"].isNull() ? clampU16(o["minutes"])
+                                                               : static_cast<uint16_t>(o["conditionMinutes"] | 1);
+                        if (!std::isfinite(t.threshold) || t.threshold < 0.0f ||
+                            t.durationMin < 1 || t.durationMin > 1440) {
+                            continue;
+                        }
+                        t.enabled       = o["enabled"] | true;
+                        t.activeSinceMs = 0;
+                        t.id            = nextId++;
+                        newCondTasks.push_back(t);
+                    }
+                }
+            }
+        }
+
+        bool configCommitted = false;
+        if (hasConfig) {
             // Preserve existing stored passwords whenever import omits or leaves them empty
             const bool saved = deps.configStore->updateConfig([&cfgObj](AppConfig& cfg) {
                 applyConfigJsonToAppConfig(cfgObj, cfg, true);
@@ -1310,118 +1701,36 @@ struct WebServer::Impl {
                 sendError(req, 500, "Failed to save imported config");
                 return;
             }
+            configCommitted = true;
         }
 
-        if (hasTasks && deps.scheduler) {
-            JsonObjectConst tasksObj = doc["tasks"].as<JsonObjectConst>();
-            std::vector<PeriodTask> pTasks;
-            std::vector<CondTask>   cTasks;
-            uint32_t nextId = 1;
-
-            if (tasksObj["period"].is<JsonArrayConst>()) {
-                JsonArrayConst pArr = tasksObj["period"].as<JsonArrayConst>();
-                for (JsonVariantConst item : pArr) {
-                    if (pTasks.size() >= Scheduler::MAX_PERIOD_TASKS) break;
-                    if (!item.is<JsonObjectConst>()) continue;
-                    JsonObjectConst o = item.as<JsonObjectConst>();
-
-                    PeriodTask t;
-                    t.type = !o["taskType"].isNull()
-                                 ? parseTimeTaskType(o["taskType"])
-                                 : (!o["type"].isNull() ? parseTimeTaskType(o["type"])
-                                                        : TimeTaskType::PERIOD);
-                    const int sh = o["startHour"] | 0;
-                    const int sm = o["startMinute"] | 0;
-                    int eh       = o["endHour"] | 0;
-                    int em       = o["endMinute"] | 0;
-                    if (t.type == TimeTaskType::TIMER_OFF && o["endHour"].isNull()) {
-                        eh = sh;
-                        em = sm;
-                    }
-                    if (sh < 0 || sh > 23 || sm < 0 || sm > 59 ||
-                        eh < 0 || eh > 23 || em < 0 || em > 59) {
-                        continue;
-                    }
-                    t.startHour   = static_cast<uint8_t>(sh);
-                    t.startMinute = static_cast<uint8_t>(sm);
-                    t.endHour     = static_cast<uint8_t>(eh);
-                    t.endMinute   = static_cast<uint8_t>(em);
-                    t.repeatType  = !o["repeat"].isNull() ? parseRepeatType(o["repeat"])
-                                                          : parseRepeatType(o["repeatType"]);
-                    t.weekDays    = static_cast<uint8_t>((o["weekDays"] | static_cast<int>(WDAY_ALL)) & 0x7F);
-                    if (t.repeatType == RepeatType::WEEKLY && t.weekDays == 0) {
-                        continue;
-                    }
-                    t.enabled = o["enabled"] | true;
-                    t.started = false;
-                    t.id      = nextId++;
-                    pTasks.push_back(t);
-                }
+        auto emitConfigChanged = [this]() {
+            if (deps.postEvent) {
+                AppEvent ev;
+                ev.type   = AppEventType::CONFIG_CHANGED;
+                ev.source = EventSource::WEB;
+                deps.postEvent(ev);
             }
+        };
 
-            if (tasksObj["cond"].is<JsonArrayConst>()) {
-                JsonArrayConst cArr = tasksObj["cond"].as<JsonArrayConst>();
-                for (JsonVariantConst item : cArr) {
-                    if (cTasks.size() >= Scheduler::MAX_COND_TASKS) break;
-                    if (!item.is<JsonObjectConst>()) continue;
-                    JsonObjectConst o = item.as<JsonObjectConst>();
-
-                    CondTask t;
-                    if (o["target"].is<const char*>()) {
-                        t.source = (std::strcmp(o["target"].as<const char*>(), "in") == 0)
-                                       ? CondSource::SRC_INPUT
-                                       : CondSource::SRC_OUTPUT;
-                    } else if (!o["conditionType"].isNull()) {
-                        t.source = (o["conditionType"].as<int>() == 0)
-                                       ? CondSource::SRC_INPUT
-                                       : CondSource::SRC_OUTPUT;
-                    }
-                    if (o["metric"].is<const char*>()) {
-                        t.metric = (std::strcmp(o["metric"].as<const char*>(), "current") == 0)
-                                       ? CondMetric::CURRENT
-                                       : CondMetric::POWER;
-                    } else if (!o["conditionQuantity"].isNull()) {
-                        t.metric = (o["conditionQuantity"].as<int>() == 0)
-                                       ? CondMetric::CURRENT
-                                       : CondMetric::POWER;
-                    }
-                    if (o["op"].is<const char*>()) {
-                        t.compare = (std::strcmp(o["op"].as<const char*>(), "gt") == 0)
-                                        ? CompareOp::GREATER_THAN
-                                        : CompareOp::LESS_THAN;
-                    } else if (!o["compareType"].isNull()) {
-                        t.compare = (o["compareType"].as<int>() == 0)
-                                        ? CompareOp::GREATER_THAN
-                                        : CompareOp::LESS_THAN;
-                    }
-                    t.threshold = !o["value"].isNull() ? o["value"].as<float>()
-                                                       : (o["conditionValue"] | 0.0f);
-                    t.durationMin = !o["minutes"].isNull() ? clampU16(o["minutes"])
-                                                           : static_cast<uint16_t>(o["conditionMinutes"] | 1);
-                    if (!std::isfinite(t.threshold) || t.threshold < 0.0f ||
-                        t.durationMin < 1 || t.durationMin > 1440) {
-                        continue;
-                    }
-                    t.enabled       = o["enabled"] | true;
-                    t.activeSinceMs = 0;
-                    t.id            = nextId++;
-                    cTasks.push_back(t);
-                }
-            }
-
-            deps.scheduler->loadTasks(pTasks, cTasks);
+        if (hasTasks && deps.scheduler && (hasPeriodArr || hasCondArr)) {
+            const auto prevPeriod = deps.scheduler->getPeriodTasks();
+            const auto prevCond   = deps.scheduler->getCondTasks();
+            deps.scheduler->loadTasks(newPeriodTasks, newCondTasks);
             if (!deps.configStore->saveTasks(deps.scheduler->getPeriodTasks(),
                                              deps.scheduler->getCondTasks())) {
+                // Roll back in-RAM tasks and still notify subsystems if config was already committed
+                deps.scheduler->loadTasks(prevPeriod, prevCond);
+                if (configCommitted) {
+                    emitConfigChanged();
+                }
                 sendError(req, 500, "Failed to save imported tasks");
                 return;
             }
         }
 
-        if (deps.postEvent) {
-            AppEvent ev;
-            ev.type   = AppEventType::CONFIG_CHANGED;
-            ev.source = EventSource::WEB;
-            deps.postEvent(ev);
+        if (configCommitted) {
+            emitConfigChanged();
         }
         sendOk(req);
     }
@@ -1657,114 +1966,234 @@ struct WebServer::Impl {
                          uint8_t* data,
                          size_t len,
                          bool final) {
-        bool notifyStart = false;
-        bool notifyStop  = false;
-
         if (index == 0) {
-            LockGuard lock(mutex);
+            bool beginUpdate = false;
+            {
+                LockGuard lock(mutex);
 
-            auto* st = static_cast<OtaRequestState*>(req->_tempObject);
-            if (st) {
-                // Ignore any extra multipart file parts on the same request.
-                return;
-            }
+                auto* st = static_cast<OtaRequestState*>(req->_tempObject);
+                if (st) {
+                    // Ignore any extra multipart file parts on the same request.
+                    return;
+                }
 
-            st = new (std::nothrow) OtaRequestState();
-            if (!st) {
-                return;
-            }
-            req->_tempObject = st;
-            req->onDisconnect([this, req]() {
-                bool aborted = false;
-                {
-                    LockGuard l(mutex);
-                    auto* s = static_cast<OtaRequestState*>(req->_tempObject);
-                    if (s) {
-                        if (s->ownsSession && otaActive && !s->success) {
-                            Update.abort();
-                            otaActive = false;
-                            aborted   = true;
-                            Serial.println("[WebServer] OTA aborted on client disconnect");
+                st = new (std::nothrow) OtaRequestState();
+                if (!st) {
+                    return;
+                }
+                req->_tempObject = st;
+                req->onDisconnect([this, req]() {
+                    bool aborted = false;
+                    {
+                        LockGuard l(mutex);
+                        auto* s = static_cast<OtaRequestState*>(req->_tempObject);
+                        if (s) {
+                            if (s->ownsSession && otaActive && !s->success) {
+                                otaActive = false;
+                                otaIoBusy = false;
+                                aborted   = true;
+                            }
+                            s->ownsSession   = false;
+                            req->_tempObject = nullptr;
+                            delete s;
                         }
-                        s->ownsSession   = false;
-                        req->_tempObject = nullptr;
-                        delete s;
+                    }
+                    if (aborted) {
+                        Update.abort();
+                        Serial.println("[WebServer] OTA aborted on client disconnect");
+                        notifyOtaState(false);
+                    }
+                });
+
+                if (!isSameOrigin(req)) {
+                    st->originFailed = true;
+                    st->errorCode    = 403;
+                    copyStr(st->error, sizeof(st->error), "Cross-origin request forbidden");
+                    return;
+                }
+                const AuthConfig a = auth;
+                if (!verifyBasicAuthHeader(req, a)) {
+                    st->authFailed = true;
+                    st->errorCode  = 401;
+                    copyStr(st->error, sizeof(st->error), "Unauthorized");
+                    return;
+                }
+                if (otaActive || otaIoBusy || chunkOta.active || chunkOta.verifying ||
+                    chunkOta.ioBusy || chunkBodyInFlight) {
+                    // Reject only this concurrent request without touching the in-flight OTA.
+                    st->busy      = true;
+                    st->errorCode = 409;
+                    copyStr(st->error, sizeof(st->error), "OTA already in progress");
+                    return;
+                }
+                if (isRunningOtaPendingVerify()) {
+                    st->errorCode = 409;
+                    copyStr(st->error, sizeof(st->error), "Firmware pending verify; wait 15s before OTA");
+                    return;
+                }
+                // Reject 0-byte uploads before Update.begin() so Update.end(true) never writes nullptr _skipBuffer
+                if (len == 0) {
+                    st->errorCode = 400;
+                    copyStr(st->error, sizeof(st->error), "Empty firmware upload");
+                    return;
+                }
+
+                const size_t cap = std::min(len, OTA_HEADER_CAPTURE_LEN);
+                std::memcpy(st->headerBuf, data, cap);
+                st->headerCaptured = cap;
+
+                const char* hdrErr = nullptr;
+                if (cap >= OTA_HEADER_CAPTURE_LEN) {
+                    if (!validateOtaHeaderBuffer(st->headerBuf, st->headerCaptured, hdrErr)) {
+                        st->errorCode = 400;
+                        copyStr(st->error, sizeof(st->error), hdrErr ? hdrErr : "Invalid ESP32 firmware image header");
+                        return;
+                    }
+                    st->headerValidated = true;
+                } else {
+                    if (!validateOtaImageHeaderBytes(st->headerBuf, st->headerCaptured, hdrErr)) {
+                        st->errorCode = 400;
+                        copyStr(st->error, sizeof(st->error), hdrErr ? hdrErr : "Invalid ESP32 firmware image header");
+                        return;
                     }
                 }
-                if (aborted) {
-                    notifyOtaState(false);
+
+                otaActive       = true;
+                otaIoBusy       = true;
+                st->ownsSession = true;
+                beginUpdate     = true;
+            }
+
+            if (beginUpdate) {
+                Serial.printf("[WebServer] OTA start: %s\n", filename.c_str());
+                const bool begun = Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH);
+                const char* errStr = begun ? "" : Update.errorString();
+                {
+                    LockGuard lock(mutex);
+                    otaIoBusy = false;
+                    auto* st  = static_cast<OtaRequestState*>(req->_tempObject);
+                    if (!begun) {
+                        otaActive = false;
+                        if (st) {
+                            st->ownsSession = false;
+                            st->errorCode   = 500;
+                            copyStr(st->error, sizeof(st->error), errStr);
+                        }
+                        Serial.printf("[WebServer] Update.begin failed: %s\n", errStr);
+                        return;
+                    }
                 }
-            });
-
-            if (!isSameOrigin(req)) {
-                st->originFailed = true;
-                copyStr(st->error, sizeof(st->error), "Cross-origin request forbidden");
-                return;
+                notifyOtaState(true);
             }
-            const AuthConfig a = auth;
-            if (a.enabled && a.user[0] != '\0' && !req->authenticate(a.user, a.pass)) {
-                st->authFailed = true;
-                copyStr(st->error, sizeof(st->error), "Unauthorized");
-                return;
-            }
-            if (otaActive || chunkOta.active || chunkOta.verifying) {
-                // Reject only this concurrent request without touching the in-flight OTA.
-                st->busy = true;
-                copyStr(st->error, sizeof(st->error), "OTA already in progress");
-                return;
-            }
-            if (len > 0 && data[0] != 0xE9) {
-                copyStr(st->error, sizeof(st->error), "Invalid ESP32 firmware image header");
-                return;
-            }
-
-            Serial.printf("[WebServer] OTA start: %s\n", filename.c_str());
-            if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
-                copyStr(st->error, sizeof(st->error), Update.errorString());
-                Serial.printf("[WebServer] Update.begin failed: %s\n", st->error);
-                return;
-            }
-
-            otaActive       = true;
-            st->ownsSession = true;
-            notifyStart     = true;
         }
 
-        if (notifyStart) {
-            notifyOtaState(true);
-        }
-
+        bool        doIo          = false;
+        bool        headerInvalid = false;
+        const char* hdrErr        = nullptr;
         {
             LockGuard lock(mutex);
             auto* st = static_cast<OtaRequestState*>(req->_tempObject);
-            if (!st || !st->ownsSession || st->error[0] != '\0' || !otaActive) return;
+            if (!st || !st->ownsSession || st->error[0] != '\0' || !otaActive || otaIoBusy) {
+                return;
+            }
 
-            if (len > 0) {
-                if (Update.write(data, len) != len) {
-                    copyStr(st->error, sizeof(st->error), Update.errorString());
-                    Update.abort();
-                    otaActive       = false;
-                    st->ownsSession = false;
-                    notifyStop      = true;
-                    Serial.printf("[WebServer] Update.write failed: %s\n", st->error);
+            // Capture remaining bytes of the 288-byte image header + esp_app_desc_t if packet 0 was small
+            if (index < OTA_HEADER_CAPTURE_LEN && len > 0) {
+                const size_t copyEnd = std::min(index + len, OTA_HEADER_CAPTURE_LEN);
+                if (copyEnd > index) {
+                    std::memcpy(st->headerBuf + index, data, copyEnd - index);
+                    if (copyEnd > st->headerCaptured) {
+                        st->headerCaptured = copyEnd;
+                    }
+                }
+                if (!st->headerValidated && st->headerCaptured >= OTA_HEADER_CAPTURE_LEN) {
+                    if (!validateOtaHeaderBuffer(st->headerBuf, st->headerCaptured, hdrErr)) {
+                        headerInvalid = true;
+                    } else {
+                        st->headerValidated = true;
+                    }
                 }
             }
 
-            if (!notifyStop && final) {
-                if (Update.end(true)) {
-                    st->success     = true;
-                    otaActive       = false;
+            if (final && !headerInvalid && !st->headerValidated) {
+                headerInvalid = true;
+                hdrErr        = "Invalid app image (factory.bin not allowed; use *_ota.bin)";
+            }
+
+            otaIoBusy = true;
+            doIo      = true;
+        }
+        if (!doIo) return;
+
+        // Perform flash writes / Update.end() / Update.abort() OUTSIDE mutex so loopTask is never stalled
+        bool notifyStop = false;
+        if (headerInvalid) {
+            Update.abort();
+            {
+                LockGuard lock(mutex);
+                otaIoBusy = false;
+                otaActive = false;
+                auto* st  = static_cast<OtaRequestState*>(req->_tempObject);
+                if (st) {
                     st->ownsSession = false;
-                    notifyStop      = true;
+                    st->errorCode   = 400;
+                    copyStr(st->error, sizeof(st->error), hdrErr ? hdrErr : "Invalid firmware image");
+                }
+            }
+            notifyStop = true;
+        } else {
+            bool        writeFailed = false;
+            const char* writeErr    = "";
+            if (len > 0) {
+                if (Update.write(data, len) != len) {
+                    writeFailed = true;
+                    writeErr    = Update.errorString();
+                    Update.abort();
+                }
+            }
+
+            if (writeFailed) {
+                {
+                    LockGuard lock(mutex);
+                    otaIoBusy = false;
+                    otaActive = false;
+                    auto* st  = static_cast<OtaRequestState*>(req->_tempObject);
+                    if (st) {
+                        st->ownsSession = false;
+                        st->errorCode   = 500;
+                        copyStr(st->error, sizeof(st->error), writeErr);
+                    }
+                }
+                Serial.printf("[WebServer] Update.write failed: %s\n", writeErr);
+                notifyStop = true;
+            } else if (final) {
+                const bool  endOk  = Update.end(true);
+                const char* endErr = endOk ? "" : Update.errorString();
+                {
+                    LockGuard lock(mutex);
+                    otaIoBusy = false;
+                    otaActive = false;
+                    auto* st  = static_cast<OtaRequestState*>(req->_tempObject);
+                    if (st) {
+                        st->ownsSession = false;
+                        if (endOk) {
+                            st->success = true;
+                        } else {
+                            st->errorCode = 400;
+                            copyStr(st->error, sizeof(st->error), endErr);
+                        }
+                    }
+                }
+                if (endOk) {
                     Serial.printf("[WebServer] OTA success (%u bytes)\n",
                                   static_cast<unsigned>(index + len));
                 } else {
-                    copyStr(st->error, sizeof(st->error), Update.errorString());
-                    otaActive       = false;
-                    st->ownsSession = false;
-                    notifyStop      = true;
-                    Serial.printf("[WebServer] Update.end failed: %s\n", st->error);
+                    Serial.printf("[WebServer] Update.end failed: %s\n", endErr);
                 }
+                notifyStop = true;
+            } else {
+                LockGuard lock(mutex);
+                otaIoBusy = false;
             }
         }
 
@@ -1779,6 +2208,7 @@ struct WebServer::Impl {
         bool authFail   = false;
         bool busy       = false;
         bool aborted    = false;
+        int  errCode    = 400;
         char errMsg[96] = "";
         {
             LockGuard lock(mutex);
@@ -1788,10 +2218,11 @@ struct WebServer::Impl {
                 originFail = st->originFailed;
                 authFail   = st->authFailed;
                 busy       = st->busy;
+                errCode    = st->errorCode;
                 copyStr(errMsg, sizeof(errMsg), st->error);
                 if (st->ownsSession && !ok && otaActive) {
-                    Update.abort();
                     otaActive = false;
+                    otaIoBusy = false;
                     aborted   = true;
                 }
                 st->ownsSession  = false;
@@ -1800,6 +2231,7 @@ struct WebServer::Impl {
             }
         }
         if (aborted) {
+            Update.abort();
             notifyOtaState(false);
         }
 
@@ -1819,11 +2251,11 @@ struct WebServer::Impl {
             resp->addHeader("Connection", "close");
             resp->addHeader("Cache-Control", "no-store");
             req->send(resp);
-            scheduleAction(PendingAction::REBOOT, OTA_REBOOT_DELAY_MS);
+            scheduleAction(PendingAction::OTA_REBOOT, OTA_REBOOT_DELAY_MS);
         } else if (busy) {
             sendError(req, 409, errMsg[0] ? errMsg : "OTA already in progress");
         } else {
-            sendError(req, 400, errMsg[0] ? errMsg : "OTA failed");
+            sendError(req, errCode ? errCode : 400, errMsg[0] ? errMsg : "OTA failed");
         }
     }
 
@@ -1849,6 +2281,11 @@ struct WebServer::Impl {
             cleanupBodyBuffer(req);
             return;
         }
+        if (isRunningOtaPendingVerify()) {
+            cleanupBodyBuffer(req);
+            sendError(req, 409, "Firmware pending verify; wait 15s before OTA");
+            return;
+        }
         JsonDocument doc;
         if (!parseRequestJson(req, doc)) return;
 
@@ -1862,7 +2299,6 @@ struct WebServer::Impl {
             sendError(req, 400, "Firmware size must be >= 4096 bytes");
             return;
         }
-        const size_t fwSize = static_cast<size_t>(rawSize);
 
         const char* rawSha = doc["sha256"].as<const char*>();
         if (!isValidHexString(rawSha, 64)) {
@@ -1890,13 +2326,13 @@ struct WebServer::Impl {
         {
             LockGuard lock(mutex);
             const uint32_t nowMs = millis();
-            if (chunkOta.active && !chunkOta.verifying &&
+            if (chunkOta.active && !chunkOta.verifying && !chunkOta.ioBusy && !chunkBodyInFlight &&
                 (nowMs - chunkOta.lastActivityMs) >= OTA_SESSION_IDLE_TIMEOUT_MS) {
                 chunkOta.reset();
                 expiredOld = true;
                 Serial.println("[WebServer] Expired idle chunked OTA session before begin");
             }
-            if (otaActive || chunkOta.verifying) {
+            if (otaActive || otaIoBusy || chunkOta.verifying || chunkOta.ioBusy || chunkBodyInFlight) {
                 errCode = 409;
                 errMsg  = "OTA already in progress";
             } else {
@@ -1904,10 +2340,12 @@ struct WebServer::Impl {
                 if (!nextPart) {
                     errCode = 500;
                     errMsg  = "No OTA update partition available";
-                } else if (fwSize > nextPart->size) {
+                } else if (rawSize > static_cast<long long>(nextPart->size)) {
+                    // Validate 64-bit rawSize against partition size BEFORE narrowing to 32-bit size_t
                     errCode = 400;
                     errMsg  = "Firmware exceeds OTA partition size";
                 } else {
+                    const size_t fwSize = static_cast<size_t>(rawSize);
                     const bool sameSession =
                         chunkOta.active &&
                         chunkOta.part != nullptr &&
@@ -1980,24 +2418,25 @@ struct WebServer::Impl {
                             size_t index,
                             size_t total) {
         if (index == 0) {
-            cleanupOtaChunkBuffer(req);
+            releaseOtaChunkBuffer(req);
             auto* buf = new (std::nothrow) OtaChunkBuffer();
             if (!buf) return;
             req->_tempObject = buf;
-            req->onDisconnect([req]() { cleanupOtaChunkBuffer(req); });
+            req->onDisconnect([this, req]() { releaseOtaChunkBuffer(req); });
 
             if (!isSameOrigin(req)) {
                 buf->originFailed = true;
                 return;
             }
-            // Avoid allocating up to 32KB heap for unauthenticated requests
+            // Avoid allocating heap for unauthenticated requests
             const AuthConfig a = getAuthSnapshot();
-            if (a.enabled && a.user[0] != '\0' && !req->authenticate(a.user, a.pass)) {
+            if (!verifyBasicAuthHeader(req, a)) {
                 buf->authFailed = true;
                 return;
             }
 
-            // Reject before heap allocation if no active chunked OTA session is ready
+            // Single-in-flight guard and session chunkSize cap (protects 0MB-PSRAM internal DRAM)
+            size_t maxChunk = MAX_OTA_CHUNK_BYTES;
             {
                 LockGuard lock(mutex);
                 if (!chunkOta.active || !chunkOta.part) {
@@ -2008,25 +2447,37 @@ struct WebServer::Impl {
                     buf->verifying = true;
                     return;
                 }
+                if (chunkBodyInFlight || chunkOta.ioBusy) {
+                    buf->busy = true;
+                    return;
+                }
+                maxChunk = std::min<size_t>(
+                    std::max<size_t>(chunkOta.chunkSize, MIN_OTA_CHUNK_BYTES),
+                    MAX_OTA_CHUNK_BYTES);
+                if (total > maxChunk) {
+                    buf->overflow = true;
+                    return;
+                }
+                chunkBodyInFlight    = true;
+                buf->holdsFlightLock = true;
             }
 
-            if (total > MAX_OTA_CHUNK_BYTES) {
-                buf->overflow = true;
-                return;
-            }
-            const size_t allocSize = (total > 0) ? total : MAX_OTA_CHUNK_BYTES;
+            const size_t allocSize = (total > 0) ? total : maxChunk;
             buf->exactSize = (total > 0);
             buf->capacity  = allocSize;
             buf->data      = new (std::nothrow) uint8_t[allocSize];
             if (!buf->data) {
                 buf->allocErr = true;
+                LockGuard lock(mutex);
+                chunkBodyInFlight    = false;
+                buf->holdsFlightLock = false;
                 return;
             }
         }
 
         auto* buf = static_cast<OtaChunkBuffer*>(req->_tempObject);
         if (!buf || buf->originFailed || buf->authFailed || buf->noSession || buf->verifying ||
-            buf->overflow || buf->allocErr || !buf->data) {
+            buf->busy || buf->overflow || buf->allocErr || !buf->data) {
             return;
         }
 
@@ -2048,6 +2499,19 @@ struct WebServer::Impl {
         req->_tempObject = nullptr;
         std::unique_ptr<OtaChunkBuffer> buf(rawBuf);
 
+        // Always release chunkBodyInFlight on every return path
+        struct FlightGuard {
+            Impl*           self;
+            OtaChunkBuffer* b;
+            ~FlightGuard() {
+                if (self && b && b->holdsFlightLock) {
+                    LockGuard lock(self->mutex);
+                    self->chunkBodyInFlight = false;
+                    b->holdsFlightLock      = false;
+                }
+            }
+        } flightGuard{this, buf.get()};
+
         if ((buf && buf->originFailed) || !isSameOrigin(req)) {
             sendError(req, 403, "Cross-origin request forbidden");
             return;
@@ -2066,17 +2530,25 @@ struct WebServer::Impl {
             sendError(req, 409, "OTA verification in progress");
             return;
         }
-
-        if (!buf || buf->length == 0) {
+        if (buf && buf->busy) {
+            sendError(req, 409, "OTA chunk already in flight");
+            return;
+        }
+        if (!buf) {
             sendError(req, 400, "Empty chunk body");
             return;
         }
+        // Check overflow (413) and OOM (500) BEFORE length == 0 (400) so retryable errors stay retryable
         if (buf->overflow) {
             sendError(req, 413, "Chunk too large");
             return;
         }
         if (buf->allocErr || !buf->data) {
             sendError(req, 500, "Out of memory");
+            return;
+        }
+        if (buf->length == 0) {
+            sendError(req, 400, "Empty chunk body");
             return;
         }
         if (buf->exactSize && buf->length != buf->capacity) {
@@ -2098,17 +2570,24 @@ struct WebServer::Impl {
 
         const uint32_t actualCrc = esp_rom_crc32_le(0, buf->data, static_cast<uint32_t>(buf->length));
 
-        bool sessionReset = false;
-        int  resetErrCode = 0;
-        const char* resetErrMsg = nullptr;
+        bool                   sessionReset = false;
+        int                    resetErrCode = 0;
+        const char*            resetErrMsg  = nullptr;
+        bool                   doFlashIo    = false;
+        const esp_partition_t* targetPart   = nullptr;
+        bool                   needErase    = false;
+        size_t                 eraseStart   = 0;
+        size_t                 eraseEnd     = 0;
+        size_t                 writeEnd     = 0;
+
         {
             LockGuard lock(mutex);
             if (!chunkOta.active || !chunkOta.part) {
                 sendError(req, 400, "No active OTA session");
                 return;
             }
-            if (chunkOta.verifying) {
-                sendError(req, 409, "OTA verification in progress");
+            if (chunkOta.verifying || chunkOta.ioBusy) {
+                sendError(req, 409, "OTA operation in progress");
                 return;
             }
 
@@ -2150,42 +2629,60 @@ struct WebServer::Impl {
             }
 
             // offset == chunkOta.received
-            if (offset == 0 && (buf->length < 1 || buf->data[0] != 0xE9)) {
+            const char* hdrErr = nullptr;
+            if (offset == 0 && !validateOtaImageHeaderBytes(buf->data, buf->length, hdrErr)) {
                 chunkOta.reset();
                 sessionReset = true;
                 resetErrCode = 400;
-                resetErrMsg  = "Invalid ESP32 firmware image header";
+                resetErrMsg  = hdrErr ? hdrErr : "Invalid ESP32 firmware image header";
             } else if (offset > chunkOta.totalSize || buf->length > chunkOta.totalSize - offset) {
                 sendError(req, 400, "Chunk exceeds firmware size");
                 return;
             } else {
-                const size_t writeEnd = offset + buf->length;
+                writeEnd = offset + buf->length;
                 if (writeEnd > chunkOta.erasedUpTo) {
-                    const size_t eraseStart = chunkOta.erasedUpTo;
-                    const size_t eraseEnd   = (writeEnd + FLASH_SECTOR_SIZE - 1) & ~(FLASH_SECTOR_SIZE - 1);
+                    eraseStart = chunkOta.erasedUpTo;
+                    eraseEnd   = (writeEnd + FLASH_SECTOR_SIZE - 1) & ~(FLASH_SECTOR_SIZE - 1);
                     if (eraseEnd > chunkOta.part->size) {
                         chunkOta.reset();
                         sessionReset = true;
                         resetErrCode = 400;
                         resetErrMsg  = "Erase exceeds OTA partition size";
                     } else {
-                        const size_t eraseLen = eraseEnd - eraseStart;
-                        const esp_err_t err   = esp_partition_erase_range(chunkOta.part, eraseStart, eraseLen);
-                        if (err != ESP_OK) {
-                            Serial.printf("[WebServer] Chunked OTA erase failed at 0x%x (err=%d)\n",
-                                          static_cast<unsigned>(eraseStart), static_cast<int>(err));
-                            sendError(req, 500, "Flash erase failed");
-                            return;
-                        }
-                        chunkOta.erasedUpTo = eraseEnd;
+                        needErase = true;
                     }
                 }
-
                 if (!sessionReset) {
-                    const esp_err_t wErr = esp_partition_write(chunkOta.part, offset, buf->data, buf->length);
-                    if (wErr != ESP_OK) {
-                        Serial.printf("[WebServer] Chunked OTA write failed at 0x%x (err=%d)\n",
-                                      static_cast<unsigned>(offset), static_cast<int>(wErr));
+                    targetPart      = chunkOta.part;
+                    chunkOta.ioBusy = true;
+                    doFlashIo       = true;
+                }
+            }
+        }
+
+        if (doFlashIo) {
+            // Execute flash erase + write OUTSIDE mutex so loopTask is never blocked
+            esp_err_t eraseErr = ESP_OK;
+            esp_err_t writeErr = ESP_OK;
+            if (needErase) {
+                eraseErr = esp_partition_erase_range(targetPart, eraseStart, eraseEnd - eraseStart);
+            }
+            if (eraseErr == ESP_OK) {
+                writeErr = esp_partition_write(targetPart, offset, buf->data, buf->length);
+            }
+
+            size_t newReceived = 0;
+            bool   eraseFailed = false;
+            {
+                LockGuard lock(mutex);
+                chunkOta.ioBusy = false;
+                if (eraseErr != ESP_OK) {
+                    eraseFailed = true;
+                } else {
+                    if (needErase) {
+                        chunkOta.erasedUpTo = eraseEnd;
+                    }
+                    if (writeErr != ESP_OK) {
                         chunkOta.reset();
                         sessionReset = true;
                         resetErrCode = 500;
@@ -2193,14 +2690,26 @@ struct WebServer::Impl {
                     } else {
                         chunkOta.received       = writeEnd;
                         chunkOta.lastActivityMs = millis();
-
-                        JsonDocument okDoc;
-                        okDoc["ok"]       = true;
-                        okDoc["received"] = chunkOta.received;
-                        sendJson(req, 200, okDoc);
-                        return;
+                        newReceived             = chunkOta.received;
                     }
                 }
+            }
+
+            if (eraseFailed) {
+                Serial.printf("[WebServer] Chunked OTA erase failed at 0x%x (err=%d)\n",
+                              static_cast<unsigned>(eraseStart), static_cast<int>(eraseErr));
+                sendError(req, 500, "Flash erase failed");
+                return;
+            }
+            if (writeErr != ESP_OK) {
+                Serial.printf("[WebServer] Chunked OTA write failed at 0x%x (err=%d)\n",
+                              static_cast<unsigned>(offset), static_cast<int>(writeErr));
+            } else {
+                JsonDocument okDoc;
+                okDoc["ok"]       = true;
+                okDoc["received"] = newReceived;
+                sendJson(req, 200, okDoc);
+                return;
             }
         }
 
@@ -2223,8 +2732,8 @@ struct WebServer::Impl {
                 sendError(req, 400, "No active OTA session");
                 return;
             }
-            if (chunkOta.verifying) {
-                sendError(req, 409, "OTA verification already in progress");
+            if (chunkOta.verifying || chunkOta.ioBusy || chunkBodyInFlight) {
+                sendError(req, 409, "OTA operation in progress");
                 return;
             }
             if (chunkOta.received != chunkOta.totalSize) {
@@ -2242,34 +2751,38 @@ struct WebServer::Impl {
             copyStr(expectedSha, sizeof(expectedSha), chunkOta.expectedSha256);
         }
 
-        // Read back full flash image & compute SHA-256 outside mutex (~120ms for 1.4MB)
+        // Read back full flash image, compute SHA-256, validate app header/descriptor,
+        // and activate boot partition OUTSIDE mutex so loopTask is never stalled.
         char actualSha[65] = "";
         const bool hashed = computePartitionSha256(part, totalSize, actualSha);
 
         int         errCode = 0;
         const char* errMsg  = nullptr;
+        if (!hashed) {
+            errCode = 500;
+            errMsg  = "Failed to read flash for SHA-256 verification";
+        } else if (strcasecmp(actualSha, expectedSha) != 0) {
+            Serial.printf("[WebServer] Chunked OTA SHA-256 mismatch: got=%.16s... exp=%.16s...\n",
+                          actualSha, expectedSha);
+            errCode = 400;
+            errMsg  = "sha256 mismatch";
+        } else if (!validateOtaPartitionImage(part, errMsg)) {
+            Serial.printf("[WebServer] Chunked OTA image validation failed: %s\n",
+                          errMsg ? errMsg : "invalid image");
+            errCode = 400;
+        } else {
+            const esp_err_t bootErr = esp_ota_set_boot_partition(part);
+            if (bootErr != ESP_OK) {
+                Serial.printf("[WebServer] esp_ota_set_boot_partition failed (err=%d)\n",
+                              static_cast<int>(bootErr));
+                errCode = 500;
+                errMsg  = "Failed to activate OTA boot partition";
+            }
+        }
+
         {
             LockGuard lock(mutex);
-            if (!hashed) {
-                chunkOta.reset();
-                errCode = 500;
-                errMsg  = "Failed to read flash for SHA-256 verification";
-            } else if (strcasecmp(actualSha, expectedSha) != 0) {
-                Serial.printf("[WebServer] Chunked OTA SHA-256 mismatch: got=%.16s... exp=%.16s...\n",
-                              actualSha, expectedSha);
-                chunkOta.reset();
-                errCode = 400;
-                errMsg  = "sha256 mismatch";
-            } else {
-                const esp_err_t bootErr = esp_ota_set_boot_partition(part);
-                chunkOta.reset();
-                if (bootErr != ESP_OK) {
-                    Serial.printf("[WebServer] esp_ota_set_boot_partition failed (err=%d)\n",
-                                  static_cast<int>(bootErr));
-                    errCode = 500;
-                    errMsg  = "Failed to activate OTA boot partition";
-                }
-            }
+            chunkOta.reset();
         }
 
         notifyOtaState(false);
@@ -2286,7 +2799,7 @@ struct WebServer::Impl {
         resp->addHeader("Connection", "close");
         resp->addHeader("Cache-Control", "no-store");
         req->send(resp);
-        scheduleAction(PendingAction::REBOOT, OTA_REBOOT_DELAY_MS);
+        scheduleAction(PendingAction::OTA_REBOOT, OTA_REBOOT_DELAY_MS);
     }
 
     void handleOtaAbort(AsyncWebServerRequest* req) {
@@ -2295,8 +2808,8 @@ struct WebServer::Impl {
         bool wasActive = false;
         {
             LockGuard lock(mutex);
-            if (chunkOta.verifying) {
-                sendError(req, 409, "OTA verification in progress");
+            if (chunkOta.verifying || chunkOta.ioBusy || chunkBodyInFlight) {
+                sendError(req, 409, "OTA operation in progress");
                 return;
             }
             wasActive = chunkOta.active;
@@ -2315,7 +2828,7 @@ WebServer::WebServer() : _impl(new Impl()) {}
 WebServer::~WebServer() {
     if (_impl) {
         if (_impl->started) {
-            _impl->events.close();
+            _impl->safeCloseSseClients();
             _impl->server.end();
             _impl->started = false;
         }
@@ -2351,11 +2864,31 @@ bool WebServer::begin(const WebServerDeps& deps) {
         next();
     });
 
+    // Track SSE clients safely for non-crashing revocation (avoids AsyncEventSource::close() UAF)
+    _impl->events.onDisconnect([this](AsyncEventSourceClient* client) {
+        LockGuard lock(_impl->sseMutex);
+        auto it = std::find(_impl->sseClients.begin(), _impl->sseClients.end(), client);
+        if (it != _impl->sseClients.end()) {
+            _impl->sseClients.erase(it);
+        }
+    });
+
     // Send immediate telemetry snapshot upon SSE connect
     _impl->events.onConnect([this](AsyncEventSourceClient* client) {
         if (!client) return;
+        const uint32_t gen = _impl->sseAuthGeneration.load(std::memory_order_acquire);
         String snap = _impl->buildLiveTelemetryString();
         client->send(snap.c_str(), "telemetry", millis(), 3000);
+        {
+            LockGuard lock(_impl->sseMutex);
+            if (client->connected() &&
+                std::find(_impl->sseClients.begin(), _impl->sseClients.end(), client) == _impl->sseClients.end()) {
+                _impl->sseClients.push_back(client);
+            }
+            if (_impl->sseAuthGeneration.load(std::memory_order_acquire) != gen) {
+                _impl->sseClosePending.store(true, std::memory_order_release);
+            }
+        }
     });
     _impl->server.addHandler(&_impl->events);
 
@@ -2695,7 +3228,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
         },
         nullptr, accumulateJsonBody);
 
-    // NotFound: reject cross-origin OPTIONS preflight, 404 JSON for /api/*, captive portal redirect when AP active
+    // NotFound: reject cross-origin OPTIONS preflight, 404 JSON for /api/*, captive portal redirect ONLY on SoftAP interface
     _impl->server.onNotFound([this](AsyncWebServerRequest* req) {
         if (req->method() == HTTP_OPTIONS) {
             sendError(req, 403, "Cross-origin preflight not allowed");
@@ -2707,12 +3240,15 @@ bool WebServer::begin(const WebServerDeps& deps) {
         }
         if (_impl->deps.netManager) {
             const WifiStatus ws = _impl->deps.netManager->getStatus();
-            if (ws.apActive) {
-                String target = "http://";
-                target += (ws.apIp[0] != '\0') ? ws.apIp : "10.0.10.1";
-                target += "/";
-                req->redirect(target);
-                return;
+            if (ws.apActive && req->client()) {
+                const IPAddress apIp = WiFi.softAPIP();
+                if (apIp != IPAddress(0, 0, 0, 0) && req->client()->localIP() == apIp) {
+                    String target = "http://";
+                    target += (ws.apIp[0] != '\0') ? ws.apIp : "10.0.10.1";
+                    target += "/";
+                    req->redirect(target);
+                    return;
+                }
             }
         }
         req->redirect("/");
@@ -2736,7 +3272,8 @@ void WebServer::applyAuthConfig(const AuthConfig& auth) {
         _impl->auth = auth;
     }
     if (shouldCloseSse && _impl->started) {
-        _impl->events.close();
+        _impl->sseAuthGeneration.fetch_add(1, std::memory_order_acq_rel);
+        _impl->safeCloseSseClients();
     }
 }
 
@@ -2787,6 +3324,10 @@ void WebServer::broadcastTelemetry(const PsuTelemetry& telem,
 void WebServer::loop() {
     if (!_impl->started) return;
 
+    if (_impl->sseClosePending.exchange(false, std::memory_order_acq_rel)) {
+        _impl->safeCloseSseClients();
+    }
+
     PendingAction actionToRun = PendingAction::NONE;
     bool          otaExpired  = false;
     {
@@ -2798,6 +3339,7 @@ void WebServer::loop() {
             _impl->pendingAction = PendingAction::NONE;
         }
         if (_impl->chunkOta.active && !_impl->chunkOta.verifying &&
+            !_impl->chunkOta.ioBusy && !_impl->chunkBodyInFlight &&
             (nowMs - _impl->chunkOta.lastActivityMs) >= OTA_SESSION_IDLE_TIMEOUT_MS) {
             _impl->chunkOta.reset();
             otaExpired = true;
@@ -2808,21 +3350,48 @@ void WebServer::loop() {
         Serial.println("[WebServer] Chunked OTA session expired after 10 min idle");
     }
 
-    if (actionToRun == PendingAction::REBOOT) {
-        if (_impl->deps.postEvent) {
-            AppEvent ev;
-            ev.type   = AppEventType::REBOOT;
-            ev.source = EventSource::WEB;
-            _impl->deps.postEvent(ev);
-        } else {
-            ESP.restart();
+    if (actionToRun != PendingAction::NONE) {
+        // Safe sequenced 12V shutdown (PS_ON_L -> 20ms -> PS_KILL_L) before any delayed
+        // Web Reboot, OTA Reboot, or Factory Reset so ESP.restart() never hard-drops a live 12V bus.
+        if (_impl->deps.pmbus) {
+            const PsuTelemetry t = _impl->deps.pmbus->getTelemetry();
+            const bool wasOn     = t.powerOn;
+            _impl->deps.pmbus->powerOff();
+            if (wasOn && _impl->deps.eventLog) {
+                int64_t epochSec = 0;
+                if (_impl->deps.netManager && _impl->deps.netManager->isTimeSynced()) {
+                    time_t nowSec = 0;
+                    time(&nowSec);
+                    epochSec = static_cast<int64_t>(nowSec);
+                }
+                const char* srcStr = (actionToRun == PendingAction::OTA_REBOOT) ? "OTA" : "Web";
+                const char* detail = (actionToRun == PendingAction::OTA_REBOOT)
+                                         ? "Safe power-off before OTA reboot"
+                                         : (actionToRun == PendingAction::FACTORY_RESET
+                                                ? "Safe power-off before factory reset"
+                                                : "Safe power-off before Web reboot");
+                _impl->deps.eventLog->record(EventType::POWER_OFF, srcStr, detail, epochSec);
+            }
         }
-    } else if (actionToRun == PendingAction::FACTORY_RESET) {
-        if (_impl->deps.postEvent) {
-            AppEvent ev;
-            ev.type   = AppEventType::FACTORY_RESET;
-            ev.source = EventSource::WEB;
-            _impl->deps.postEvent(ev);
+
+        if (actionToRun == PendingAction::REBOOT || actionToRun == PendingAction::OTA_REBOOT) {
+            if (_impl->deps.postEvent) {
+                AppEvent ev;
+                ev.type   = AppEventType::REBOOT;
+                ev.source = (actionToRun == PendingAction::OTA_REBOOT) ? EventSource::OTA : EventSource::WEB;
+                _impl->deps.postEvent(ev);
+            } else {
+                ESP.restart();
+            }
+        } else if (actionToRun == PendingAction::FACTORY_RESET) {
+            if (_impl->deps.postEvent) {
+                AppEvent ev;
+                ev.type   = AppEventType::FACTORY_RESET;
+                ev.source = EventSource::WEB;
+                _impl->deps.postEvent(ev);
+            } else {
+                ESP.restart();
+            }
         }
     }
 }
