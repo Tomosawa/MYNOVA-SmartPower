@@ -27,7 +27,7 @@
 
 <header class="hdr">
   <div class="hdr-in">
-    <div class="brand"><svg class="ic ic-b"><use href="#i-bolt"/></svg><span>MYNOVA <small>v2.1</small></span></div>
+    <div class="brand"><svg class="ic ic-b"><use href="#i-bolt"/></svg><span>MYNOVA <small>v2.1.1</small></span></div>
     <div class="hdr-r">
       <span id="b-link" class="pill pill-dim"><i class="dot"></i><b id="s-link">连接中</b></span>
       <span id="b-rssi" class="pill pill-dim"><svg class="ic"><use href="#i-wifi"/></svg><span id="s-rssi">--</span></span>
@@ -242,9 +242,9 @@
         <label id="fn-man-w" class="fld"><span><span data-i18n="Manual Duty">手动占空比</span> (<b id="t-fan-v" class="mono">40%</b>)</span><input id="t-fan" class="rng" type="range" min="0" max="100" value="40"></label>
       </div>
       <div id="fn-crv-w" class="fgrid3 mt hide">
-        <div class="row"><label class="fld"><span>T1°C</span><input id="fn-t0" class="inp" type="number" min="20" max="100" value="35"></label><label class="fld"><span>P1%</span><input id="fn-p0" class="inp" type="number" min="0" max="100" value="30"></label></div>
-        <div class="row"><label class="fld"><span>T2°C</span><input id="fn-t1" class="inp" type="number" min="20" max="100" value="50"></label><label class="fld"><span>P2%</span><input id="fn-p1" class="inp" type="number" min="0" max="100" value="60"></label></div>
-        <div class="row"><label class="fld"><span>T3°C</span><input id="fn-t2" class="inp" type="number" min="20" max="100" value="65"></label><label class="fld"><span>P3%</span><input id="fn-p2" class="inp" type="number" min="0" max="100" value="90"></label></div>
+        <div class="row"><label class="fld"><span>T1°C</span><input id="fn-t0" class="inp" type="number" min="20" max="93" value="35" disabled></label><label class="fld"><span>P1%</span><input id="fn-p0" class="inp" type="number" min="0" max="100" value="30" disabled></label></div>
+        <div class="row"><label class="fld"><span>T2°C</span><input id="fn-t1" class="inp" type="number" min="20" max="94" value="50" disabled></label><label class="fld"><span>P2%</span><input id="fn-p1" class="inp" type="number" min="0" max="100" value="60" disabled></label></div>
+        <div class="row"><label class="fld"><span>T3°C</span><input id="fn-t2" class="inp" type="number" min="20" max="95" value="65" disabled></label><label class="fld"><span>P3%</span><input id="fn-p2" class="inp" type="number" min="0" max="100" value="90" disabled></label></div>
       </div>
       <div class="note mt" data-i18n="Dell PSU: max(floor, target); cools early, cannot force stop.">Dell 电源采用 max(内部安全下限, 设定值)，主动提前散热有效但不能强压停转。</div>
       <div class="act">
@@ -409,7 +409,7 @@
     </div>
 
     <div class="card mt">
-      <div class="card-h"><span data-i18n="Web OTA Update">Web OTA 固件升级</span><span class="sub" data-i18n="Resumable (.bin)">弱网断点续传 (.bin)</span></div>
+      <div class="card-h"><span data-i18n="Web OTA Update">Web OTA 固件升级</span><span class="sub" data-i18n="Resumable (*_ota.bin)">弱网断点续传 (*_ota.bin)</span></div>
       <div id="ota-resume" class="alert alert-warn hide">
         <div class="al-msg"><svg class="ic"><use href="#i-warn"/></svg><div id="ota-res-txt" class="sub"></div></div>
         <button id="btn-ota-clear" class="btn btn-xs btn-err" data-i18n="Abort">清除断点</button>
@@ -429,7 +429,7 @@
           </div>
         </div>
       </div>
-      <div class="note mt" data-i18n="Keep power on; CRC32+SHA-256, 15s rollback.">勿断电；CRC32 重试 + SHA-256 校验，15 秒自动回滚。</div>
+      <div class="note mt" data-i18n="Use *_ota.bin only; safe-offs 12V before reboot; CRC32+SHA-256, 15s rollback.">仅选 *_ota.bin；重启前将安全切断 12V；CRC32+SHA-256 校验，15 秒自动回滚。</div>
     </div>
 
     <div class="card mt">
