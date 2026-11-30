@@ -5,18 +5,24 @@ on:
     branches:
       - main
     tags:
-      - 'v2.*'
+      - 'v*'
   pull_request:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag name to publish a GitHub Release (e.g. v2.1.0). Leave empty for build-only.'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   build:
@@ -110,3 +116,67 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mynova-v2-firmware
+          path: dist
+
+      - name: Verify downloaded artifacts
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
+            TAG_NAME="$REF_NAME"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_RELEASE_TAG" ]]; then
+            TAG_NAME="$INPUT_RELEASE_TAG"
+          elif [[ "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
+            TAG_NAME="$REF_NAME"
+          else
+            echo "::error::Could not resolve release tag for event '$EVENT_NAME' (ref '$GITHUB_REF_FULL')."
+            exit 1
+          fi
+
+          if [[ ! "$TAG_NAME" =~ ^v[^[:space:]/]+$ ]]; then
+            echo "::error::Invalid release tag '$TAG_NAME'. Must start with 'v' and contain no spaces or slashes."
+            exit 1
+          fi
+
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG_NAME"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: MYNOVA-SmartPower ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/mynova_v2_esp32s3_8mb_factory.bin
+            dist/mynova_v2_esp32s3_8mb_ota.bin
+            dist/mynova_v2_esp32s3_16mb_factory.bin
+            dist/mynova_v2_esp32s3_16mb_ota.bin
+            dist/SHA256SUMS.txt
