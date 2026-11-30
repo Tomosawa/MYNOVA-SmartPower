@@ -5,7 +5,7 @@
 #include <ctime>
 
 #ifndef MYNOVA_FW_VERSION
-#define MYNOVA_FW_VERSION "2.1.1"
+#define MYNOVA_FW_VERSION "2.2.0"
 #endif
 
 #ifndef MYNOVA_FLASH_MB
@@ -588,7 +588,9 @@ enum class AppEventType : uint8_t {
     SAFETY_TRIP,      // Software safety protection tripped (power already cut in PmbusTask)
     SAFETY_UNLATCH,   // Clear software safety latch + PMBus faults
     ARM_CUTOFF_SET,   // arg1: 0=disable, 1=enable Arm-then-Cutoff
-    OTA_STATE         // arg1: 0=idle/finished, 1=active (pauses Mesh roaming + logs OTA)
+    OTA_STATE,        // arg1: 0=idle/finished, 1=active (pauses Mesh roaming + logs OTA)
+    // v2.2 events
+    BOOT_RESCUE       // Switch boot partition to immutable factory Rescue firmware and reboot
 };
 
 struct AppEvent {

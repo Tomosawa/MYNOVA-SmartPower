@@ -68,6 +68,7 @@ public:
     std::function<void()>                 onFaultClearRequest;
     std::function<void()>                 onSafetyUnlatchRequest;
     std::function<void()>                 onRebootRequest;
+    std::function<void()>                 onRescueBootRequest;
 
 private:
     struct Impl;

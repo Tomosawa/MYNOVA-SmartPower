@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <ctime>
 #include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
@@ -660,6 +661,46 @@ void handleAppEvent(const AppEvent& ev) {
             break;
         }
 
+        case AppEventType::BOOT_RESCUE: {
+            const esp_partition_t* factoryPart = esp_partition_find_first(
+                ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+            if (!factoryPart) {
+                Serial.println("[Main] Boot Rescue ignored: no factory partition");
+                gDisplay.showToast("No Rescue Slot!", 2500);
+                break;
+            }
+            const PsuTelemetry t = gPmbus.getTelemetry();
+            const bool wasEnergized = t.powerOn || gPmbus.isCommandedOn();
+            // Sequenced Dell power-off (PS_ON_L -> 20ms -> PS_KILL_L) before switching to Rescue
+            gPmbus.powerOff();
+            const char* srcStr = (ev.source != EventSource::UNKNOWN) ? eventSourceToStr(ev.source) : "System";
+            if (wasEnergized) {
+                char detail[48];
+                std::snprintf(detail, sizeof(detail), "Rescue OFF %.1fW / %.1fWh",
+                              static_cast<double>(t.wout),
+                              static_cast<double>(t.sessionWh));
+                gEventLog.record(EventType::POWER_OFF, srcStr, detail, currentEpochSec());
+            }
+            gConfigStore.saveEnergy(t.kwhIn, t.kwhOut, true);
+            const esp_err_t err = esp_ota_set_boot_partition(factoryPart);
+            if (err != ESP_OK) {
+                Serial.printf("[Main] esp_ota_set_boot_partition(factory) failed (%d)\n",
+                              static_cast<int>(err));
+                gDisplay.showToast("Rescue Boot Err", 2500);
+                break;
+            }
+            gEventLog.record(EventType::BOOT, srcStr, "Boot Rescue Mode", currentEpochSec());
+            Serial.println("[Main] Boot partition set to factory -> restarting into Rescue Mode");
+            gDisplay.showToast("Booting Rescue...", 1500);
+            gDisplay.update(gPmbus.getTelemetry(), gNet.getStatus(), gMqtt.getStatus(),
+                            gScheduler.getCountdownRemaining(), gNet.isTimeSynced(),
+                            gScheduler.getArmState(), gScheduler.getArmCutoffRemainingSec());
+            Serial.flush();
+            vTaskDelay(pdMS_TO_TICKS(500));
+            ESP.restart();
+            break;
+        }
+
         default:
             break;
     }
@@ -855,6 +896,12 @@ void setup() {
     gDisplay.onRebootRequest = []() {
         AppEvent ev;
         ev.type   = AppEventType::REBOOT;
+        ev.source = EventSource::BUTTON;
+        postAppEvent(ev);
+    };
+    gDisplay.onRescueBootRequest = []() {
+        AppEvent ev;
+        ev.type   = AppEventType::BOOT_RESCUE;
         ev.source = EventSource::BUTTON;
         postAppEvent(ev);
     };

@@ -57,6 +57,7 @@ enum MenuItem : uint8_t {
     MENU_CLEAR_FAULTS,
     MENU_SLEEP_NOW,
     MENU_REBOOT,
+    MENU_BOOT_RESCUE,
     MENU_COUNT
 };
 
@@ -225,7 +226,8 @@ struct DeferredAction {
         AP_TOGGLE,
         FAULT_CLEAR,
         SAFETY_UNLATCH,
-        REBOOT
+        REBOOT,
+        BOOT_RESCUE
     };
     Type     type   = Type::NONE;
     bool     bVal   = false;
@@ -281,9 +283,10 @@ struct DisplayUI::Impl {
     float   menuCursorY       = 0.0f;  // Smoothed highlight box Y (relative to MENU_TOP_Y)
     float   menuCursorW       = 72.0f; // Smoothed highlight box width
 
-    // Confirmation state for safe 2-step PSU power & reboot
+    // Confirmation state for safe 2-step PSU power, reboot & rescue boot
     uint32_t powerConfirmUntilMs  = 0;
     uint32_t rebootConfirmUntilMs = 0;
+    uint32_t rescueConfirmUntilMs = 0;
 
     // Smooth numeric & load bar telemetry easing
     bool  telemSmoothInit = false;
@@ -382,6 +385,7 @@ struct DisplayUI::Impl {
         alertY          = -36.0f;
         powerConfirmUntilMs  = 0;
         rebootConfirmUntilMs = 0;
+        rescueConfirmUntilMs = 0;
 
         if (initialized) {
             // SSD1306 0xAE Display OFF: disables charge pump (<10uA), halts all I2C thereafter
@@ -416,6 +420,7 @@ struct DisplayUI::Impl {
     void openMenuLocked(const PsuTelemetry& telem) {
         powerConfirmUntilMs  = 0;
         rebootConfirmUntilMs = 0;
+        rescueConfirmUntilMs = 0;
         if (safetyLatched || telem.safetyLatched) {
             menuIdx    = MENU_UNLATCH_SAFETY;
             menuTopIdx = 0;
@@ -1240,6 +1245,9 @@ struct DisplayUI::Impl {
             case MENU_REBOOT:
                 copyStr(out, outSize, "Reboot MCU");
                 break;
+            case MENU_BOOT_RESCUE:
+                copyStr(out, outSize, "Boot Rescue");
+                break;
             default:
                 copyStr(out, outSize, "");
                 break;
@@ -1610,9 +1618,14 @@ void DisplayUI::showToast(const char* msg, uint16_t durationMs) {
     _impl->wakeLocked(nowMs);
     _impl->showToastLocked(msg, durationMs, nowMs);
 
-    // Synchronously flush critical reboot/factory-reset notices before ESP.restart()
-    if (msg && (std::strstr(msg, "Reboot") != nullptr || std::strstr(msg, "Factory Reset") != nullptr)) {
+    // Synchronously flush critical reboot/factory-reset/rescue notices before ESP.restart()
+    if (msg && (std::strstr(msg, "Reboot") != nullptr ||
+                std::strstr(msg, "Factory Reset") != nullptr ||
+                std::strstr(msg, "Booting Rescue") != nullptr)) {
         _impl->flushImmediateNoticeLocked(msg);
+        _impl->lastDrawMs   = nowMs;
+        _impl->dirty        = false;
+        _impl->urgentRedraw = false;
     }
 }
 
@@ -1632,6 +1645,7 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
     std::function<void()>         cbFaultClear;
     std::function<void()>         cbSafetyUnlatch;
     std::function<void()>         cbReboot;
+    std::function<void()>         cbRescueBoot;
 
     {
         RecursiveLock lock(_impl->mutex);
@@ -1723,8 +1737,10 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                 (ev.id == ButtonId::LEFT && ev.action == ButtonAction::LONG_PRESS)) {
                 _impl->menuOpen             = false;
                 _impl->rebootConfirmUntilMs = 0;
+                _impl->rescueConfirmUntilMs = 0;
             } else if (ev.id == ButtonId::RIGHT && ev.action == ButtonAction::SINGLE_CLICK) {
                 _impl->rebootConfirmUntilMs = 0;
+                _impl->rescueConfirmUntilMs = 0;
                 _impl->menuIdx              = static_cast<uint8_t>((_impl->menuIdx + 1) % MENU_COUNT);
                 if (_impl->menuIdx < _impl->menuTopIdx) {
                     _impl->menuTopIdx = _impl->menuIdx;
@@ -1844,6 +1860,7 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                         break;
 
                     case MENU_REBOOT:
+                        _impl->rescueConfirmUntilMs = 0;
                         if (_impl->rebootConfirmUntilMs != 0 &&
                             static_cast<int32_t>(_impl->rebootConfirmUntilMs - nowMs) > 0) {
                             _impl->rebootConfirmUntilMs = 0;
@@ -1852,6 +1869,21 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                         } else {
                             _impl->rebootConfirmUntilMs = nowMs + CONFIRM_TIMEOUT_MS;
                             _impl->showToastLocked("SET again: Reboot",
+                                                   static_cast<uint16_t>(CONFIRM_TIMEOUT_MS),
+                                                   nowMs);
+                        }
+                        break;
+
+                    case MENU_BOOT_RESCUE:
+                        _impl->rebootConfirmUntilMs = 0;
+                        if (_impl->rescueConfirmUntilMs != 0 &&
+                            static_cast<int32_t>(_impl->rescueConfirmUntilMs - nowMs) > 0) {
+                            _impl->rescueConfirmUntilMs = 0;
+                            action.type                 = DeferredAction::Type::BOOT_RESCUE;
+                            cbRescueBoot                = onRescueBootRequest;
+                        } else {
+                            _impl->rescueConfirmUntilMs = nowMs + CONFIRM_TIMEOUT_MS;
+                            _impl->showToastLocked("SET again: Rescue",
                                                    static_cast<uint16_t>(CONFIRM_TIMEOUT_MS),
                                                    nowMs);
                         }
@@ -1894,6 +1926,9 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
             break;
         case DeferredAction::Type::REBOOT:
             if (cbReboot) cbReboot();
+            break;
+        case DeferredAction::Type::BOOT_RESCUE:
+            if (cbRescueBoot) cbRescueBoot();
             break;
         default:
             break;

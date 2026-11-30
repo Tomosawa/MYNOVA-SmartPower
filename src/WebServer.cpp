@@ -68,7 +68,14 @@ constexpr uint32_t OTA_REBOOT_DELAY_MS         = 1000UL;
 constexpr uint32_t OTA_SESSION_IDLE_TIMEOUT_MS = 600000UL;  // 10 min idle expiry
 constexpr uint32_t OTA_ACTIVE_HIJACK_GUARD_MS  = 30000UL;   // 30s concurrent-begin guard
 constexpr uint32_t ACTION_DELAY_MS             = 400UL;
+constexpr uint32_t RESCUE_ACTION_DELAY_MS      = 800UL;
 constexpr const char* AUTH_REALM       = "MYNOVA SmartPower";
+
+bool hasFactoryRescuePartition() {
+    return esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                    ESP_PARTITION_SUBTYPE_APP_FACTORY,
+                                    nullptr) != nullptr;
+}
 
 struct LockGuard {
     SemaphoreHandle_t m;
@@ -393,6 +400,7 @@ void buildTelemetryJson(JsonDocument& doc,
     sObj["heap"]        = ESP.getFreeHeap();
     sObj["uptime"]      = static_cast<uint64_t>(esp_timer_get_time() / 1000000LL);
     sObj["resetReason"] = resetReasonToStr(static_cast<int>(esp_reset_reason()));
+    sObj["hasRescue"]   = hasFactoryRescuePartition();
 }
 
 const char* timeTaskTypeToStr(TimeTaskType t) {
@@ -443,7 +451,8 @@ enum class PendingAction : uint8_t {
     NONE = 0,
     REBOOT,
     OTA_REBOOT,
-    FACTORY_RESET
+    FACTORY_RESET,
+    BOOT_RESCUE
 };
 
 constexpr size_t OTA_HEADER_CAPTURE_LEN =
@@ -1834,6 +1843,7 @@ struct WebServer::Impl {
         doc["ip"]          = wifi.staConnected ? wifi.ip : (wifi.apActive ? wifi.apIp : "");
         doc["uptime"]      = static_cast<uint64_t>(esp_timer_get_time() / 1000000LL);
         doc["resetReason"] = resetReasonToStr(static_cast<int>(esp_reset_reason()));
+        doc["hasRescue"]   = hasFactoryRescuePartition();
         sendJson(req, 200, doc);
     }
 
@@ -2052,11 +2062,15 @@ struct WebServer::Impl {
                     return;
                 }
                 if (otaActive || otaIoBusy || chunkOta.active || chunkOta.verifying ||
-                    chunkOta.ioBusy || chunkBodyInFlight) {
+                    chunkOta.ioBusy || chunkBodyInFlight ||
+                    pendingAction == PendingAction::BOOT_RESCUE) {
                     // Reject only this concurrent request without touching the in-flight OTA.
                     st->busy      = true;
                     st->errorCode = 409;
-                    copyStr(st->error, sizeof(st->error), "OTA already in progress");
+                    copyStr(st->error, sizeof(st->error),
+                            (pendingAction == PendingAction::BOOT_RESCUE)
+                                ? "System rebooting into Rescue mode"
+                                : "OTA already in progress");
                     return;
                 }
                 if (isRunningOtaPendingVerify()) {
@@ -2365,9 +2379,12 @@ struct WebServer::Impl {
                 expiredOld = true;
                 Serial.println("[WebServer] Expired idle chunked OTA session before begin");
             }
-            if (otaActive || otaIoBusy || chunkOta.verifying || chunkOta.ioBusy || chunkBodyInFlight) {
+            if (otaActive || otaIoBusy || chunkOta.verifying || chunkOta.ioBusy || chunkBodyInFlight ||
+                pendingAction == PendingAction::BOOT_RESCUE) {
                 errCode = 409;
-                errMsg  = "OTA already in progress";
+                errMsg  = (pendingAction == PendingAction::BOOT_RESCUE)
+                              ? "System rebooting into Rescue mode"
+                              : "OTA already in progress";
             } else {
                 const esp_partition_t* nextPart = esp_ota_get_next_update_partition(nullptr);
                 if (!nextPart) {
@@ -3257,6 +3274,40 @@ bool WebServer::begin(const WebServerDeps& deps) {
         },
         nullptr, accumulateJsonBody);
 
+    // POST /api/system/rescue
+    _impl->server.on(
+        "/api/system/rescue", HTTP_POST,
+        [this](AsyncWebServerRequest* req) {
+            cleanupBodyBuffer(req);
+            if (!_impl->checkMutationAllowed(req)) return;
+            if (!hasFactoryRescuePartition()) {
+                sendError(req, 404, "No rescue partition");
+                return;
+            }
+            bool otaBusy = false;
+            {
+                LockGuard lock(_impl->mutex);
+                otaBusy = _impl->otaActive || _impl->otaIoBusy ||
+                          _impl->chunkOta.active || _impl->chunkOta.verifying ||
+                          _impl->chunkOta.ioBusy || _impl->chunkBodyInFlight ||
+                          (_impl->pendingAction == PendingAction::OTA_REBOOT);
+                if (!otaBusy) {
+                    _impl->pendingAction     = PendingAction::BOOT_RESCUE;
+                    _impl->pendingActionAtMs = millis() + RESCUE_ACTION_DELAY_MS;
+                }
+            }
+            if (otaBusy) {
+                sendError(req, 409, "OTA in progress");
+                return;
+            }
+            auto* resp = req->beginResponse(200, "application/json; charset=utf-8",
+                                            "{\"ok\":true,\"rescue\":true}");
+            resp->addHeader("Connection", "close");
+            resp->addHeader("Cache-Control", "no-store");
+            req->send(resp);
+        },
+        nullptr, accumulateJsonBody);
+
     // NotFound: reject cross-origin OPTIONS preflight, 404 JSON for /api/*, captive portal redirect ONLY on SoftAP interface
     _impl->server.onNotFound([this](AsyncWebServerRequest* req) {
         if (req->method() == HTTP_OPTIONS) {
@@ -3368,11 +3419,14 @@ void WebServer::loop() {
 
     if (actionToRun != PendingAction::NONE) {
         if (_impl->deps.postEvent) {
-            // main.cpp REBOOT / FACTORY_RESET handlers already perform sequenced
+            // main.cpp REBOOT / FACTORY_RESET / BOOT_RESCUE handlers already perform sequenced
             // gPmbus.powerOff() and record a single POWER_OFF entry before ESP.restart().
             AppEvent ev;
             if (actionToRun == PendingAction::FACTORY_RESET) {
                 ev.type   = AppEventType::FACTORY_RESET;
+                ev.source = EventSource::WEB;
+            } else if (actionToRun == PendingAction::BOOT_RESCUE) {
+                ev.type   = AppEventType::BOOT_RESCUE;
                 ev.source = EventSource::WEB;
             } else {
                 ev.type   = AppEventType::REBOOT;
@@ -3382,26 +3436,44 @@ void WebServer::loop() {
         } else {
             // Fallback when postEvent is unwired: perform safe sequenced 12V shutdown
             // (PS_ON_L -> 20ms -> PS_KILL_L) + Black-Box log before direct ESP.restart().
+            const esp_partition_t* factoryPart = nullptr;
+            if (actionToRun == PendingAction::BOOT_RESCUE) {
+                factoryPart = esp_partition_find_first(
+                    ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+                if (!factoryPart) {
+                    return;
+                }
+            }
+            int64_t epochSec = 0;
+            if (_impl->deps.netManager && _impl->deps.netManager->isTimeSynced()) {
+                time_t nowSec = 0;
+                time(&nowSec);
+                if (nowSec > 1672531200) {
+                    epochSec = static_cast<int64_t>(nowSec);
+                }
+            }
             if (_impl->deps.pmbus) {
                 const PsuTelemetry t = _impl->deps.pmbus->getTelemetry();
                 const bool wasOn     = t.powerOn || _impl->deps.pmbus->isCommandedOn();
                 _impl->deps.pmbus->powerOff();
                 if (wasOn && _impl->deps.eventLog) {
-                    int64_t epochSec = 0;
-                    if (_impl->deps.netManager && _impl->deps.netManager->isTimeSynced()) {
-                        time_t nowSec = 0;
-                        time(&nowSec);
-                        if (nowSec > 1672531200) {
-                            epochSec = static_cast<int64_t>(nowSec);
-                        }
-                    }
                     const char* srcStr = (actionToRun == PendingAction::OTA_REBOOT) ? "OTA" : "Web";
                     const char* detail = (actionToRun == PendingAction::OTA_REBOOT)
                                              ? "Safe power-off before OTA reboot"
                                              : (actionToRun == PendingAction::FACTORY_RESET
                                                     ? "Safe power-off before factory reset"
-                                                    : "Safe power-off before Web reboot");
+                                                    : (actionToRun == PendingAction::BOOT_RESCUE
+                                                           ? "Safe power-off before rescue boot"
+                                                           : "Safe power-off before Web reboot"));
                     _impl->deps.eventLog->record(EventType::POWER_OFF, srcStr, detail, epochSec);
+                }
+            }
+            if (actionToRun == PendingAction::BOOT_RESCUE) {
+                if (esp_ota_set_boot_partition(factoryPart) != ESP_OK) {
+                    return;
+                }
+                if (_impl->deps.eventLog) {
+                    _impl->deps.eventLog->record(EventType::BOOT, "Web", "Boot Rescue Mode", epochSec);
                 }
             }
             ESP.restart();

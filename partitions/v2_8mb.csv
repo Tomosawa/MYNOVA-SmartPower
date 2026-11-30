@@ -1,8 +1,9 @@
-# MYNOVA-SmartPower v2 Partition Table — 8MB Flash (ESP32-S3-WROOM-1-N8)
-# Web UI is gzipped in PROGMEM (no LittleFS/SPIFFS partition required).
+# MYNOVA-SmartPower v2.2 3-Partition Immortal Boot Table — 8MB Flash (ESP32-S3-WROOM-1-N8)
+# factory (0x10000, 1.25MB) holds the immutable Rescue firmware; app0/app1 hold dual-OTA main app.
 # Name,   Type, SubType,  Offset,   Size,     Flags
 nvs,      data, nvs,      0x9000,   0x5000,
 otadata,  data, ota,      0xe000,   0x2000,
-app0,     app,  ota_0,    0x10000,  0x3C0000,
-app1,     app,  ota_1,    0x3D0000, 0x3C0000,
+factory,  app,  factory,  0x10000,  0x140000,
+app0,     app,  ota_0,    0x150000, 0x350000,
+app1,     app,  ota_1,    0x4A0000, 0x350000,
 coredump, data, coredump, 0x7F0000, 0x10000,
