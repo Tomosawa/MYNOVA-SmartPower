@@ -1,6 +1,7 @@
 #include "EventLog.h"
 
 #include <Arduino.h>
+#include <esp_timer.h>
 #include "ConfigStore.h"
 
 namespace mynova {
@@ -62,7 +63,8 @@ uint32_t EventLog::record(EventType type, const char* source, const char* detail
     {
         LockGuard lock(_mutex);
         entry.seq       = _nextSeq++;
-        entry.uptimeSec = millis() / 1000UL;
+        const uint64_t upSec = static_cast<uint64_t>(esp_timer_get_time() / 1000000LL);
+        entry.uptimeSec = (upSec > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(upSec);
         entry.epochSec  = (epochSec > 0) ? epochSec : 0;
         entry.type      = static_cast<uint8_t>(type);
         copyStr(entry.source, sizeof(entry.source), source ? source : "System");

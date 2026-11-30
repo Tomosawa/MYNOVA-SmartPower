@@ -5,7 +5,7 @@
 #include <ctime>
 
 #ifndef MYNOVA_FW_VERSION
-#define MYNOVA_FW_VERSION "2.1.0"
+#define MYNOVA_FW_VERSION "2.1.1"
 #endif
 
 #ifndef MYNOVA_FLASH_MB
@@ -404,7 +404,7 @@ struct PeriodTask {
     RepeatType   repeatType  = RepeatType::DAILY;
     uint8_t      weekDays    = WDAY_ALL;  // Bitmask (bit 0 = Sun .. bit 6 = Sat)
     bool         enabled     = true;
-    bool         started     = false;     // Runtime-only (not persisted): tracks ONCE PERIOD start
+    bool         started     = false;     // Persisted in tasks_bin_v2 for ONCE PERIOD reboot safety
 };
 
 struct CondTask {

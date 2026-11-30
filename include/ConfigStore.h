@@ -33,6 +33,9 @@ public:
     // Lightweight thread-safe getter for 1 Hz PmbusTask loop.
     PmbusRuntimeConfig getPmbusRuntimeConfig() const;
 
+    // Lightweight thread-safe getter for electricityPrice (avoids copying full AppConfig).
+    float getElectricityPrice() const;
+
     // Persist AppConfig with per-key dirty checking + compact v21_ext_cfg blob.
     // Returns true if all NVS writes succeeded (or config was already in sync).
     bool saveConfig(const AppConfig& cfg);
@@ -41,7 +44,8 @@ public:
     // If outCfg != nullptr, receives the resulting committed AppConfig snapshot.
     bool updateConfig(const std::function<void(AppConfig&)>& mutator, AppConfig* outCfg = nullptr);
 
-    // Load/save scheduled tasks as a single versioned JSON blob (no orphan NVS keys).
+    // Load/save scheduled tasks as a compact binary blob ("tasks_bin_v2") with
+    // backwards-compatible migration from legacy JSON "tasks_v2".
     bool loadTasks(std::vector<PeriodTask>& periodOut, std::vector<CondTask>& condOut) const;
     bool saveTasks(const std::vector<PeriodTask>& periodTasks, const std::vector<CondTask>& condTasks);
 
@@ -56,7 +60,12 @@ public:
     bool loadLastEvent(EventLogEntry& out) const;
     bool clearLastEvent();
 
-    // Erase all MYNOVA v2 NVS data and restore factory defaults.
+    // v2.1.1 Persistent software safety latch ("latch_v2") so trips survive reboot/brownout.
+    bool saveSafetyLatch(bool latched, const char* reason);
+    bool loadSafetyLatch(bool& latchedOut, char* reasonOut, size_t reasonSize) const;
+    bool clearSafetyLatch();
+
+    // Erase all MYNOVA v2 (and legacy v1 "MYNOVA") NVS data and restore factory defaults.
     bool factoryReset();
 
     // Populate a fresh AppConfig with verified v2.1 defaults.
@@ -64,7 +73,9 @@ public:
 
 private:
     bool loadFromNvsLocked();
-    bool saveConfigLocked(const AppConfig& newCfg);
+    bool saveConfigLocked(AppConfig& clean);
+    bool writeTasksBlobLocked(const std::vector<PeriodTask>& periodTasks,
+                              const std::vector<CondTask>& condTasks) const;
 
     mutable SemaphoreHandle_t _mutex = nullptr;
     AppConfig   _cfg;

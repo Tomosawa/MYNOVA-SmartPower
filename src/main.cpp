@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -20,6 +21,12 @@
 #include "Scheduler.h"
 #include "WebServer.h"
 
+// Override arduino-esp32 3.x weak verifyRollbackLater() so initArduino() does NOT
+// prematurely mark new OTA images ESP_OTA_IMG_VALID at t=0ms before setup()/PmbusTask verify.
+extern "C" bool verifyRollbackLater() {
+    return true;
+}
+
 namespace {
 
 using namespace mynova;
@@ -38,10 +45,11 @@ QueueHandle_t gEventQueue     = nullptr;
 TaskHandle_t  gButtonTask     = nullptr;
 TaskHandle_t  gPmbusTask      = nullptr;
 
-bool          gOtaValidated   = false;
-uint32_t      gBootMs         = 0;
-uint32_t      gLastSseMs      = 0;
-bool          gImmediateSync  = false;
+bool                  gOtaValidated   = false;
+std::atomic<uint32_t> gPmbusTicks{0};
+uint32_t              gBootMs         = 0;
+uint32_t              gLastSseMs      = 0;
+bool                  gImmediateSync  = false;
 
 constexpr uint32_t OTA_VALIDATE_DELAY_MS = 15000UL;
 constexpr uint32_t SSE_BROADCAST_INT_MS  = 1000UL;
@@ -83,7 +91,7 @@ void executePowerCommand(bool on, EventSource src, bool fromSchedule) {
 
     if (on && gPmbus.isSafetyLatched()) {
         Serial.printf("[Main] Blocked Power ON (%s): safety latched\n", srcStr);
-        gDisplay.showToast("Safety Latched! Clear first", 3000);
+        gDisplay.showToast("Latched! Unlatch first", 3000);
         gImmediateSync = true;
         return;
     }
@@ -230,46 +238,107 @@ void buttonTaskFunc(void* /*arg*/) {
 // Offline Scheduler Task
 // ============================================================================
 void pmbusSchedulerTaskFunc(void* /*arg*/) {
-    bool     prevPowerOn     = false;
-    bool     prevOverTemp    = false;
-    bool     prevFanStall    = false;
-    uint16_t prevActiveFault = 0;
-    float    baselineWout    = 0.0f;
-    uint8_t  loadStepStreak  = 0;
-    bool     baselineInit    = false;
+    // Subscribe PmbusTask to TWDT so I2C lockups or safety-task hangs trigger recovery
+    const esp_err_t wdtErr = esp_task_wdt_add(nullptr);
+    if (wdtErr != ESP_OK && wdtErr != ESP_ERR_INVALID_ARG) {
+        Serial.printf("[PmbusTask] Warning: esp_task_wdt_add failed (%d)\n", static_cast<int>(wdtErr));
+    }
+
+    bool     prevPowerOn            = false;
+    bool     prevOverTemp           = false;
+    bool     prevFanStall           = false;
+    uint16_t prevActiveFault        = 0;
+    float    baselineWout           = 0.0f;
+    uint8_t  loadStepStreak         = 0;
+    bool     baselineInit           = false;
+    uint8_t  latchedLiveStreak      = 0;
+    bool     shutdownFailedReported = false;
+    bool     nonLatchTripCooldown   = false;
+    uint32_t nonLatchTripMs         = 0;
 
     TickType_t lastWake = xTaskGetTickCount();
     for (;;) {
+        esp_task_wdt_reset();
+
         gPmbus.poll();
         PsuTelemetry telem = gPmbus.getTelemetry();
         const ConfigStore::PmbusRuntimeConfig rtCfg = gConfigStore.getPmbusRuntimeConfig();
 
+        // Stuck-rail / slow-bleed protection while safety latched:
+        // silently re-assert powerOff without duplicating SAFETY_TRIP or writing NVS,
+        // and emit a one-shot SHUTDOWN_FAILED alert if Vout >= 1.0V persists >= 3s.
+        if (telem.online && telem.safetyLatched) {
+            if (telem.vout >= 1.0f) {
+                gPmbus.reassertPowerOff();
+                if (latchedLiveStreak < 255) {
+                    ++latchedLiveStreak;
+                }
+                if (latchedLiveStreak >= 3 && !shutdownFailedReported) {
+                    shutdownFailedReported = true;
+                    Serial.println("[Safety] SHUTDOWN_FAILED: 12V rail remained >= 1.0V for >= 3s while latched");
+                    gEventLog.record(EventType::FAULT,
+                                     "Safety",
+                                     "SHUTDOWN_FAILED: 12V rail stuck ON",
+                                     currentEpochSec());
+                    AppEvent alertEv;
+                    alertEv.type   = AppEventType::SAFETY_ALERT;
+                    alertEv.arg1   = 0x08;
+                    alertEv.source = EventSource::PMBUS;
+                    postAppEvent(alertEv);
+                }
+            } else {
+                latchedLiveStreak      = 0;
+                shutdownFailedReported = false;
+            }
+        } else {
+            latchedLiveStreak      = 0;
+            shutdownFailedReported = false;
+        }
+
+        // Non-latching trip cooldown: suppress repeat SAFETY_TRIP / NVS writes until
+        // Vout drops < 1.0V or >= 30s cooldown elapses.
+        if (nonLatchTripCooldown) {
+            if (!telem.online || telem.vout < 1.0f || (millis() - nonLatchTripMs) >= 30000UL) {
+                nonLatchTripCooldown = false;
+            } else if (!gPmbus.isCommandedOn() && telem.vout >= 1.0f) {
+                gPmbus.reassertPowerOff();
+            }
+        }
+
         // v2.1 Software Safety Protection:
-        // On any threshold violation while powerOn, immediately switch to 200ms fast
-        // re-check (3 consecutive samples = ~400ms confirmation) before cutting power.
+        // On any threshold violation while commanded ON and unlatched, immediately switch to
+        // 200ms fast re-check (3 consecutive live samples = ~400ms confirmation) before cutting power.
         char        tripReason[48] = "";
         EventSource tripSource     = EventSource::UNKNOWN;
-        if (telem.online && telem.powerOn &&
+        if (!telem.safetyLatched && !nonLatchTripCooldown &&
+            telem.online && telem.powerOn &&
             gPmbus.hasSafetyViolationCached(tripReason, sizeof(tripReason), &tripSource)) {
             bool confirmed = true;
             for (int attempt = 0; attempt < 2; ++attempt) {
                 vTaskDelay(pdMS_TO_TICKS(200));
+                esp_task_wdt_reset();
                 if (!gPmbus.checkSafetyThresholdFast(tripReason, sizeof(tripReason), &tripSource)) {
                     confirmed = false;
                     break;
                 }
             }
-            if (confirmed) {
+            if (confirmed && gPmbus.isCommandedOn() && !gPmbus.isSafetyLatched()) {
                 gPmbus.triggerSafetyLatch(tripReason);
+                telem = gPmbus.getTelemetry();
+                if (telem.safetyLatched) {
+                    gConfigStore.saveSafetyLatch(true, telem.safetyTripReason);
+                } else {
+                    nonLatchTripCooldown = true;
+                    nonLatchTripMs       = millis();
+                }
                 gEventLog.record(EventType::SAFETY_TRIP,
                                  eventSourceToStr(tripSource),
-                                 tripReason,
+                                 telem.safetyTripReason,
                                  currentEpochSec());
                 AppEvent tripEv;
                 tripEv.type   = AppEventType::SAFETY_TRIP;
                 tripEv.source = tripSource;
                 postAppEvent(tripEv);
-                telem = gPmbus.getTelemetry();
                 lastWake = xTaskGetTickCount();
             }
         }
@@ -338,6 +407,7 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
             postAppEvent(ev);
         }
 
+        gPmbusTicks.fetch_add(1, std::memory_order_relaxed);
         vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(1000));
     }
 }
@@ -364,13 +434,13 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::FAN_SET: {
             const uint8_t pct = static_cast<uint8_t>(ev.arg1 < 0 ? 0 : (ev.arg1 > 100 ? 100 : ev.arg1));
-            AppConfig updated;
             gConfigStore.updateConfig([pct](AppConfig& cfg) {
                 cfg.fanTargetPct  = pct;
                 cfg.fan.manualPct = pct;
                 cfg.fan.mode      = (pct > 0) ? FanMode::MANUAL : FanMode::AUTO;
-            }, &updated);
-            gPmbus.setFanControlConfig(updated.fan);
+            });
+            const ConfigStore::PmbusRuntimeConfig rtCfg = gConfigStore.getPmbusRuntimeConfig();
+            gPmbus.setFanControlConfig(rtCfg.fan);
             gPmbus.setFanSpeedPct(pct);
             gDisplay.setFanTargetPct(pct);
             gImmediateSync = true;
@@ -428,6 +498,7 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::FAULT_CLEAR: {
             const bool wasLatched = gPmbus.unlatchSafety();
+            gConfigStore.clearSafetyLatch();
             gPmbus.clearFaults();
             gDisplay.setSafetyLatched(false, "");
             if (wasLatched) {
@@ -453,6 +524,7 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::SAFETY_UNLATCH: {
             const bool wasLatched = gPmbus.unlatchSafety();
+            gConfigStore.clearSafetyLatch();
             gPmbus.clearFaults();
             gDisplay.setSafetyLatched(false, "");
             const char* srcStr = (ev.source != EventSource::UNKNOWN) ? eventSourceToStr(ev.source) : "Web";
@@ -468,10 +540,17 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::ARM_CUTOFF_SET: {
             const bool en = (ev.arg1 != 0);
-            AppConfig updated;
-            gConfigStore.updateConfig([en](AppConfig& c) { c.armCutoff.enabled = en; }, &updated);
-            gScheduler.setArmCutoffConfig(updated.armCutoff);
-            gMqtt.syncRuntimeConfig(updated.acAutoOn, updated.display.offOnSec, updated.armCutoff.enabled);
+            bool            acAutoOn = false;
+            uint16_t        offOnSec = 0;
+            ArmCutoffConfig armCfg;
+            gConfigStore.updateConfig([en, &acAutoOn, &offOnSec, &armCfg](AppConfig& c) {
+                c.armCutoff.enabled = en;
+                acAutoOn = c.acAutoOn;
+                offOnSec = c.display.offOnSec;
+                armCfg   = c.armCutoff;
+            });
+            gScheduler.setArmCutoffConfig(armCfg);
+            gMqtt.syncRuntimeConfig(acAutoOn, offOnSec, armCfg.enabled);
             gDisplay.showToast(en ? "ArmCutoff: ON" : "ArmCutoff: OFF", 1800);
             gImmediateSync = true;
             break;
@@ -508,10 +587,17 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::SAFETY_ALERT: {
             const PsuTelemetry t = gPmbus.getTelemetry();
-            const char* title = "PSU FAULT";
-            if (ev.arg1 & 0x01) title = "OVER TEMP!";
-            else if (ev.arg1 & 0x02) title = "FAN STALL!";
-            gDisplay.notifyAlert(title, t.faultText);
+            const char* title  = "PSU FAULT";
+            const char* detail = t.faultText;
+            if (ev.arg1 & 0x08) {
+                title  = "SHUTDOWN FAIL!";
+                detail = "12V rail stuck ON";
+            } else if (ev.arg1 & 0x01) {
+                title = "OVER TEMP!";
+            } else if (ev.arg1 & 0x02) {
+                title = "FAN STALL!";
+            }
+            gDisplay.notifyAlert(title, detail);
             gImmediateSync = true;
             break;
         }
@@ -524,19 +610,51 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::REBOOT: {
             const PsuTelemetry t = gPmbus.getTelemetry();
+            const bool wasEnergized = t.powerOn || gPmbus.isCommandedOn();
+            // Sequenced Dell power-off (PS_ON_L -> 20ms -> PS_KILL_L) before reset
+            gPmbus.powerOff();
+            if (wasEnergized) {
+                const char* srcStr = (ev.source != EventSource::UNKNOWN) ? eventSourceToStr(ev.source) : "System";
+                char detail[48];
+                std::snprintf(detail, sizeof(detail), "Reboot OFF %.1fW / %.1fWh",
+                              static_cast<double>(t.wout),
+                              static_cast<double>(t.sessionWh));
+                gEventLog.record(EventType::POWER_OFF, srcStr, detail, currentEpochSec());
+            }
             gConfigStore.saveEnergy(t.kwhIn, t.kwhOut, true);
             gDisplay.showToast("Rebooting...", 1500);
+            gDisplay.update(gPmbus.getTelemetry(), gNet.getStatus(), gMqtt.getStatus(),
+                            gScheduler.getCountdownRemaining(), gNet.isTimeSynced(),
+                            gScheduler.getArmState(), gScheduler.getArmCutoffRemainingSec());
+            Serial.flush();
             vTaskDelay(pdMS_TO_TICKS(500));
             ESP.restart();
             break;
         }
 
         case AppEventType::FACTORY_RESET: {
+            const PsuTelemetry t = gPmbus.getTelemetry();
+            const bool wasEnergized = t.powerOn || gPmbus.isCommandedOn();
+            // Sequenced Dell power-off (PS_ON_L -> 20ms -> PS_KILL_L) before reset
+            gPmbus.powerOff();
+            if (wasEnergized) {
+                const char* srcStr = (ev.source != EventSource::UNKNOWN) ? eventSourceToStr(ev.source) : "System";
+                char detail[48];
+                std::snprintf(detail, sizeof(detail), "Reset OFF %.1fW / %.1fWh",
+                              static_cast<double>(t.wout),
+                              static_cast<double>(t.sessionWh));
+                gEventLog.record(EventType::POWER_OFF, srcStr, detail, currentEpochSec());
+            }
+            gPmbus.unlatchSafety();
             gScheduler.clearAll();
             gPmbus.resetEnergy();
             gEventLog.clear(true);
             gConfigStore.factoryReset();
             gDisplay.showToast("Factory Reset...", 1500);
+            gDisplay.update(gPmbus.getTelemetry(), gNet.getStatus(), gMqtt.getStatus(),
+                            gScheduler.getCountdownRemaining(), gNet.isTimeSynced(),
+                            gScheduler.getArmState(), gScheduler.getArmCutoffRemainingSec());
+            Serial.flush();
             vTaskDelay(pdMS_TO_TICKS(600));
             ESP.restart();
             break;
@@ -617,15 +735,20 @@ void setup() {
     gDisplay.setFanTargetPct(cfg.fanTargetPct);
     gDisplay.setTzOffsetMin(cfg.ntp.tzOffsetMin);
 
-    // 3. Initialize PMBus hardware, v2.1 safety & fan curve configs, and energy counters
+    // 3. Initialize PMBus hardware, v2.1 safety & fan curve configs, energy counters, and persisted latch
     gPmbus.begin(&Wire1, PIN_PMBUS_SDA, PIN_PMBUS_SCL, PIN_SW_PSON, PIN_SW_PSKILL, PMBUS_ADDR);
     gPmbus.setSafetyConfig(cfg.safety);
     gPmbus.setFanControlConfig(cfg.fan);
     gPmbus.setEnergy(energy.kwhIn, energy.kwhOut);
-    if (cfg.acAutoOn && !gPmbus.isSafetyLatched()) {
-        Serial.println("[Boot] AC Auto Power-On enabled -> powering ON PSU");
-        gPmbus.powerOn();
-        gEventLog.record(EventType::POWER_ON, "ACAuto", "Boot AC Auto Power-On", 0);
+    {
+        bool savedLatched = false;
+        char savedLatchReason[48] = "";
+        if (gConfigStore.loadSafetyLatch(savedLatched, savedLatchReason, sizeof(savedLatchReason)) &&
+            savedLatched) {
+            gPmbus.restoreSafetyLatch(true, savedLatchReason);
+            gDisplay.setSafetyLatched(true, savedLatchReason);
+            Serial.printf("[Boot] Restored persisted safety latch: %s\n", savedLatchReason);
+        }
     }
 
     // 4. Initialize Scheduler (with v2.1 Arm-then-Cutoff + EventSource tracking) and load saved tasks
@@ -842,24 +965,52 @@ void setup() {
     webDeps.postEvent   = postAppEvent;
     gWeb.begin(webDeps);
 
-    // 9. Launch FreeRTOS worker tasks
+    // 9. Configure Task Watchdog before launching PmbusTask (which subscribes itself to TWDT)
+    setupWatchdog();
+
+    // 10. Launch FreeRTOS worker tasks
     xTaskCreatePinnedToCore(buttonTaskFunc, "ButtonTask", 3072, nullptr, 3, &gButtonTask, 1);
     xTaskCreatePinnedToCore(pmbusSchedulerTaskFunc, "PmbusTask", 8192, nullptr, 2, &gPmbusTask, 1);
 
-    // 10. Subscribe main loop to Task Watchdog
-    setupWatchdog();
+    // 11. AC Auto Power-On: run ONLY at end of setup() after all subsystems initialize,
+    // strictly gated on genuine AC power-on (POWERON/EXT) AND unlatched safety state.
+    const bool genuineAcPowerOn = (reason == ESP_RST_POWERON || reason == ESP_RST_EXT);
+    if (cfg.acAutoOn) {
+        if (!genuineAcPowerOn) {
+            Serial.printf("[Boot] AC Auto Power-On skipped (reset=%s, requires POWERON/EXT)\n",
+                          resetReasonToStr(static_cast<int>(reason)));
+        } else if (gPmbus.isSafetyLatched()) {
+            Serial.println("[Boot] AC Auto Power-On blocked by persisted safety latch");
+        } else {
+            Serial.println("[Boot] AC Auto Power-On enabled (genuine AC power-on) -> powering ON PSU");
+            gPmbus.powerOn();
+            gEventLog.record(EventType::POWER_ON, "ACAuto", "Boot AC Auto Power-On", 0);
+        }
+    }
+
     Serial.println("[Boot] All subsystems started cleanly");
 }
 
 void loop() {
     esp_task_wdt_reset();
 
-    // Mark OTA image valid after 15s of healthy operation to prevent rollback
-    if (!gOtaValidated && (millis() - gBootMs) >= OTA_VALIDATE_DELAY_MS) {
+    // Mark OTA image valid after 15s uptime AND >= 2 PmbusTask cycles to verify system health
+    if (!gOtaValidated &&
+        (millis() - gBootMs) >= OTA_VALIDATE_DELAY_MS &&
+        gPmbusTicks.load(std::memory_order_relaxed) >= 2u) {
         gOtaValidated = true;
-        const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-        if (err == ESP_OK) {
-            Serial.println("[OTA] Running image marked valid (rollback cancelled)");
+        const esp_partition_t* running = esp_ota_get_running_partition();
+        esp_ota_img_states_t   otaState = ESP_OTA_IMG_UNDEFINED;
+        if (running &&
+            esp_ota_get_state_partition(running, &otaState) == ESP_OK &&
+            otaState == ESP_OTA_IMG_PENDING_VERIFY) {
+            const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+            if (err == ESP_OK) {
+                Serial.println("[OTA] Running image marked valid (rollback cancelled)");
+            } else {
+                Serial.printf("[OTA] Warning: esp_ota_mark_app_valid_cancel_rollback failed (%d)\n",
+                              static_cast<int>(err));
+            }
         }
     }
 
@@ -885,18 +1036,19 @@ void loop() {
     gDisplay.update(telem, wifi, mqtt, countdown, synced, armState, armRemain);
     const DisplayStatus disp = gDisplay.getStatus();
 
-    // Service MQTT & Web SSE
+    // Service MQTT & Web SSE (ALWAYS run gMqtt.loop() before publishImmediate() so pending
+    // configDirty teardowns stop the old broker on its old topics first)
+    gMqtt.loop(telem, disp, wifi, countdown, armState, armRemain);
     if (gImmediateSync) {
         gImmediateSync = false;
         gMqtt.publishImmediate(telem, disp, wifi, countdown, armState, armRemain);
-        gWeb.broadcastTelemetry(telem, disp, wifi, mqtt, countdown, armState, armRemain);
+        gWeb.broadcastTelemetry(telem, disp, wifi, gMqtt.getStatus(), countdown, armState, armRemain);
         gLastSseMs = millis();
     } else {
-        gMqtt.loop(telem, disp, wifi, countdown, armState, armRemain);
         const uint32_t nowMs = millis();
         if ((nowMs - gLastSseMs) >= SSE_BROADCAST_INT_MS) {
             gLastSseMs = nowMs;
-            gWeb.broadcastTelemetry(telem, disp, wifi, mqtt, countdown, armState, armRemain);
+            gWeb.broadcastTelemetry(telem, disp, wifi, gMqtt.getStatus(), countdown, armState, armRemain);
         }
     }
     gWeb.loop();

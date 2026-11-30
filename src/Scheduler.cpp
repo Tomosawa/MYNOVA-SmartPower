@@ -139,10 +139,18 @@ void Scheduler::loadTasks(const std::vector<PeriodTask>& periodTasks,
     uint32_t maxId = 0;
     for (auto& t : _periodTasks) {
         if (t.id > maxId) maxId = t.id;
-        t.started = false;
         // Defensive guard against legacy invalid WEEKLY tasks with weekDays == 0
         if (t.repeatType == RepeatType::WEEKLY && (t.weekDays & 0x7F) == 0) {
             t.enabled = false;
+        }
+        // Defensive guard against invalid PERIOD tasks with start == end
+        if (t.type == TimeTaskType::PERIOD &&
+            t.startHour == t.endHour && t.startMinute == t.endMinute) {
+            t.enabled = false;
+        }
+        // Preserve persisted started state ONLY for active ONCE PERIOD tasks across reboot
+        if (!(t.enabled && t.type == TimeTaskType::PERIOD && t.repeatType == RepeatType::ONCE)) {
+            t.started = false;
         }
     }
     for (auto& t : _condTasks) {
@@ -172,6 +180,10 @@ uint32_t Scheduler::addPeriodTask(TimeTaskType type,
                                   RepeatType repeatType, uint8_t weekDays,
                                   bool enabled) {
     if (startHour > 23 || startMinute > 59 || endHour > 23 || endMinute > 59) {
+        return 0;
+    }
+    if (type == TimeTaskType::PERIOD && startHour == endHour && startMinute == endMinute) {
+        Serial.println("[Scheduler] Rejected PERIOD task with start == end");
         return 0;
     }
     // Prevent legacy infinite-loop bug when WEEKLY task has empty weekday bitmask
@@ -232,6 +244,10 @@ bool Scheduler::togglePeriodTask(uint32_t id, bool enabled) {
         for (auto& t : _periodTasks) {
             if (t.id == id) {
                 if (enabled && t.repeatType == RepeatType::WEEKLY && (t.weekDays & 0x7F) == 0) {
+                    return false;
+                }
+                if (enabled && t.type == TimeTaskType::PERIOD &&
+                    t.startHour == t.endHour && t.startMinute == t.endMinute) {
                     return false;
                 }
                 t.enabled = enabled;
@@ -553,7 +569,12 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                             if (matchStart && weekdayMatches(task.repeatType, task.weekDays, tmNow.tm_wday)) {
                                 triggerPowerOn = true;
                                 powerOnSource  = EventSource::SCHEDULE;
-                                task.started   = true;
+                                if (task.repeatType == RepeatType::ONCE && !task.started) {
+                                    task.started  = true;
+                                    tasksModified = true;  // Persist started flag so ONCE PERIOD end survives reboot
+                                } else {
+                                    task.started = true;
+                                }
                                 Serial.printf("[Scheduler] Period #%lu start -> power ON\n",
                                               static_cast<unsigned long>(task.id));
                             }

@@ -21,8 +21,8 @@ def merge_factory_bin(source, target, env):
     firmware_bin = str(target[0])
 
     if not os.path.exists(firmware_bin):
-        print(f"[merge_bin] Firmware binary not found: {firmware_bin}")
-        return
+        print(f"[merge_bin] ERROR: Firmware binary not found: {firmware_bin}")
+        env.Exit(1)
 
     ota_out = os.path.join(build_dir, f"mynova_v2_{pioenv}_ota.bin")
     factory_out = os.path.join(build_dir, f"mynova_v2_{pioenv}_factory.bin")
@@ -36,7 +36,15 @@ def merge_factory_bin(source, target, env):
     esptool_py = os.path.join(esptool_dir, "esptool.py") if esptool_dir else None
 
     board = env.BoardConfig()
-    flash_mode = env.subst("$BOARD_FLASH_MODE") or board.get("build.flash_mode", "dio")
+    raw_flash_mode = (env.subst("$BOARD_FLASH_MODE") or board.get("build.flash_mode", "dio")).strip().lower()
+    # ESP32-S3 ROM bootloader must load the 2nd-stage bootloader in DIO/DOUT before QE is enabled.
+    if raw_flash_mode in ("qio", "qout"):
+        flash_mode = "dio"
+    elif raw_flash_mode in ("dio", "dout"):
+        flash_mode = raw_flash_mode
+    else:
+        flash_mode = "dio"
+
     flash_freq = board.get("build.f_flash", "80000000L")
     if str(flash_freq).startswith("80"):
         flash_freq_str = "80m"
@@ -48,13 +56,18 @@ def merge_factory_bin(source, target, env):
     app_offset = env.get("ESP32_APP_OFFSET", "0x10000")
 
     # Build offset/file pairs from PlatformIO's FLASH_EXTRA_IMAGES
+    extra_images = env.get("FLASH_EXTRA_IMAGES", [])
+    if not extra_images:
+        print("[merge_bin] ERROR: FLASH_EXTRA_IMAGES is empty; cannot generate factory image")
+        env.Exit(1)
+
     flash_images = []
-    for offset, img_path in env.get("FLASH_EXTRA_IMAGES", []):
+    for offset, img_path in extra_images:
         resolved = env.subst(str(img_path))
-        if os.path.exists(resolved):
-            flash_images.extend([str(offset), resolved])
-        else:
-            print(f"[merge_bin] Warning: extra image missing at {offset}: {resolved}")
+        if not os.path.exists(resolved):
+            print(f"[merge_bin] ERROR: extra image missing at {offset}: {resolved}")
+            env.Exit(1)
+        flash_images.extend([str(offset), resolved])
 
     flash_images.extend([str(app_offset), firmware_bin])
 
@@ -78,6 +91,17 @@ def merge_factory_bin(source, target, env):
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"[merge_bin] ERROR: esptool merge_bin failed:\n{result.stdout}\n{result.stderr}")
+        env.Exit(1)
+
+    # Verify merged factory bootloader header byte 0x02 matches expected ROM-bootable mode
+    expected_mode_byte = {"dio": 0x02, "dout": 0x03}.get(flash_mode, 0x02)
+    with open(factory_out, "rb") as fh:
+        hdr = fh.read(4)
+    if len(hdr) < 4 or hdr[0] != 0xE9 or hdr[2] != expected_mode_byte:
+        print(
+            f"[merge_bin] ERROR: invalid factory header bytes={hdr.hex() if hdr else '<empty>'} "
+            f"(expected magic=0xE9, mode=0x{expected_mode_byte:02X})"
+        )
         env.Exit(1)
 
     ota_kb = os.path.getsize(ota_out) / 1024.0

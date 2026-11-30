@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <esp_timer.h>
 
 namespace mynova {
 
@@ -62,7 +63,9 @@ constexpr uint16_t SW_VOUT_BIT      = (1u << 15);
 // Bits that are normal in standby (PSU OFF) or during power-ramp transitions
 constexpr uint16_t SW_STANDBY_MASK  = SW_OFF_BIT | SW_PG_NEG_BIT;
 constexpr uint32_t POWER_TRANSITION_BLANK_MS = 2000UL;
-constexpr uint8_t  OFFLINE_RECOVERY_POLLS    = 3;
+constexpr uint32_t OFFLINE_RECOVERY_POLLS    = 3u;
+constexpr float    TEMP_MIN_PLAUSIBLE_C      = -40.0f;
+constexpr float    TEMP_MAX_PLAUSIBLE_C      = 160.0f;
 
 void releaseI2cBusPins(uint8_t sdaPin, uint8_t sclPin) {
     pinMode(sdaPin, INPUT_PULLUP);
@@ -81,7 +84,11 @@ void releaseI2cBusPins(uint8_t sdaPin, uint8_t sclPin) {
         delayMicroseconds(10);
     }
 
-    // Generate an explicit STOP condition (SDA LOW -> SCL HIGH -> SDA HIGH)
+    // Generate a clean SMBus STOP condition without emitting a spurious START:
+    // SCL LOW -> SDA LOW -> SCL HIGH -> SDA HIGH
+    digitalWrite(sclPin, LOW);
+    pinMode(sclPin, OUTPUT);
+    delayMicroseconds(10);
     digitalWrite(sdaPin, LOW);
     pinMode(sdaPin, OUTPUT);
     delayMicroseconds(10);
@@ -149,6 +156,7 @@ bool PmbusDriver::begin(TwoWire* wire,
     digitalWrite(_pskillPin, LOW);
     pinMode(_psonPin, OUTPUT);
     pinMode(_pskillPin, OUTPUT);
+    _commandedOn = false;
 
     // Release any stuck slave holding SDA low after a mid-transaction reset.
     releaseI2cBusPins(_sdaPin, _sclPin);
@@ -167,8 +175,12 @@ void PmbusDriver::recoverI2cBusLocked() {
     if (!_wire) return;
     Serial.println("[PmbusDriver] Attempting I2C stuck-bus recovery (9x SCL + STOP)");
     _wire->end();
+    vTaskDelay(pdMS_TO_TICKS(5));  // Allow ESP-IDF 5 Periman cleanup before re-init
     releaseI2cBusPins(_sdaPin, _sclPin);
-    _wire->begin(_sdaPin, _sclPin, PMBUS_I2C_FREQ_HZ);
+    if (!_wire->begin(_sdaPin, _sclPin, PMBUS_I2C_FREQ_HZ)) {
+        Serial.println("[PmbusDriver] ERROR: Wire re-begin failed during I2C recovery");
+        return;
+    }
     _wire->setTimeOut(50);
 }
 
@@ -186,10 +198,16 @@ void PmbusDriver::powerOn() {
         Serial.printf("[PmbusDriver] Blocked powerOn: safety latched (%s)\n", _telem.safetyTripReason);
         return;
     }
+    // Safe no-op if already energized (prevents re-arming inrush blanking on redundant ON commands)
+    if (_telem.powerOn && digitalRead(_psonPin) == HIGH) {
+        _commandedOn = true;
+        return;
+    }
     // Verified Dell PSU turn-on sequence: assert PS_KILL_L first, wait 20ms, then PS_ON_L.
     digitalWrite(_pskillPin, HIGH);
     vTaskDelay(pdMS_TO_TICKS(20));
     digitalWrite(_psonPin, HIGH);
+    _commandedOn        = true;
     _powerTransitionMs  = millis();
     _hasPowerTransition = true;
     _inrushBlankPending = true;
@@ -202,17 +220,35 @@ void PmbusDriver::powerOff() {
     digitalWrite(_psonPin, LOW);
     vTaskDelay(pdMS_TO_TICKS(20));
     digitalWrite(_pskillPin, LOW);
+    _commandedOn        = false;
     _powerTransitionMs  = millis();
     _hasPowerTransition = true;
     Serial.println("[PmbusDriver] PSU Power OFF commanded");
 }
 
-bool PmbusDriver::clearFaults() {
+void PmbusDriver::reassertPowerOff() {
     LockGuard lock(_mutex);
+    digitalWrite(_psonPin, LOW);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    digitalWrite(_pskillPin, LOW);
+    _commandedOn = false;
+}
+
+bool PmbusDriver::isCommandedOn() const {
+    LockGuard lock(_mutex);
+    return _commandedOn;
+}
+
+bool PmbusDriver::sendClearFaultsLocked() {
     if (!_wire) return false;
     _wire->beginTransmission(_addr);
     _wire->write(CMD_CLEAR_FAULTS);
-    const bool ok = (_wire->endTransmission(true) == 0);
+    return (_wire->endTransmission(true) == 0);
+}
+
+bool PmbusDriver::clearFaults() {
+    LockGuard lock(_mutex);
+    const bool ok = sendClearFaultsLocked();
     if (ok) {
         _telem.faultWord = 0;
         _telem.activeFaults = 0;
@@ -235,14 +271,24 @@ bool PmbusDriver::writeFanSpeedLocked(uint8_t pct) {
 
     if (!checkOnlineLocked()) return false;
 
-    // Disable write protect on-demand before commanding fan
-    writeByteLocked(CMD_WRITE_PROTECT, 0x00);
+    // Write CMD_WRITE_PROTECT (0x10) at most once per PSU online session to avoid
+    // repeatedly latching STATUS_CML on every 4s keep-alive tick on PSUs that reject 0x10.
+    if (!_writeProtectDone && _writeProtectSupported) {
+        if (!writeByteLocked(CMD_WRITE_PROTECT, 0x00)) {
+            _writeProtectSupported = false;
+        }
+        _writeProtectDone = true;
+    }
 
     if (!_fanConfigRead) {
         uint8_t fanCfg = 0;
         if (readByteLocked(CMD_FAN_CONFIG_1_2, fanCfg)) {
             // Bit 6: 0 = Duty Cycle (%), 1 = RPM
-            _fanRpmMode = (fanCfg & 0x40u) != 0;
+            _fanRpmMode        = (fanCfg & 0x40u) != 0;
+            _fanConfigRead     = true;
+            _fanConfigAttempts = 0;
+        } else if (++_fanConfigAttempts >= 3) {
+            _fanRpmMode    = false;
             _fanConfigRead = true;
         }
     }
@@ -358,7 +404,10 @@ void PmbusDriver::applyFanControl(uint32_t nowMs) {
     } else if (_fanCfg.mode == FanMode::MANUAL) {
         targetPct = std::min<uint8_t>(100, _fanCfg.manualPct);
     } else {
-        const float maxTemp = std::max({_telem.temp[0], _telem.temp[1], _telem.temp[2]});
+        float maxTemp = 0.0f;
+        if (!getMaxValidTempLocked(maxTemp)) {
+            return;
+        }
         targetPct = computeCurveFanPct(maxTemp, _fanCfg, _curveActive);
     }
 
@@ -393,6 +442,20 @@ bool PmbusDriver::isSafetyLatched() const {
     return _safetyLatched;
 }
 
+void PmbusDriver::restoreSafetyLatch(bool latched, const char* reason) {
+    LockGuard lock(_mutex);
+    _safetyLatched       = latched;
+    _telem.safetyLatched = latched;
+    if (latched) {
+        copyStr(_telem.safetyTripReason,
+                sizeof(_telem.safetyTripReason),
+                (reason && reason[0] != '\0') ? reason : "Safety Tripped");
+    } else {
+        _telem.safetyTripReason[0] = '\0';
+    }
+    formatFaultTextLocked();
+}
+
 bool PmbusDriver::unlatchSafety() {
     LockGuard lock(_mutex);
     const bool wasLatched = _safetyLatched;
@@ -424,6 +487,21 @@ void PmbusDriver::triggerSafetyLatch(const char* reason) {
                   _telem.safetyTripReason);
 }
 
+bool PmbusDriver::getMaxValidTempLocked(float& outMaxTemp) const {
+    bool  any  = false;
+    float best = -1000.0f;
+    for (int i = 0; i < 3; ++i) {
+        if (_tempValid[i] && std::isfinite(_telem.temp[i])) {
+            best = any ? std::max(best, _telem.temp[i]) : _telem.temp[i];
+            any  = true;
+        }
+    }
+    if (any) {
+        outMaxTemp = best;
+    }
+    return any;
+}
+
 bool PmbusDriver::isInrushBlankActiveLocked(uint32_t nowMs) const {
     if (!_inrushBlankPending) return false;
     const uint32_t blankMs = static_cast<uint32_t>(_safetyCfg.blankingSec) * 1000UL;
@@ -437,69 +515,68 @@ bool PmbusDriver::isInrushBlankActiveLocked(uint32_t nowMs) const {
     return false;
 }
 
-bool PmbusDriver::evaluateSafetyValuesLocked(float vout,
-                                             float iout,
-                                             float wout,
-                                             float vin,
-                                             float maxTemp,
-                                             float fanRpm,
-                                             bool fanStallSustained,
+bool PmbusDriver::evaluateSafetyValuesLocked(const SafetySample& s,
                                              uint32_t nowMs,
                                              char* reasonBuf,
                                              size_t len,
                                              EventSource* outSource) const {
-    if (!_safetyCfg.enabled || vout < 1.0f) {
+    if (!_safetyCfg.enabled || !_commandedOn || _safetyLatched ||
+        !s.hasVout || !std::isfinite(s.vout) || s.vout < 1.0f) {
         return false;
     }
 
     const bool inInrushBlank = isInrushBlankActiveLocked(nowMs);
 
     // 1. Over-Temperature Protection (NEVER blanked during power-on inrush!)
-    if (_safetyCfg.otpC > 0.0f && std::isfinite(maxTemp) && maxTemp >= _safetyCfg.otpC) {
+    if (_safetyCfg.otpC > 0.0f && s.hasTemp && std::isfinite(s.maxTemp) && s.maxTemp >= _safetyCfg.otpC) {
         if (reasonBuf && len > 0) {
             std::snprintf(reasonBuf, len, "SoftOTP %.1fC >= %.1fC",
-                          static_cast<double>(maxTemp), static_cast<double>(_safetyCfg.otpC));
+                          static_cast<double>(s.maxTemp), static_cast<double>(_safetyCfg.otpC));
         }
         if (outSource) *outSource = EventSource::SOFT_OTP;
         return true;
     }
 
     // 2. Over-Current Protection (blanked during power-on inrush window)
-    if (!inInrushBlank && _safetyCfg.ocpA > 0.0f && std::isfinite(iout) && iout >= _safetyCfg.ocpA) {
+    if (!inInrushBlank && _safetyCfg.ocpA > 0.0f && s.hasIout &&
+        std::isfinite(s.iout) && s.iout >= _safetyCfg.ocpA) {
         if (reasonBuf && len > 0) {
             std::snprintf(reasonBuf, len, "SoftOCP %.1fA >= %.1fA",
-                          static_cast<double>(iout), static_cast<double>(_safetyCfg.ocpA));
+                          static_cast<double>(s.iout), static_cast<double>(_safetyCfg.ocpA));
         }
         if (outSource) *outSource = EventSource::SOFT_OCP;
         return true;
     }
 
     // 3. Over-Power Protection (blanked during power-on inrush window)
-    if (!inInrushBlank && _safetyCfg.oppW > 0.0f && std::isfinite(wout) && wout >= _safetyCfg.oppW) {
+    if (!inInrushBlank && _safetyCfg.oppW > 0.0f && s.hasWout &&
+        std::isfinite(s.wout) && s.wout >= _safetyCfg.oppW) {
         if (reasonBuf && len > 0) {
             std::snprintf(reasonBuf, len, "SoftOPP %.0fW >= %.0fW",
-                          static_cast<double>(wout), static_cast<double>(_safetyCfg.oppW));
+                          static_cast<double>(s.wout), static_cast<double>(_safetyCfg.oppW));
         }
         if (outSource) *outSource = EventSource::SOFT_OPP;
         return true;
     }
 
     // 4. Input AC Under-Voltage Protection
-    if (_safetyCfg.uvpVinV > 0.0f && std::isfinite(vin) && vin <= _safetyCfg.uvpVinV) {
+    if (_safetyCfg.uvpVinV > 0.0f && s.hasVin &&
+        std::isfinite(s.vin) && s.vin <= _safetyCfg.uvpVinV) {
         if (reasonBuf && len > 0) {
             std::snprintf(reasonBuf, len, "SoftUVP %.1fV <= %.1fV",
-                          static_cast<double>(vin), static_cast<double>(_safetyCfg.uvpVinV));
+                          static_cast<double>(s.vin), static_cast<double>(_safetyCfg.uvpVinV));
         }
         if (outSource) *outSource = EventSource::SOFT_UVP;
         return true;
     }
 
     // 5. Fan Stall Cutoff (requires >= 5s sustained stall while wout >= 50W)
-    if (_safetyCfg.fanStallCutoff && fanStallSustained &&
-        wout >= FAN_STALL_MIN_WOUT && fanRpm < FAN_STALL_MIN_RPM) {
+    if (_safetyCfg.fanStallCutoff && s.fanStallSustained &&
+        s.hasWout && std::isfinite(s.wout) && s.wout >= FAN_STALL_MIN_WOUT &&
+        s.hasFanRpm && std::isfinite(s.fanRpm) && s.fanRpm < FAN_STALL_MIN_RPM) {
         if (reasonBuf && len > 0) {
             std::snprintf(reasonBuf, len, "FanStall %.0fRPM @ %.0fW",
-                          static_cast<double>(fanRpm), static_cast<double>(wout));
+                          static_cast<double>(s.fanRpm), static_cast<double>(s.wout));
         }
         if (outSource) *outSource = EventSource::FAN_STALL;
         return true;
@@ -510,82 +587,107 @@ bool PmbusDriver::evaluateSafetyValuesLocked(float vout,
 
 bool PmbusDriver::hasSafetyViolationCached(char* reasonBuf, size_t len, EventSource* outSource) const {
     LockGuard lock(_mutex);
-    if (!_telem.online || !_telem.powerOn || !_safetyCfg.enabled) {
+    if (!_telem.online || !_telem.powerOn || !_safetyCfg.enabled ||
+        !_commandedOn || _safetyLatched || !_validVout) {
         return false;
     }
-    const float maxTemp = std::max({_telem.temp[0], _telem.temp[1], _telem.temp[2]});
-    return evaluateSafetyValuesLocked(_telem.vout,
-                                      _telem.iout,
-                                      _telem.wout,
-                                      _telem.vin,
-                                      maxTemp,
-                                      _telem.fanRpm,
-                                      _telem.alertFanStall,
-                                      millis(),
-                                      reasonBuf,
-                                      len,
-                                      outSource);
+    SafetySample s{};
+    s.vout              = _telem.vout;
+    s.hasVout           = _validVout;
+    s.iout              = _telem.iout;
+    s.hasIout           = _validIout;
+    s.wout              = _telem.wout;
+    s.hasWout           = _validWout;
+    s.vin               = _telem.vin;
+    s.hasVin            = _validVin;
+    s.hasTemp           = getMaxValidTempLocked(s.maxTemp);
+    s.fanRpm            = _telem.fanRpm;
+    s.hasFanRpm         = _validFanRpm;
+    s.fanStallSustained = _telem.alertFanStall;
+
+    return evaluateSafetyValuesLocked(s, millis(), reasonBuf, len, outSource);
 }
 
 bool PmbusDriver::checkSafetyThresholdFast(char* reasonBuf, size_t len, EventSource* outSource) {
     LockGuard lock(_mutex);
-    if (!_wire || !_telem.online || !_telem.powerOn || !_safetyCfg.enabled) {
+    if (!_wire || !_telem.online || !_telem.powerOn || !_safetyCfg.enabled ||
+        !_commandedOn || _safetyLatched) {
         return false;
     }
 
     const uint32_t nowMs = millis();
 
-    // Verify PSU main rail is still energized via live READ_VOUT
+    // Require live READ_VOUT to succeed (reject I2C failure or stuck-high 0xFFFF)
     uint16_t rawVout = 0;
-    float vout = _telem.vout;
-    if (readWordLocked(CMD_READ_VOUT, rawVout)) {
-        vout = std::max(0.0f, linear16ToFloat(rawVout, _voutExp));
-        _telem.vout = vout;
+    if (!readWordLocked(CMD_READ_VOUT, rawVout) || rawVout == 0xFFFFu) {
+        return false;
     }
+    const float vout = linear16ToFloat(rawVout, _voutExp);
+    if (!std::isfinite(vout) || vout < 0.0f) {
+        return false;
+    }
+    _telem.vout = vout;
     if (vout < 1.0f) {
         return false;
     }
 
+    // Build sample strictly from fresh live I2C reads in THIS fast check —
+    // NEVER initialize from or fall back to cached _telem.* values!
+    SafetySample sample{};
+    sample.vout              = vout;
+    sample.hasVout           = true;
+    sample.fanStallSustained = _telem.alertFanStall;
+
     const bool inInrushBlank = isInrushBlankActiveLocked(nowMs);
-    float iout    = _telem.iout;
-    float wout    = _telem.wout;
-    float vin     = _telem.vin;
-    float fanRpm  = _telem.fanRpm;
-    float t0      = _telem.temp[0];
-    float t1      = _telem.temp[1];
-    float t2      = _telem.temp[2];
-    float val     = 0.0f;
+    float val = 0.0f;
 
     if (_safetyCfg.otpC > 0.0f) {
-        if (readLinear11Locked(CMD_READ_TEMP_1, val)) t0 = val;
-        if (readLinear11Locked(CMD_READ_TEMP_2, val)) t1 = val;
-        if (_temp3Supported && readLinear11Locked(CMD_READ_TEMP_3, val)) t2 = val;
+        float maxT = -1000.0f;
+        bool  anyT = false;
+        if (readTempLocked(CMD_READ_TEMP_1, val)) {
+            maxT = anyT ? std::max(maxT, val) : val;
+            anyT = true;
+        }
+        if (readTempLocked(CMD_READ_TEMP_2, val)) {
+            maxT = anyT ? std::max(maxT, val) : val;
+            anyT = true;
+        }
+        if (_temp3Supported && readTempLocked(CMD_READ_TEMP_3, val)) {
+            maxT = anyT ? std::max(maxT, val) : val;
+            anyT = true;
+        }
+        if (anyT) {
+            sample.maxTemp = maxT;
+            sample.hasTemp = true;
+        }
     }
     if (!inInrushBlank && _safetyCfg.ocpA > 0.0f) {
-        if (readLinear11Locked(CMD_READ_IOUT, val)) iout = std::max(0.0f, val);
+        if (readUnsignedLinear11Locked(CMD_READ_IOUT, val)) {
+            sample.iout    = val;
+            sample.hasIout = true;
+        }
     }
-    if ((!inInrushBlank && _safetyCfg.oppW > 0.0f) || (_safetyCfg.fanStallCutoff && _telem.alertFanStall)) {
-        if (readLinear11Locked(CMD_READ_POUT, val)) wout = std::max(0.0f, val);
+    if ((!inInrushBlank && _safetyCfg.oppW > 0.0f) ||
+        (_safetyCfg.fanStallCutoff && _telem.alertFanStall)) {
+        if (readUnsignedLinear11Locked(CMD_READ_POUT, val)) {
+            sample.wout    = val;
+            sample.hasWout = true;
+        }
     }
     if (_safetyCfg.uvpVinV > 0.0f) {
-        if (readLinear11Locked(CMD_READ_VIN, val)) vin = std::max(0.0f, val);
+        if (readUnsignedLinear11Locked(CMD_READ_VIN, val)) {
+            sample.vin    = val;
+            sample.hasVin = true;
+        }
     }
     if (_safetyCfg.fanStallCutoff && _telem.alertFanStall) {
-        if (readLinear11Locked(CMD_READ_FAN_SPEED_1, val)) fanRpm = std::max(0.0f, val);
+        if (readUnsignedLinear11Locked(CMD_READ_FAN_SPEED_1, val)) {
+            sample.fanRpm    = val;
+            sample.hasFanRpm = true;
+        }
     }
 
-    const float maxTemp = std::max({t0, t1, t2});
-    return evaluateSafetyValuesLocked(vout,
-                                      iout,
-                                      wout,
-                                      vin,
-                                      maxTemp,
-                                      fanRpm,
-                                      _telem.alertFanStall,
-                                      nowMs,
-                                      reasonBuf,
-                                      len,
-                                      outSource);
+    return evaluateSafetyValuesLocked(sample, nowMs, reasonBuf, len, outSource);
 }
 
 void PmbusDriver::setEnergy(double kwhIn, double kwhOut) {
@@ -607,51 +709,83 @@ PsuTelemetry PmbusDriver::getTelemetry() const {
 
 bool PmbusDriver::poll() {
     LockGuard lock(_mutex);
-    const uint32_t nowMs = millis();
+    const uint32_t nowMs  = millis();
+    const uint64_t nowSec = static_cast<uint64_t>(esp_timer_get_time() / 1000000LL);
 
     if (!_wire || !checkOnlineLocked()) {
-        if (_offlineStreak < 255) {
+        if (_offlineStreak < 0xFFFFFFFFu) {
             ++_offlineStreak;
         }
         if (_wire && (_offlineStreak == OFFLINE_RECOVERY_POLLS ||
-                      (_offlineStreak > OFFLINE_RECOVERY_POLLS && (_offlineStreak % 10) == 0))) {
+                      (_offlineStreak > OFFLINE_RECOVERY_POLLS && (_offlineStreak % 10u) == 0u))) {
             recoverI2cBusLocked();
         }
-        _telem.online = false;
-        _telem.powerOn = false;
-        _telem.vin = 0.0f;
-        _telem.iin = 0.0f;
-        _telem.win = 0.0f;
-        _telem.vout = 0.0f;
-        _telem.iout = 0.0f;
-        _telem.wout = 0.0f;
-        _telem.eff = 0.0f;
-        _telem.temp[0] = 0.0f;
-        _telem.temp[1] = 0.0f;
-        _telem.temp[2] = 0.0f;
-        _telem.fanRpm = 0.0f;
-        _telem.runSec = 0;
-        _telem.alertFanStall = false;
-        _telem.alertOverTemp = false;
-        _fanStallStreak = 0;
-        _prevPowerOn = false;
+
+        // Invalidate live-sample flags immediately so safety logic never evaluates stale readings
+        _validVout     = false;
+        _validIout     = false;
+        _validWout     = false;
+        _validVin      = false;
+        _validFanRpm   = false;
+        _tempValid[0]  = false;
+        _tempValid[1]  = false;
+        _tempValid[2]  = false;
         _lastIntegrateMs = nowMs;
-        if (_offlineStreak >= OFFLINE_RECOVERY_POLLS) {
-            _fanConfigRead         = false;
-            _voutModeRead          = false;
-            _voutExp               = -9;
-            _temp3Probed           = false;
-            _temp3Supported        = true;
-            _fanCmdProbed          = false;
-            _fanCmdSupported       = true;
-            _ratedProbed           = false;
-            _detectedRatedPowerW   = 0;
-            _detectedRatedCurrentA = 0.0f;
-            _lastWrittenFanPct     = 255;
-            _curveActive           = false;
-            _telem.mfrValid        = false;
-            updateEffectiveRatedPowerLocked();
+
+        // Debounce offline state for OFFLINE_RECOVERY_POLLS (3 consecutive failed polls) so a
+        // single 1s I2C NACK never wipes session Wh/peaks or re-arms inrush blanking.
+        if (_offlineStreak < OFFLINE_RECOVERY_POLLS) {
+            if (!_telem.online) {
+                copyStr(_telem.faultText, sizeof(_telem.faultText), "PSU OFFLINE");
+            }
+            return false;
         }
+
+        _telem.online          = false;
+        _telem.powerOn         = false;
+        _telem.vin             = 0.0f;
+        _telem.iin             = 0.0f;
+        _telem.win             = 0.0f;
+        _telem.vout            = 0.0f;
+        _telem.iout            = 0.0f;
+        _telem.wout            = 0.0f;
+        _telem.eff             = 0.0f;
+        _telem.temp[0]         = 0.0f;
+        _telem.temp[1]         = 0.0f;
+        _telem.temp[2]         = 0.0f;
+        _telem.fanRpm          = 0.0f;
+        _telem.runSec          = 0;
+        _telem.sessionWh       = 0.0f;
+        _telem.sessionAh       = 0.0f;
+        _telem.peakW           = 0.0f;
+        _telem.peakA           = 0.0f;
+        _telem.maxTempC        = 0.0f;
+        _telem.alertFanStall   = false;
+        _telem.alertOverTemp   = false;
+        _fanStallStreak        = 0;
+        _prevPowerOn           = false;
+        _inrushBlankPending    = false;
+        _fanConfigRead         = false;
+        _fanConfigAttempts     = 0;
+        _voutModeRead          = false;
+        _voutModeAttempts      = 0;
+        _voutExp               = -9;
+        _temp3Probed           = false;
+        _temp3Supported        = true;
+        _fanCmdProbed          = false;
+        _fanCmdSupported       = true;
+        _ratedProbed           = false;
+        _mfrProbed             = false;
+        _mfrAttempts           = 0;
+        _writeProtectDone      = false;
+        _writeProtectSupported = true;
+        _probeCmlCleared       = false;
+        _detectedRatedPowerW   = 0;
+        _detectedRatedCurrentA = 0.0f;
+        _lastWrittenFanPct     = 255;
+        _curveActive           = false;
+        _telem.mfrValid        = false;
+        updateEffectiveRatedPowerLocked();
         copyStr(_telem.faultText, sizeof(_telem.faultText), "PSU OFFLINE");
         return false;
     }
@@ -659,8 +793,8 @@ bool PmbusDriver::poll() {
     _offlineStreak = 0;
     _telem.online = true;
 
-    // One-time MFR, rated power, VOUT_MODE, & FAN_CONFIG_1_2 read when PSU first comes online
-    if (!_telem.mfrValid) {
+    // One-time MFR, rated power, VOUT_MODE, & FAN_CONFIG_1_2 probes when PSU comes online
+    if (!_mfrProbed) {
         readMfrInfoLocked();
     }
     if (!_ratedProbed) {
@@ -668,57 +802,108 @@ bool PmbusDriver::poll() {
     }
     if (!_voutModeRead) {
         uint8_t mode = 0;
-        if (readByteLocked(CMD_VOUT_MODE, mode) && ((mode >> 5) == 0)) {
-            // LINEAR16: 5-bit signed two's complement exponent in bits [4:0]
-            _voutExp = (mode & 0x10u) ? static_cast<int8_t>(mode | 0xE0u)
-                                      : static_cast<int8_t>(mode & 0x1Fu);
+        if (readByteLocked(CMD_VOUT_MODE, mode)) {
+            if ((mode >> 5) == 0) {
+                // LINEAR16: 5-bit signed two's complement exponent in bits [4:0]
+                const int8_t exp = (mode & 0x10u) ? static_cast<int8_t>(mode | 0xE0u)
+                                                  : static_cast<int8_t>(mode & 0x1Fu);
+                if (exp >= -16 && exp <= -5) {
+                    _voutExp = exp;
+                } else {
+                    _voutExp = -9;  // Reject implausible non-negative/near-zero exponent (0x00/0x1F)
+                }
+            } else {
+                _voutExp = -9;  // Non-LINEAR16 mode -> fallback
+            }
+            _voutModeRead     = true;
+            _voutModeAttempts = 0;
         } else {
-            _voutExp = -9;  // Standard Dell PSU LINEAR16 fallback exponent
+            // Retry up to 3 polls on transient I2C read failure before locking fallback -9
+            ++_voutModeAttempts;
+            if (_voutModeAttempts >= 3) {
+                _voutExp      = -9;
+                _voutModeRead = true;
+            }
         }
-        _voutModeRead = true;
     }
     if (!_fanConfigRead) {
         uint8_t fanCfg = 0;
         if (readByteLocked(CMD_FAN_CONFIG_1_2, fanCfg)) {
-            _fanRpmMode = (fanCfg & 0x40u) != 0;
+            _fanRpmMode        = (fanCfg & 0x40u) != 0;
+            _fanConfigRead     = true;
+            _fanConfigAttempts = 0;
+        } else if (++_fanConfigAttempts >= 3) {
+            _fanRpmMode    = false;
             _fanConfigRead = true;
         }
     }
 
+    // Track per-channel live read success for THIS poll cycle
+    _validVout    = false;
+    _validIout    = false;
+    _validWout    = false;
+    _validVin     = false;
+    _validFanRpm  = false;
+    _tempValid[0] = false;
+    _tempValid[1] = false;
+    _tempValid[2] = false;
+
     float val = 0.0f;
     uint16_t rawWord = 0;
 
-    if (readLinear11Locked(CMD_READ_VIN, val))  _telem.vin  = std::max(0.0f, val);
-    if (readLinear11Locked(CMD_READ_IIN, val))  _telem.iin  = std::max(0.0f, val);
-    if (readLinear11Locked(CMD_READ_PIN, val))  _telem.win  = std::max(0.0f, val);
-
-    // PMBus ULINEAR16 READ_VOUT decoded using VOUT_MODE exponent (default -9)
-    if (readWordLocked(CMD_READ_VOUT, rawWord)) {
-        _telem.vout = std::max(0.0f, linear16ToFloat(rawWord, _voutExp));
+    if (readUnsignedLinear11Locked(CMD_READ_VIN, val)) {
+        _telem.vin = val;
+        _validVin  = true;
     }
+    if (readUnsignedLinear11Locked(CMD_READ_IIN, val)) _telem.iin = val;
+    if (readUnsignedLinear11Locked(CMD_READ_PIN, val)) _telem.win = val;
 
-    if (readLinear11Locked(CMD_READ_IOUT, val)) _telem.iout = std::max(0.0f, val);
-    if (readLinear11Locked(CMD_READ_POUT, val)) _telem.wout = std::max(0.0f, val);
-
-    if (readLinear11Locked(CMD_READ_TEMP_1, val)) _telem.temp[0] = val;
-    if (readLinear11Locked(CMD_READ_TEMP_2, val)) _telem.temp[1] = val;
-    if (_temp3Supported) {
-        if (readLinear11Locked(CMD_READ_TEMP_3, val)) {
-            _telem.temp[2] = val;
-            _temp3Probed = true;
-        } else if (!_temp3Probed) {
-            _temp3Probed = true;
-            _temp3Supported = false;
-            _telem.temp[2] = 0.0f;
+    // PMBus ULINEAR16 READ_VOUT decoded using VOUT_MODE exponent (reject stuck-high 0xFFFF)
+    if (readWordLocked(CMD_READ_VOUT, rawWord) && rawWord != 0xFFFFu) {
+        const float v = linear16ToFloat(rawWord, _voutExp);
+        if (std::isfinite(v) && v >= 0.0f) {
+            _telem.vout = v;
+            _validVout  = true;
         }
     }
 
-    if (readLinear11Locked(CMD_READ_FAN_SPEED_1, val)) {
-        _telem.fanRpm = std::max(0.0f, val);
+    if (readUnsignedLinear11Locked(CMD_READ_IOUT, val)) {
+        _telem.iout = val;
+        _validIout  = true;
+    }
+    if (readUnsignedLinear11Locked(CMD_READ_POUT, val)) {
+        _telem.wout = val;
+        _validWout  = true;
+    }
+
+    if (readTempLocked(CMD_READ_TEMP_1, val)) {
+        _telem.temp[0] = val;
+        _tempValid[0]  = true;
+    }
+    if (readTempLocked(CMD_READ_TEMP_2, val)) {
+        _telem.temp[1] = val;
+        _tempValid[1]  = true;
+    }
+    if (_temp3Supported) {
+        if (readTempLocked(CMD_READ_TEMP_3, val)) {
+            _telem.temp[2] = val;
+            _tempValid[2]  = true;
+            _temp3Probed   = true;
+        } else if (!_temp3Probed) {
+            // Mark TEMP_3 unsupported on I2C NACK or out-of-range sentinel (e.g. 0x03FF = 1023C)
+            _temp3Probed    = true;
+            _temp3Supported = false;
+            _telem.temp[2]  = 0.0f;
+        }
+    }
+
+    if (readUnsignedLinear11Locked(CMD_READ_FAN_SPEED_1, val)) {
+        _telem.fanRpm = val;
+        _validFanRpm  = true;
     }
 
     if (_fanCmdSupported) {
-        if (readLinear11Locked(CMD_FAN_COMMAND_1, val)) {
+        if (readUnsignedLinear11Locked(CMD_FAN_COMMAND_1, val)) {
             float pct = _fanRpmMode ? (val / 100.0f) : val;
             if (pct < 0.0f) pct = 0.0f;
             if (pct > 100.0f) pct = 100.0f;
@@ -730,7 +915,8 @@ bool PmbusDriver::poll() {
         }
     }
 
-    const float maxTemp = std::max({_telem.temp[0], _telem.temp[1], _telem.temp[2]});
+    float maxTemp = 0.0f;
+    const bool hasAnyValidTemp = getMaxValidTempLocked(maxTemp);
 
     // Main 12V rail state (Vout >= 1.0V indicates main rail energized)
     _telem.powerOn = (_telem.vout >= 1.0f);
@@ -740,23 +926,25 @@ bool PmbusDriver::poll() {
         _hasPowerTransition = true;
     }
 
-    // Session runtime & v2.1 Session Stats (reset on powerOn rising edge)
+    // Session runtime (64-bit esp_timer_get_time immune to 49.7d millis wrap) & v2.1 Session Stats
     if (_telem.powerOn) {
         if (!_prevPowerOn) {
             _powerOnStartMs     = nowMs;
+            _powerOnStartSec    = nowSec;
             _inrushBlankPending = true;
             _telem.runSec       = 0;
             _telem.sessionWh    = 0.0f;
             _telem.sessionAh    = 0.0f;
             _telem.peakW        = _telem.wout;
             _telem.peakA        = _telem.iout;
-            _telem.maxTempC     = maxTemp;
+            _telem.maxTempC     = hasAnyValidTemp ? maxTemp : 0.0f;
             _lastWrittenFanPct  = 255;  // Re-apply fan mode promptly on power-on
         } else {
-            _telem.runSec = (nowMs - _powerOnStartMs) / 1000UL;
-            if (_telem.wout > _telem.peakW) _telem.peakW = _telem.wout;
-            if (_telem.iout > _telem.peakA) _telem.peakA = _telem.iout;
-            if (maxTemp > _telem.maxTempC)  _telem.maxTempC = maxTemp;
+            const uint64_t elapsedSec = (nowSec >= _powerOnStartSec) ? (nowSec - _powerOnStartSec) : 0ULL;
+            _telem.runSec = (elapsedSec > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(elapsedSec);
+            if (_validWout && _telem.wout > _telem.peakW) _telem.peakW = _telem.wout;
+            if (_validIout && _telem.iout > _telem.peakA) _telem.peakA = _telem.iout;
+            if (hasAnyValidTemp && maxTemp > _telem.maxTempC) _telem.maxTempC = maxTemp;
         }
     } else {
         _telem.runSec       = 0;
@@ -805,14 +993,20 @@ bool PmbusDriver::poll() {
     // Safety alert checks: over-temperature & fan stall
     const float effectiveOtpC =
         (_safetyCfg.enabled && _safetyCfg.otpC > 0.0f) ? _safetyCfg.otpC : OVERTEMP_ALERT_C;
-    _telem.alertOverTemp = (maxTemp >= effectiveOtpC);
+    if (hasAnyValidTemp) {
+        _telem.alertOverTemp = (maxTemp >= effectiveOtpC);
+    }
 
-    if (_telem.powerOn && _telem.wout >= FAN_STALL_MIN_WOUT && _telem.fanRpm < FAN_STALL_MIN_RPM) {
-        if (_fanStallStreak < FAN_STALL_POLL_COUNT) {
-            ++_fanStallStreak;
-        }
-    } else {
+    if (!_telem.powerOn) {
         _fanStallStreak = 0;
+    } else if (_validWout && _validFanRpm) {
+        if (_telem.wout >= FAN_STALL_MIN_WOUT && _telem.fanRpm < FAN_STALL_MIN_RPM) {
+            if (_fanStallStreak < FAN_STALL_POLL_COUNT) {
+                ++_fanStallStreak;
+            }
+        } else {
+            _fanStallStreak = 0;
+        }
     }
     _telem.alertFanStall = (_fanStallStreak >= FAN_STALL_POLL_COUNT);
 
@@ -901,13 +1095,39 @@ bool PmbusDriver::readLinear11Locked(uint8_t reg, float& out) {
     return true;
 }
 
+bool PmbusDriver::readUnsignedLinear11Locked(uint8_t reg, float& out) {
+    uint16_t raw = 0;
+    if (!readWordLocked(reg, raw) || raw == 0xFFFFu) {
+        return false;
+    }
+    const float f = linear11ToFloat(raw);
+    if (!std::isfinite(f)) {
+        return false;
+    }
+    out = std::max(0.0f, f);
+    return true;
+}
+
+bool PmbusDriver::readTempLocked(uint8_t reg, float& out) {
+    uint16_t raw = 0;
+    if (!readWordLocked(reg, raw) || raw == 0xFFFFu) {
+        return false;
+    }
+    const float f = linear11ToFloat(raw);
+    if (!std::isfinite(f) || f < TEMP_MIN_PLAUSIBLE_C || f > TEMP_MAX_PLAUSIBLE_C) {
+        return false;
+    }
+    out = f;
+    return true;
+}
+
 bool PmbusDriver::readStringLocked(uint8_t reg, char* out, size_t maxLen) {
     if (!out || maxLen == 0) return false;
     out[0] = '\0';
 
-    // SMBus block read: first byte returns string length
+    // SMBus 2.0/3.0 block read: first byte returns string length (1..32)
     uint8_t lenByte = 0;
-    if (!readByteLocked(reg, lenByte) || lenByte == 0 || lenByte > 31) {
+    if (!readByteLocked(reg, lenByte) || lenByte == 0 || lenByte > 32) {
         return false;
     }
 
@@ -953,8 +1173,12 @@ void PmbusDriver::readMfrInfoLocked() {
 
     if (anyOk) {
         _telem.mfrValid = true;
+        _mfrProbed      = true;
+        _mfrAttempts    = 0;
         Serial.printf("[PmbusDriver] PSU MFR: %s %s rev=%s sn=%s\n",
                       _telem.mfrId, _telem.mfrModel, _telem.mfrRevision, _telem.mfrSerial);
+    } else if (++_mfrAttempts >= 3) {
+        _mfrProbed = true;
     }
 }
 
@@ -994,13 +1218,13 @@ void PmbusDriver::detectRatedPowerLocked() {
     _detectedRatedCurrentA = 0.0f;
 
     float poutMax = 0.0f;
-    if (readLinear11Locked(CMD_MFR_POUT_MAX, poutMax) &&
+    if (readUnsignedLinear11Locked(CMD_MFR_POUT_MAX, poutMax) &&
         poutMax >= 100.0f && poutMax <= 5000.0f) {
         _detectedRatedPowerW = static_cast<uint16_t>(std::lround(poutMax));
     }
 
     float ioutMax = 0.0f;
-    if (readLinear11Locked(CMD_MFR_IOUT_MAX, ioutMax) &&
+    if (readUnsignedLinear11Locked(CMD_MFR_IOUT_MAX, ioutMax) &&
         ioutMax >= 5.0f && ioutMax <= 450.0f) {
         _detectedRatedCurrentA = ioutMax;
     }
@@ -1038,7 +1262,7 @@ void PmbusDriver::updateEffectiveRatedPowerLocked() {
 
 void PmbusDriver::pollStatusLocked() {
     uint16_t sw = 0;
-    if (!readWordLocked(CMD_STATUS_WORD, sw)) {
+    if (!readWordLocked(CMD_STATUS_WORD, sw) || sw == 0xFFFFu) {
         return;
     }
     _telem.faultWord = sw;
@@ -1052,6 +1276,38 @@ void PmbusDriver::pollStatusLocked() {
         mask = static_cast<uint16_t>(mask & ~SW_STANDBY_MASK);
     }
     _telem.activeFaults = static_cast<uint16_t>(sw & mask);
+
+    // One-time cleanup of probe-induced CML (unsupported command 0x80 only) after optional-register probing
+    const bool initialProbesDone =
+        _mfrProbed && _ratedProbed && _voutModeRead && _fanConfigRead && _temp3Probed && _fanCmdProbed;
+    if (!_probeCmlCleared) {
+        if (!initialProbesDone) {
+            if (_telem.activeFaults == SW_CML_BIT) {
+                uint8_t cml = 0;
+                if (readByteLocked(CMD_STATUS_CML, cml) && cml == 0x80u) {
+                    // Suppress transient probe-only CML until retries finish and we issue CLEAR_FAULTS once
+                    _telem.activeFaults = 0;
+                }
+            }
+        } else {
+            _probeCmlCleared = true;
+            if (_telem.activeFaults == SW_CML_BIT) {
+                uint8_t cml = 0;
+                if (readByteLocked(CMD_STATUS_CML, cml) && cml == 0x80u) {
+                    Serial.println("[PmbusDriver] Clearing probe-induced STATUS_CML (0x80 unsupported cmd)");
+                    if (sendClearFaultsLocked()) {
+                        if (readWordLocked(CMD_STATUS_WORD, sw) && sw != 0xFFFFu) {
+                            _telem.faultWord    = sw;
+                            _telem.activeFaults = static_cast<uint16_t>(sw & mask);
+                        } else {
+                            _telem.faultWord    = 0;
+                            _telem.activeFaults = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (_telem.activeFaults != 0) {
         uint8_t b = 0;

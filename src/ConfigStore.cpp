@@ -20,6 +20,10 @@ constexpr uint32_t    EXT_CFG_BLOB_MAGIC   = 0x4D594558u;  // "MYEX"
 constexpr uint16_t    EXT_CFG_BLOB_VER     = 1;
 constexpr uint32_t    LAST_EVT_BLOB_MAGIC  = 0x4D594556u;  // "MYEV"
 constexpr uint16_t    LAST_EVT_BLOB_VER    = 1;
+constexpr uint32_t    LATCH_BLOB_MAGIC     = 0x4D594C54u;  // "MYLT"
+constexpr uint16_t    LATCH_BLOB_VER       = 1;
+constexpr uint32_t    TASKS_BLOB_MAGIC     = 0x4D59544Bu;  // "MYTK"
+constexpr uint16_t    TASKS_BLOB_VER       = 1;
 constexpr double      ENERGY_SAVE_DELTA    = 0.01;         // kWh
 constexpr uint32_t    ENERGY_SAVE_INT_MS   = 10UL * 60UL * 1000UL;  // 10 min
 constexpr size_t      MAX_PERSISTED_PERIOD = 16;
@@ -87,6 +91,54 @@ struct LastEventBlob {
     uint16_t      blobSize;
     EventLogEntry entry;
 };
+
+struct SafetyLatchBlob {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t blobSize;
+    uint8_t  latched;
+    uint8_t  reserved[3];
+    char     reason[48];
+};
+
+struct TasksBlobHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t  periodCount;
+    uint8_t  condCount;
+};
+
+struct PackedPeriodTask {
+    uint32_t id;
+    uint8_t  type;
+    uint8_t  startHour;
+    uint8_t  startMinute;
+    uint8_t  endHour;
+    uint8_t  endMinute;
+    uint8_t  repeatType;
+    uint8_t  weekDays;
+    uint8_t  flags;  // bit 0 = enabled, bit 1 = started (ONCE PERIOD)
+};
+
+struct PackedCondTask {
+    uint32_t id;
+    float    threshold;
+    uint16_t durationMin;
+    uint8_t  source;
+    uint8_t  metric;
+    uint8_t  compare;
+    uint8_t  enabled;
+    uint8_t  reserved[2];
+};
+
+static_assert(sizeof(TasksBlobHeader) == 8, "Unexpected TasksBlobHeader size");
+static_assert(sizeof(PackedPeriodTask) == 12, "Unexpected PackedPeriodTask size");
+static_assert(sizeof(PackedCondTask) == 16, "Unexpected PackedCondTask size");
+
+constexpr size_t MAX_TASKS_BLOB_BYTES =
+    sizeof(TasksBlobHeader) +
+    MAX_PERSISTED_PERIOD * sizeof(PackedPeriodTask) +
+    MAX_PERSISTED_COND * sizeof(PackedCondTask);
 
 struct LockGuard {
     SemaphoreHandle_t m;
@@ -558,9 +610,15 @@ ConfigStore::PmbusRuntimeConfig ConfigStore::getPmbusRuntimeConfig() const {
     return rc;
 }
 
+float ConfigStore::getElectricityPrice() const {
+    LockGuard lock(_mutex);
+    return _cfg.electricityPrice;
+}
+
 bool ConfigStore::saveConfig(const AppConfig& newCfg) {
     LockGuard lock(_mutex);
-    return saveConfigLocked(newCfg);
+    AppConfig clean = newCfg;
+    return saveConfigLocked(clean);
 }
 
 bool ConfigStore::updateConfig(const std::function<void(AppConfig&)>& mutator, AppConfig* outCfg) {
@@ -576,8 +634,7 @@ bool ConfigStore::updateConfig(const std::function<void(AppConfig&)>& mutator, A
     return ok;
 }
 
-bool ConfigStore::saveConfigLocked(const AppConfig& newCfg) {
-    AppConfig clean = newCfg;
+bool ConfigStore::saveConfigLocked(AppConfig& clean) {
     const AppConfig& p = _persistedCfg;
 
     // Keep legacy fanTargetPct and v2.1 fan.manualPct / fan.mode consistent
@@ -775,6 +832,92 @@ bool ConfigStore::saveConfigLocked(const AppConfig& newCfg) {
     return true;
 }
 
+bool ConfigStore::writeTasksBlobLocked(const std::vector<PeriodTask>& periodTasks,
+                                       const std::vector<CondTask>& condTasks) const {
+    const uint8_t pCount = static_cast<uint8_t>(std::min(periodTasks.size(), MAX_PERSISTED_PERIOD));
+    const uint8_t cCount = static_cast<uint8_t>(std::min(condTasks.size(), MAX_PERSISTED_COND));
+
+    uint8_t buf[MAX_TASKS_BLOB_BYTES];
+    size_t  offset = 0;
+
+    TasksBlobHeader hdr{};
+    hdr.magic       = TASKS_BLOB_MAGIC;
+    hdr.version     = TASKS_BLOB_VER;
+    hdr.periodCount = pCount;
+    hdr.condCount   = cCount;
+    std::memcpy(buf + offset, &hdr, sizeof(hdr));
+    offset += sizeof(hdr);
+
+    for (uint8_t i = 0; i < pCount; ++i) {
+        const PeriodTask& t = periodTasks[i];
+        PackedPeriodTask p{};
+        p.id          = t.id;
+        p.type        = static_cast<uint8_t>(t.type);
+        p.startHour   = t.startHour;
+        p.startMinute = t.startMinute;
+        p.endHour     = t.endHour;
+        p.endMinute   = t.endMinute;
+        p.repeatType  = static_cast<uint8_t>(t.repeatType);
+        p.weekDays    = static_cast<uint8_t>(t.weekDays & 0x7Fu);
+        const bool persistStarted =
+            t.started && t.enabled &&
+            t.type == TimeTaskType::PERIOD &&
+            t.repeatType == RepeatType::ONCE;
+        p.flags = static_cast<uint8_t>((t.enabled ? 0x01u : 0x00u) |
+                                       (persistStarted ? 0x02u : 0x00u));
+        std::memcpy(buf + offset, &p, sizeof(p));
+        offset += sizeof(p);
+    }
+
+    for (uint8_t i = 0; i < cCount; ++i) {
+        const CondTask& t = condTasks[i];
+        PackedCondTask c{};
+        c.id          = t.id;
+        c.threshold   = t.threshold;
+        c.durationMin = t.durationMin;
+        c.source      = static_cast<uint8_t>(t.source);
+        c.metric      = static_cast<uint8_t>(t.metric);
+        c.compare     = static_cast<uint8_t>(t.compare);
+        c.enabled     = t.enabled ? 1u : 0u;
+        std::memcpy(buf + offset, &c, sizeof(c));
+        offset += sizeof(c);
+    }
+
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, false)) {
+        return false;
+    }
+
+    bool needWrite = true;
+    const size_t existingLen = prefs.getBytesLength("tasks_bin_v2");
+    if (existingLen == offset) {
+        uint8_t existing[MAX_TASKS_BLOB_BYTES];
+        if (prefs.getBytes("tasks_bin_v2", existing, offset) == offset &&
+            std::memcmp(existing, buf, offset) == 0) {
+            needWrite = false;
+        }
+    }
+
+    bool ok = true;
+    if (needWrite) {
+        const size_t written = prefs.putBytes("tasks_bin_v2", buf, offset);
+        if (written != offset) {
+            Serial.printf("[ConfigStore] Failed to persist tasks_bin_v2 (%u/%u bytes)\n",
+                          static_cast<unsigned>(written),
+                          static_cast<unsigned>(offset));
+            ok = false;
+        }
+    }
+
+    // Reclaim legacy single-page JSON key once binary blob is safely committed
+    if (ok && prefs.isKey("tasks_v2")) {
+        prefs.remove("tasks_v2");
+    }
+
+    prefs.end();
+    return ok;
+}
+
 bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
                             std::vector<CondTask>& condOut) const {
     LockGuard lock(_mutex);
@@ -786,6 +929,94 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
         return true;
     }
 
+    // 1. Prefer compact binary blob ("tasks_bin_v2") — supports NVS v2 multi-page chunking
+    const size_t binLen = prefs.getBytesLength("tasks_bin_v2");
+    if (binLen >= sizeof(TasksBlobHeader) && binLen <= MAX_TASKS_BLOB_BYTES) {
+        uint8_t buf[MAX_TASKS_BLOB_BYTES];
+        const size_t got = prefs.getBytes("tasks_bin_v2", buf, binLen);
+        prefs.end();
+
+        if (got == binLen) {
+            TasksBlobHeader hdr{};
+            std::memcpy(&hdr, buf, sizeof(hdr));
+            const size_t expectedLen =
+                sizeof(TasksBlobHeader) +
+                static_cast<size_t>(hdr.periodCount) * sizeof(PackedPeriodTask) +
+                static_cast<size_t>(hdr.condCount) * sizeof(PackedCondTask);
+
+            if (hdr.magic == TASKS_BLOB_MAGIC &&
+                hdr.version == TASKS_BLOB_VER &&
+                hdr.periodCount <= MAX_PERSISTED_PERIOD &&
+                hdr.condCount <= MAX_PERSISTED_COND &&
+                binLen == expectedLen) {
+                size_t offset = sizeof(TasksBlobHeader);
+                for (uint8_t i = 0; i < hdr.periodCount; ++i) {
+                    PackedPeriodTask p{};
+                    std::memcpy(&p, buf + offset, sizeof(p));
+                    offset += sizeof(p);
+
+                    if (p.type > static_cast<uint8_t>(TimeTaskType::TIMER_OFF) ||
+                        p.repeatType > static_cast<uint8_t>(RepeatType::WEEKLY) ||
+                        p.startHour >= 24 || p.startMinute >= 60 ||
+                        p.endHour >= 24 || p.endMinute >= 60) {
+                        continue;
+                    }
+                    PeriodTask t;
+                    t.id          = p.id;
+                    t.type        = static_cast<TimeTaskType>(p.type);
+                    t.startHour   = p.startHour;
+                    t.startMinute = p.startMinute;
+                    t.endHour     = p.endHour;
+                    t.endMinute   = p.endMinute;
+                    t.repeatType  = static_cast<RepeatType>(p.repeatType);
+                    t.weekDays    = static_cast<uint8_t>(p.weekDays & 0x7Fu);
+                    t.enabled     = (p.flags & 0x01u) != 0;
+                    if (t.repeatType == RepeatType::WEEKLY && (t.weekDays & 0x7Fu) == 0) {
+                        t.enabled = false;
+                    }
+                    if (t.type == TimeTaskType::PERIOD &&
+                        t.startHour == t.endHour && t.startMinute == t.endMinute) {
+                        t.enabled = false;
+                    }
+                    t.started = ((p.flags & 0x02u) != 0) &&
+                                t.enabled &&
+                                t.type == TimeTaskType::PERIOD &&
+                                t.repeatType == RepeatType::ONCE;
+                    periodOut.push_back(t);
+                }
+
+                for (uint8_t i = 0; i < hdr.condCount; ++i) {
+                    PackedCondTask c{};
+                    std::memcpy(&c, buf + offset, sizeof(c));
+                    offset += sizeof(c);
+
+                    if (c.source > static_cast<uint8_t>(CondSource::SRC_OUTPUT) ||
+                        c.metric > static_cast<uint8_t>(CondMetric::POWER) ||
+                        c.compare > static_cast<uint8_t>(CompareOp::LESS_THAN) ||
+                        !std::isfinite(c.threshold) || c.durationMin == 0) {
+                        continue;
+                    }
+                    CondTask t;
+                    t.id            = c.id;
+                    t.source        = static_cast<CondSource>(c.source);
+                    t.metric        = static_cast<CondMetric>(c.metric);
+                    t.compare       = static_cast<CompareOp>(c.compare);
+                    t.threshold     = c.threshold;
+                    t.durationMin   = c.durationMin;
+                    t.enabled       = (c.enabled != 0);
+                    t.activeSinceMs = 0;
+                    condOut.push_back(t);
+                }
+                return true;
+            }
+        }
+        Serial.println("[ConfigStore] Invalid tasks_bin_v2 blob; checking legacy JSON fallback");
+        if (!prefs.begin(NVS_NAMESPACE, true)) {
+            return false;
+        }
+    }
+
+    // 2. Backwards-compatible fallback read of legacy JSON "tasks_v2"
     String raw = prefs.getString("tasks_v2", "");
     prefs.end();
 
@@ -796,7 +1027,7 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, raw);
     if (err || doc["v"].as<int>() != 1) {
-        Serial.printf("[ConfigStore] Invalid tasks_v2 blob: %s\n", err.c_str());
+        Serial.printf("[ConfigStore] Invalid legacy tasks_v2 JSON: %s\n", err.c_str());
         return false;
     }
 
@@ -811,12 +1042,16 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
         t.endHour     = obj["eh"] | 0;
         t.endMinute   = obj["em"] | 0;
         t.repeatType  = static_cast<RepeatType>(obj["r"] | 1);
-        t.weekDays    = obj["w"] | WDAY_ALL;
+        t.weekDays    = static_cast<uint8_t>((obj["w"] | WDAY_ALL) & 0x7Fu);
         t.enabled     = obj["e"] | true;
         t.started     = false;
         if (t.startHour < 24 && t.startMinute < 60 && t.endHour < 24 && t.endMinute < 60) {
-            if (t.repeatType == RepeatType::WEEKLY && (t.weekDays & 0x7F) == 0) {
-                t.enabled = false;  // Guard against invalid empty weekday mask
+            if (t.repeatType == RepeatType::WEEKLY && (t.weekDays & 0x7Fu) == 0) {
+                t.enabled = false;
+            }
+            if (t.type == TimeTaskType::PERIOD &&
+                t.startHour == t.endHour && t.startMinute == t.endMinute) {
+                t.enabled = false;
             }
             periodOut.push_back(t);
         }
@@ -839,62 +1074,18 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
         }
     }
 
+    // Migrate legacy JSON tasks_v2 -> compact binary tasks_bin_v2 and reclaim JSON key
+    if (writeTasksBlobLocked(periodOut, condOut)) {
+        Serial.println("[ConfigStore] Migrated legacy tasks_v2 JSON -> compact binary tasks_bin_v2");
+    }
+
     return true;
 }
 
 bool ConfigStore::saveTasks(const std::vector<PeriodTask>& periodTasks,
                             const std::vector<CondTask>& condTasks) {
     LockGuard lock(_mutex);
-
-    JsonDocument doc;
-    doc["v"] = 1;
-
-    JsonArray pArr = doc["p"].to<JsonArray>();
-    for (const auto& t : periodTasks) {
-        JsonObject obj = pArr.add<JsonObject>();
-        obj["id"] = t.id;
-        obj["t"]  = static_cast<uint8_t>(t.type);
-        obj["sh"] = t.startHour;
-        obj["sm"] = t.startMinute;
-        obj["eh"] = t.endHour;
-        obj["em"] = t.endMinute;
-        obj["r"]  = static_cast<uint8_t>(t.repeatType);
-        obj["w"]  = t.weekDays;
-        obj["e"]  = t.enabled;
-    }
-
-    JsonArray cArr = doc["c"].to<JsonArray>();
-    for (const auto& t : condTasks) {
-        JsonObject obj = cArr.add<JsonObject>();
-        obj["id"] = t.id;
-        obj["s"]  = static_cast<uint8_t>(t.source);
-        obj["m"]  = static_cast<uint8_t>(t.metric);
-        obj["op"] = static_cast<uint8_t>(t.compare);
-        obj["v"]  = t.threshold;
-        obj["d"]  = t.durationMin;
-        obj["e"]  = t.enabled;
-    }
-
-    String serialized;
-    serializeJson(doc, serialized);
-
-    Preferences prefs;
-    if (!prefs.begin(NVS_NAMESPACE, false)) {
-        return false;
-    }
-    String existing = prefs.getString("tasks_v2", "");
-    bool ok = true;
-    if (existing != serialized) {
-        const size_t written = prefs.putString("tasks_v2", serialized);
-        if (written != serialized.length()) {
-            Serial.printf("[ConfigStore] Failed to persist tasks_v2 (%u/%u bytes)\n",
-                          static_cast<unsigned>(written),
-                          static_cast<unsigned>(serialized.length()));
-            ok = false;
-        }
-    }
-    prefs.end();
-    return ok;
+    return writeTasksBlobLocked(periodTasks, condTasks);
 }
 
 EnergyStats ConfigStore::getEnergy() const {
@@ -1008,6 +1199,89 @@ bool ConfigStore::clearLastEvent() {
     return true;
 }
 
+bool ConfigStore::saveSafetyLatch(bool latched, const char* reason) {
+    LockGuard lock(_mutex);
+    if (!latched) {
+        return clearSafetyLatch();
+    }
+
+    SafetyLatchBlob blob{};
+    std::memset(&blob, 0, sizeof(blob));
+    blob.magic    = LATCH_BLOB_MAGIC;
+    blob.version  = LATCH_BLOB_VER;
+    blob.blobSize = static_cast<uint16_t>(sizeof(SafetyLatchBlob));
+    blob.latched  = 1u;
+    copyStr(blob.reason, sizeof(blob.reason),
+            (reason && reason[0] != '\0') ? reason : "Safety Tripped");
+
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, false)) {
+        return false;
+    }
+
+    // Avoid redundant NVS wear if identical latch record is already stored
+    if (prefs.getBytesLength("latch_v2") == sizeof(SafetyLatchBlob)) {
+        SafetyLatchBlob existing{};
+        if (prefs.getBytes("latch_v2", &existing, sizeof(existing)) == sizeof(existing) &&
+            std::memcmp(&existing, &blob, sizeof(blob)) == 0) {
+            prefs.end();
+            return true;
+        }
+    }
+
+    const size_t written = prefs.putBytes("latch_v2", &blob, sizeof(blob));
+    prefs.end();
+    return (written == sizeof(blob));
+}
+
+bool ConfigStore::loadSafetyLatch(bool& latchedOut, char* reasonOut, size_t reasonSize) const {
+    LockGuard lock(_mutex);
+    latchedOut = false;
+    if (reasonOut && reasonSize > 0) {
+        reasonOut[0] = '\0';
+    }
+
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, true)) {
+        return false;
+    }
+    if (prefs.getBytesLength("latch_v2") != sizeof(SafetyLatchBlob)) {
+        prefs.end();
+        return false;
+    }
+
+    SafetyLatchBlob blob{};
+    const size_t got = prefs.getBytes("latch_v2", &blob, sizeof(blob));
+    prefs.end();
+
+    if (got != sizeof(blob) ||
+        blob.magic != LATCH_BLOB_MAGIC ||
+        blob.version != LATCH_BLOB_VER ||
+        blob.blobSize != sizeof(SafetyLatchBlob)) {
+        return false;
+    }
+
+    blob.reason[sizeof(blob.reason) - 1] = '\0';
+    latchedOut = (blob.latched != 0);
+    if (latchedOut && reasonOut && reasonSize > 0) {
+        copyStr(reasonOut, reasonSize, blob.reason);
+    }
+    return true;
+}
+
+bool ConfigStore::clearSafetyLatch() {
+    LockGuard lock(_mutex);
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, false)) {
+        return false;
+    }
+    if (prefs.isKey("latch_v2")) {
+        prefs.remove("latch_v2");
+    }
+    prefs.end();
+    return true;
+}
+
 bool ConfigStore::factoryReset() {
     LockGuard lock(_mutex);
     Preferences prefs;
@@ -1016,6 +1290,17 @@ bool ConfigStore::factoryReset() {
     }
     const bool ok = prefs.clear();
     prefs.end();
+
+    // Also clear legacy v1 "MYNOVA" NVS namespace if present to reclaim NVS pages
+    Preferences legacyCheck;
+    if (legacyCheck.begin("MYNOVA", true)) {
+        legacyCheck.end();
+        Preferences legacyPrefs;
+        if (legacyPrefs.begin("MYNOVA", false)) {
+            legacyPrefs.clear();
+            legacyPrefs.end();
+        }
+    }
 
     _cfg = defaultConfig();
     _persistedCfg = _cfg;
