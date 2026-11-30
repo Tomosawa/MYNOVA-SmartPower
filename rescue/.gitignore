@@ -1,0 +1,6 @@
+# Generated PlatformIO / ESP-IDF build artifacts
+.pio/
+sdkconfig.esp32s3_rescue_*
+sdkconfig.old
+dependencies.lock
+*.map

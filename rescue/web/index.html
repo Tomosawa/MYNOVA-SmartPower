@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>MYNOVA Rescue</title>
+<style>
+:root{--bg:#0b1118;--c:#121b26;--bd:#233245;--fg:#e6edf5;--m:#8aa0b8;--a:#2f81f7}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:12px}
+.w{max-width:660px;margin:0 auto}
+header,.r{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+header{margin-bottom:10px}
+h1{margin:0;font-size:18px}
+.s,.kv{color:var(--m);font-size:12px}
+.kv{margin:3px 0}.kv b{color:var(--fg);font-weight:500}
+.cd{background:var(--c);border:1px solid var(--bd);border-radius:10px;padding:13px;margin-bottom:10px}
+.cd h2{margin:0 0 8px;font-size:15px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.bn{background:#182418;border:1px solid #2ea04366;color:#9ee6a9;border-radius:8px;padding:8px 11px;font-size:12.5px;margin-bottom:10px}
+.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:9px}
+.sl{border:1px solid var(--bd);border-radius:8px;padding:10px;background:#0e1620}
+.tg{display:inline-block;padding:2px 7px;border-radius:99px;font-size:11px;font-weight:600}
+.ok{background:#2ea04326;color:#56d364;border:1px solid #2ea04366}
+.bd{background:#f8514926;color:#ff7b72;border:1px solid #f8514966}
+.in{background:#2f81f726;color:#79c0ff;border:1px solid #2f81f766}
+button,select,input{font:inherit}
+button{background:#1f2c3d;color:var(--fg);border:1px solid var(--bd);border-radius:7px;padding:6px 11px;cursor:pointer;font-weight:500}
+button:disabled{opacity:.45;cursor:not-allowed}
+.p{background:var(--a);border-color:var(--a);color:#fff}
+.d{background:#5c1d20;border-color:#f8514988;color:#ffd2cf}
+.sm{padding:4px 9px;font-size:12px}
+select,input{width:100%;background:#0e1620;color:var(--fg);border:1px solid var(--bd);border-radius:7px;padding:7px 9px;margin:5px 0}
+.br{height:11px;background:#0a1017;border:1px solid var(--bd);border-radius:99px;overflow:hidden;margin:8px 0 5px}
+.fl{height:100%;width:0;background:linear-gradient(90deg,#2f81f7,#3fb950);transition:width .15s}
+.mg{font-size:12.5px;min-height:18px;margin-top:6px;word-break:break-word}
+.mo{color:#56d364}.me{color:#ff7b72}.mw{color:#e3b341}.mm{color:var(--m)}
+.bs{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+</style>
+</head>
+<body>
+<div class="w">
+<header>
+<div><h1>MYNOVA-SmartPower <span class="tg in" id="vt">Rescue</span></h1><div class="s" id="sy">Loading...</div></div>
+<button class="sm" id="lb" type="button">EN</button>
+</header>
+<div class="bn" id="sb"></div>
+<div class="cd">
+<h2><span data-i="st"></span><button class="sm" id="rb" type="button" data-i="rf"></button></h2>
+<div class="g" id="sg"></div>
+</div>
+<div class="cd">
+<h2><span data-i="ot"></span><span class="tg in">16KB · CRC32 · SHA-256</span></h2>
+<div class="kv" data-i="oh"></div>
+<label class="kv" for="ss" data-i="ts"></label>
+<select id="ss"><option value="auto" data-i="sa"></option><option value="ota_0">app0 (ota_0)</option><option value="ota_1">app1 (ota_1)</option></select>
+<input type="file" id="ff" accept=".bin,application/octet-stream">
+<div class="kv" id="fi"></div>
+<div class="br"><div class="fl" id="pf"></div></div>
+<div class="r kv"><span id="pp">0%</span><span id="ps"></span></div>
+<div class="bs">
+<button class="p" id="go" type="button" data-i="sf"></button>
+<button id="pa" type="button" disabled data-i="ps0"></button>
+<button class="d" id="ab" type="button" disabled data-i="ab0"></button>
+</div>
+<div class="mg mm" id="om"></div>
+</div>
+<div class="cd">
+<h2 data-i="mt"></h2>
+<div class="bs">
+<button id="bt" type="button" data-i="rb0"></button>
+<button class="d" id="nv" type="button" data-i="cn"></button>
+</div>
+<div class="mg mm" id="mm"></div>
+</div>
+</div>
+<script>
+"use strict";
+const L={
+zh:{lb:"English",sb:"安全联锁：救援模式下 12V 电源输出已硬件强制关闭 (GPIO6/7=LOW)。factory 分区只读保护，仅刷写 app0/app1。",st:"主固件槽位",rf:"刷新",ot:"弱网断点续传刷机",oh:"请选择 *_ota.bin（拒绝 factory.bin）。每 16KB 块校验 CRC32（最多重试 8 次），完成后回读 Flash 校验 SHA-256。",ts:"目标槽位",sa:"自动 (优先 app0 / ota_0)",sf:"开始 / 继续刷写",ps0:"暂停",rs:"继续",ab0:"中止",mt:"维护与排障",rb0:"重启设备",cn:"清空 NVS 配置",ok:"可启动",no:"无效 / 空",bs:"从此槽位启动",vr:"版本",pr:"工程",sz:"大小",sa0:"状态",sy:(d)=>`运行: ${d.running} · Flash: ${d.flashMB}MB · AP: ${d.apSsid} (${d.ip})`,pf:"请先选择 .bin 固件",bm:"无效镜像头 (首字节非 0xE9)",bf:"检测到 factory.bin/非应用镜像 (缺少 0xABCD5432)，请用 *_ota.bin",hs:"计算 SHA-256...",bg:"建立刷写会话...",rm:(n,t)=>`断点续传: ${fb(n)} / ${fb(t)}`,up:(p,k,r)=>`刷写 ${p}% · ${k} KB/s · 重试 ${r}`,pd:"已暂停，可点击继续",vf:"上传完成，正在回读校验 SHA-256...",dn:"校验通过！正在重启进入主固件。",ac:"已中止刷写",bc:(s)=>`切换到 ${s} 并立即重启？`,bi:(s)=>`已切换至 ${s}，正在重启...`,rc:"确认重启设备？",ri:"正在重启...",n1:"警告：清空 NVS 会删除 WiFi、设置与累计电量（仅用于修复损坏 NVS 导致循环重启）。继续？",n2:"再次确认：清空全部 NVS 并重启？",nd:"NVS 已清空，正在重启...",ep:"错误: ",ex:(s)=>`检测到未完成会话 (${s.slot}: ${fb(s.received)}/${fb(s.size)})，选同文件可续传`},
+en:{lb:"中文",sb:"SAFETY: 12V PSU output is HARD-LOCKED OFF (GPIO6/7=LOW) in Rescue mode. Immutable factory slot cannot be overwritten.",st:"App Slots",rf:"Refresh",ot:"Resumable Chunked Flasher",oh:"Pick *_ota.bin (factory.bin rejected). 16KB CRC32 chunks (8 retries) + full flash readback SHA-256.",ts:"Target Slot",sa:"Auto (prefer app0 / ota_0)",sf:"Start / Resume Flash",ps0:"Pause",rs:"Resume",ab0:"Abort",mt:"Maintenance",rb0:"Reboot",cn:"Erase NVS Config",ok:"Bootable",no:"Invalid / Empty",bs:"Boot This Slot",vr:"Version",pr:"Project",sz:"Size",sa0:"State",sy:(d)=>`Running: ${d.running} · Flash: ${d.flashMB}MB · AP: ${d.apSsid} (${d.ip})`,pf:"Select a .bin firmware file first",bm:"Invalid ESP32 image header (byte 0 != 0xE9)",bf:"Not an app image (missing 0xABCD5432); use *_ota.bin, not factory.bin",hs:"Computing SHA-256...",bg:"Starting OTA session...",rm:(n,t)=>`Resumed: ${fb(n)} / ${fb(t)}`,up:(p,k,r)=>`Flashing ${p}% · ${k} KB/s · retries ${r}`,pd:"Paused. Click Resume.",vf:"Verifying flash SHA-256...",dn:"Verified! Rebooting into main firmware.",ac:"OTA aborted",bc:(s)=>`Switch boot slot to ${s} and reboot?`,bi:(s)=>`Boot slot set to ${s}. Rebooting...`,rc:"Reboot device now?",ri:"Rebooting...",n1:"WARNING: Erasing NVS deletes WiFi, settings & kWh counters (for corrupt-NVS boot loops). Continue?",n2:"Confirm again: erase ALL NVS and reboot?",nd:"NVS erased. Rebooting...",ep:"Error: ",ex:(s)=>`Pending session (${s.slot}: ${fb(s.received)}/${fb(s.size)}); pick same file to resume`}
+};
+const CT=(()=>{const t=new Uint32Array(256);for(let i=0;i<256;i++){let c=i;for(let k=0;k<8;k++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);t[i]=c>>>0;}return t;})();
+function crc32Bytes(u){let c=0xFFFFFFFF;for(let i=0;i<u.length;i++)c=CT[(c^u[i])&255]^(c>>>8);return((c^0xFFFFFFFF)>>>0).toString(16).padStart(8,"0");}
+const SK=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+function createSha256(){
+const h=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+const w=new Uint32Array(64),b=new Uint8Array(64);
+let bl=0,hi=0,lo=0;
+function cm(x,o){
+for(let i=0;i<16;i++){const j=o+i*4;w[i]=((x[j]<<24)|(x[j+1]<<16)|(x[j+2]<<8)|x[j+3])>>>0;}
+for(let i=16;i<64;i++){
+const s0=((w[i-15]>>>7)|(w[i-15]<<25))^((w[i-15]>>>18)|(w[i-15]<<14))^(w[i-15]>>>3);
+const s1=((w[i-2]>>>17)|(w[i-2]<<15))^((w[i-2]>>>19)|(w[i-2]<<13))^(w[i-2]>>>10);
+w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0;
+}
+let a=h[0],q=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],k=h[7];
+for(let i=0;i<64;i++){
+const S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));
+const t1=(k+S1+((e&f)^(~e&g))+SK[i]+w[i])>>>0;
+const S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));
+const t2=(S0+((a&q)^(a&c)^(q&c)))>>>0;
+k=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=q;q=a;a=(t1+t2)>>>0;
+}
+h[0]=(h[0]+a)>>>0;h[1]=(h[1]+q)>>>0;h[2]=(h[2]+c)>>>0;h[3]=(h[3]+d)>>>0;
+h[4]=(h[4]+e)>>>0;h[5]=(h[5]+f)>>>0;h[6]=(h[6]+g)>>>0;h[7]=(h[7]+k)>>>0;
+}
+return{
+update(u){
+const n=u.length,p=lo;lo=(lo+n)>>>0;if(lo<p)hi++;
+let o=0;
+if(bl>0){const t=Math.min(64-bl,n);b.set(u.subarray(0,t),bl);bl+=t;o+=t;if(bl===64){cm(b,0);bl=0;}}
+while(o+64<=n){cm(u,o);o+=64;}
+if(o<n){b.set(u.subarray(o),0);bl=n-o;}
+},
+digestHex(){
+const pd=new Uint8Array(bl<56?(64-bl):(128-bl));pd[0]=0x80;
+const bL=(lo<<3)>>>0,bH=((hi<<3)|(lo>>>29))>>>0,p=pd.length-8;
+pd[p]=(bH>>>24)&255;pd[p+1]=(bH>>>16)&255;pd[p+2]=(bH>>>8)&255;pd[p+3]=bH&255;
+pd[p+4]=(bL>>>24)&255;pd[p+5]=(bL>>>16)&255;pd[p+6]=(bL>>>8)&255;pd[p+7]=bL&255;
+this.update(pd);
+let out="";for(let i=0;i<8;i++)out+=h[i].toString(16).padStart(8,"0");return out;
+}
+};
+}
+let lg=(()=>{try{const s=localStorage.getItem("mn_rl");if(s==="zh"||s==="en")return s;}catch(_){}return(navigator.language||"zh").toLowerCase().startsWith("zh")?"zh":"en";})();
+const $=(i)=>document.getElementById(i),T=()=>L[lg],fb=(n)=>n>=1048576?(n/1048576).toFixed(2)+" MB":(n/1024).toFixed(1)+" KB",slp=(m)=>new Promise((r)=>setTimeout(r,m));
+let info=null,busy=false,paused=false,aborted=false,cFile=null,cSha="";
+function msg(i,s,c){const e=$(i);e.textContent=s;e.className="mg "+(c||"mm");}
+function setLang(){
+const t=T();document.documentElement.lang=lg==="zh"?"zh-CN":"en";
+$("lb").textContent=t.lb;$("sb").textContent=t.sb;
+document.querySelectorAll("[data-i]").forEach((e)=>{const k=e.getAttribute("data-i");if(typeof t[k]==="string")e.textContent=t[k];});
+$("pa").textContent=paused?t.rs:t.ps0;
+if(info)drawInfo(info);
+}
+async function fj(u,o,ms=10000){
+const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),ms);
+try{
+const r=await fetch(u,Object.assign({cache:"no-store",signal:ac.signal},o||{}));
+const tx=await r.text();let j={};try{j=tx?JSON.parse(tx):{};}catch(_){}
+if(!r.ok){const e=new Error(j.error||("HTTP "+r.status));e.st=r.status;e.d=j;throw e;}
+return j;
+}finally{clearTimeout(tm);}
+}
+function drawInfo(d){
+info=d;const t=T();$("vt").textContent=d.rescueVersion||"Rescue";$("sy").textContent=t.sy(d);
+const g=$("sg");g.textContent="";
+(d.slots||[]).forEach((s)=>{
+const bx=document.createElement("div");bx.className="sl";
+const hd=document.createElement("div");hd.className="r";
+const nm=document.createElement("strong");nm.textContent=`${s.label} (${s.slot})`;
+const bg=document.createElement("span");bg.className="tg "+(s.valid?"ok":"bd");bg.textContent=s.valid?t.ok:t.no;
+hd.append(nm,bg);bx.appendChild(hd);
+[[t.pr,s.project||"-"],[t.vr,s.version||"-"],[t.sz,s.imageSize?`${fb(s.imageSize)} / ${fb(s.partSize)}`:fb(s.partSize)],[t.sa0,s.state||"-"]].forEach(([k,v])=>{
+const r=document.createElement("div");r.className="kv";r.textContent=k+": ";
+const b=document.createElement("b");b.textContent=v;r.appendChild(b);bx.appendChild(r);
+});
+const bt=document.createElement("button");bt.className="sm"+(s.valid?" p":"");bt.style.marginTop="6px";
+bt.disabled=!s.valid||busy;bt.textContent=t.bs;bt.onclick=()=>boot(s.slot);
+bx.appendChild(bt);g.appendChild(bx);
+});
+}
+async function load(){
+try{drawInfo(await fj("/api/info",{},6000));}catch(e){$("sy").textContent=T().ep+e.message;}
+try{const s=await fj("/api/ota/status",{},4000);if(s.active&&s.received>0)msg("om",T().ex(s),"mw");}catch(_){}
+}
+async function boot(slot){
+const t=T();if(!confirm(t.bc(slot)))return;
+try{await fj("/api/boot",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({slot})},8000);msg("mm",t.bi(slot),"mo");}
+catch(e){msg("mm",t.ep+e.message,"me");}
+}
+async function hashFile(f){
+const h=createSha256();
+for(let o=0;o<f.size;o+=65536){
+h.update(new Uint8Array(await f.slice(o,Math.min(o+65536,f.size)).arrayBuffer()));
+if((o&0x3FFFF)===0)await slp(0);
+}
+return h.digestHex();
+}
+async function precheck(f){
+const hd=new Uint8Array(await f.slice(0,64).arrayBuffer());
+if(hd.length<36||hd[0]!==0xE9)throw new Error(T().bm);
+const mg=(hd[32]|(hd[33]<<8)|(hd[34]<<16)|(hd[35]<<24))>>>0;
+if(mg!==0xABCD5432)throw new Error(T().bf);
+}
+function setBusy(v){
+busy=v;$("go").disabled=v;$("ff").disabled=v;$("ss").disabled=v;$("pa").disabled=!v;$("ab").disabled=!v;
+if(info)drawInfo(info);
+}
+async function flash(){
+const t=T(),f=$("ff").files&&$("ff").files[0];
+if(!f){msg("om",t.pf,"mw");return;}
+paused=false;aborted=false;$("pa").textContent=t.ps0;setBusy(true);
+try{
+await precheck(f);
+let sha=cSha;
+if(cFile!==f||!sha){msg("om",t.hs,"mm");sha=await hashFile(f);cFile=f;cSha=sha;}
+$("fi").textContent=`${f.name} · ${fb(f.size)} · SHA256 ${sha.slice(0,16)}...`;
+msg("om",t.bg,"mm");
+const bg=await fj("/api/ota/begin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({size:f.size,sha256:sha,chunkSize:16384,slot:$("ss").value})},10000);
+let off=bg.received||0,cs=bg.chunkSize||16384,ret=0,t0=Date.now(),so=off;
+if(bg.resumed&&off>0)msg("om",t.rm(off,f.size),"mo");
+while(off<f.size){
+if(aborted)return;
+while(paused){await slp(150);if(aborted)return;}
+const end=Math.min(off+cs,f.size),ch=new Uint8Array(await f.slice(off,end).arrayBuffer()),crc=crc32Bytes(ch);
+let ok=false;
+for(let a=1;a<=8;a++){
+if(aborted)return;
+try{
+const r=await fj(`/api/ota/chunk?offset=${off}&crc32=${crc}`,{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:ch},12000);
+off=(typeof r.received==="number")?r.received:end;ok=true;break;
+}catch(e){
+if(e.st===409&&e.d&&typeof e.d.expected==="number"){off=e.d.expected;ok=true;break;}
+if(e.st===400&&e.message&&!e.message.toLowerCase().includes("crc"))throw e;
+ret++;if(a===8)throw e;await slp(Math.min(300*a,2400));
+}
+}
+if(!ok)throw new Error("Chunk transfer failed");
+const pc=Math.min(100,Math.round((off*100)/f.size)),dt=Math.max(0.2,(Date.now()-t0)/1000),kb=((off-so)/1024/dt).toFixed(1);
+$("pf").style.width=pc+"%";$("pp").textContent=pc+"%";$("ps").textContent=`${fb(off)} / ${fb(f.size)}`;
+msg("om",t.up(pc,kb,ret),"mm");
+}
+msg("om",t.vf,"mw");
+await fj("/api/ota/finish",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"},30000);
+$("pf").style.width="100%";$("pp").textContent="100%";msg("om",t.dn,"mo");
+}catch(e){if(!aborted)msg("om",T().ep+e.message,"me");}finally{setBusy(false);}
+}
+$("lb").onclick=()=>{lg=lg==="zh"?"en":"zh";try{localStorage.setItem("mn_rl",lg);}catch(_){}setLang();};
+$("rb").onclick=load;
+$("ff").onchange=()=>{cFile=null;cSha="";const f=$("ff").files&&$("ff").files[0];$("fi").textContent=f?`${f.name} · ${fb(f.size)}`:"";};
+$("go").onclick=flash;
+$("pa").onclick=()=>{paused=!paused;$("pa").textContent=paused?T().rs:T().ps0;if(paused)msg("om",T().pd,"mw");};
+$("ab").onclick=async()=>{aborted=true;paused=false;try{await fj("/api/ota/abort",{method:"POST",body:"{}"},5000);}catch(_){}$("pf").style.width="0%";$("pp").textContent="0%";msg("om",T().ac,"mw");setBusy(false);};
+$("bt").onclick=async()=>{if(!confirm(T().rc))return;try{await fj("/api/reboot",{method:"POST",body:"{}"},5000);msg("mm",T().ri,"mo");}catch(e){msg("mm",T().ep+e.message,"me");}};
+$("nv").onclick=async()=>{const t=T();if(!confirm(t.n1)||!confirm(t.n2))return;try{await fj("/api/nvs/clear",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({confirm:"CLEAR_NVS"})},10000);msg("mm",t.nd,"mo");}catch(e){msg("mm",T().ep+e.message,"me");}};
+setLang();load();
+</script>
+</body>
+</html>
