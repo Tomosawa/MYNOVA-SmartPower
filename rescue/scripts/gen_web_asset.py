@@ -3,9 +3,30 @@
 
 import gzip
 import os
+import struct
 import sys
+import zlib
 
 MAX_GZIP_BYTES = 8192
+
+
+def compress_gzip_deterministic(raw_bytes: bytes) -> bytes:
+    """
+    Produce an RFC 1952 gzip stream (level 9) that is byte-for-byte identical
+    across macOS, Linux, and Windows (MTIME=0, XFL=0x02, OS=0xFF).
+    """
+    header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
+    co = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
+    deflated = co.compress(raw_bytes) + co.flush()
+    trailer = struct.pack(
+        "<II",
+        zlib.crc32(raw_bytes) & 0xFFFFFFFF,
+        len(raw_bytes) & 0xFFFFFFFF,
+    )
+    gz_bytes = header + deflated + trailer
+    if gzip.decompress(gz_bytes) != raw_bytes:
+        raise RuntimeError("Gzip round-trip verification failed")
+    return gz_bytes
 
 
 def main() -> int:
@@ -16,8 +37,7 @@ def main() -> int:
     with open(src_html, "rb") as fh:
         raw = fh.read()
 
-    # Deterministic gzip header (mtime=0) so regenerated headers have zero git noise
-    gz = gzip.compress(raw, compresslevel=9, mtime=0)
+    gz = compress_gzip_deterministic(raw)
     if len(gz) > MAX_GZIP_BYTES:
         print(f"ERROR: gzipped rescue UI is {len(gz)} bytes (> {MAX_GZIP_BYTES} byte budget)", file=sys.stderr)
         return 1
