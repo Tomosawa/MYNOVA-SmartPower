@@ -1,0 +1,320 @@
+name: Build MYNOVA-SmartPower v2 Firmware
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag name to publish a GitHub Release (e.g. v2.2.0). Leave empty for build-only.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  build:
+    name: Build Web UIs, Immortal Rescue & ESP32-S3 Firmware (8MB / 16MB)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify main and rescue WebAssets headers are up to date
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build_web.py
+          if ! git diff --exit-code -- include/WebAssets.h; then
+            echo "::error file=include/WebAssets.h::include/WebAssets.h is out of date. Run 'python3 -B scripts/build_web.py' locally and commit the updated header."
+            exit 1
+          fi
+          python3 -B rescue/scripts/gen_web_asset.py
+          if ! git diff --exit-code -- rescue/src/rescue_web_asset.h; then
+            echo "::error file=rescue/src/rescue_web_asset.h::rescue/src/rescue_web_asset.h is out of date. Run 'python3 -B rescue/scripts/gen_web_asset.py' locally and commit the updated header."
+            exit 1
+          fi
+
+      - name: Cache PlatformIO toolchain and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.platformio/packages
+            ~/.platformio/platforms
+            ~/.platformio/.cache
+            .pio/libdeps
+          key: pio-v22-${{ runner.os }}-${{ hashFiles('platformio.ini', 'partitions/v2_*.csv', 'rescue/platformio.ini', 'rescue/sdkconfig.*', 'rescue/partitions_*.csv') }}
+          restore-keys: |
+            pio-v22-${{ runner.os }}-
+            pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install platformio
+
+      - name: Build Rescue bootloader and factory firmware (8MB / 16MB)
+        run: |
+          set -euo pipefail
+          python3 -m platformio run -d rescue -e esp32s3_rescue_8mb -e esp32s3_rescue_16mb
+          python3 - <<'PY'
+          import os
+          import struct
+          import sys
+
+          targets = [
+              ("esp32s3_rescue_8mb", 3),   # spi_size nibble 3 = 8MB
+              ("esp32s3_rescue_16mb", 4),  # spi_size nibble 4 = 16MB
+          ]
+          for env_name, expected_spi_size in targets:
+              base = os.path.join("rescue", ".pio", "build", env_name)
+              bl = os.path.join(base, "bootloader.bin")
+              fw = os.path.join(base, "firmware.bin")
+              for path in (bl, fw):
+                  if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                      print(f"::error::Missing or empty rescue artifact: {path}", file=sys.stderr)
+                      sys.exit(1)
+
+              with open(bl, "rb") as fh:
+                  bl_data = fh.read()
+              if len(bl_data) > 0x8000:
+                  print(f"::error::{bl} exceeds 0x8000 ({len(bl_data)} B)", file=sys.stderr)
+                  sys.exit(1)
+              if len(bl_data) < 4 or bl_data[0] != 0xE9 or bl_data[2] != 0x02:
+                  print(
+                      f"::error::{bl} invalid header {bl_data[:4].hex()} (expected magic=0xE9, DIO mode=0x02)",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              spi_size = (bl_data[3] >> 4) & 0x0F
+              if spi_size != expected_spi_size:
+                  print(
+                      f"::error::{bl} spi_size nibble={spi_size} (expected {expected_spi_size})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              fw_size = os.path.getsize(fw)
+              if fw_size > 0x140000:
+                  print(f"::error::{fw} exceeds 1.25MB factory slot ({fw_size} B)", file=sys.stderr)
+                  sys.exit(1)
+              with open(fw, "rb") as fh:
+                  fw_hdr = fh.read(0x24)
+              if len(fw_hdr) < 0x24:
+                  print(f"::error::{fw} truncated ({len(fw_hdr)} B)", file=sys.stderr)
+                  sys.exit(1)
+              app_magic = struct.unpack_from("<I", fw_hdr, 0x20)[0]
+              if fw_hdr[0] != 0xE9 or app_magic != 0xABCD5432:
+                  print(
+                      f"::error::{fw} invalid app header: byte0=0x{fw_hdr[0]:02X}, magic=0x{app_magic:08X}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              print(
+                  f"[verify-rescue] {env_name}: bootloader={len(bl_data)} B (hdr={bl_data[:4].hex()}), "
+                  f"firmware={fw_size} B (magic=0x{app_magic:08X})"
+              )
+          PY
+
+      - name: Build ESP32-S3 8MB and 16MB firmware (3-partition Immortal Boot)
+        run: |
+          python3 -m platformio run -e esp32s3_8mb -e esp32s3_16mb
+
+      - name: Collect and verify firmware artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          FILES=(
+            ".pio/build/esp32s3_8mb/mynova_v2_esp32s3_8mb_factory.bin"
+            ".pio/build/esp32s3_8mb/mynova_v2_esp32s3_8mb_ota.bin"
+            ".pio/build/esp32s3_16mb/mynova_v2_esp32s3_16mb_factory.bin"
+            ".pio/build/esp32s3_16mb/mynova_v2_esp32s3_16mb_ota.bin"
+          )
+
+          for f in "${FILES[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Expected firmware artifact missing or empty: $f"
+              exit 1
+            fi
+            cp "$f" dist/
+          done
+
+          python3 - <<'PY'
+          import os
+          import struct
+          import sys
+
+          variants = [
+              ("8mb", 3),
+              ("16mb", 4),
+          ]
+          for tag, expected_spi_size in variants:
+              fac_path = os.path.join("dist", f"mynova_v2_esp32s3_{tag}_factory.bin")
+              ota_path = os.path.join("dist", f"mynova_v2_esp32s3_{tag}_ota.bin")
+
+              with open(fac_path, "rb") as fh:
+                  fac = fh.read()
+              if len(fac) < 0x150024:
+                  print(f"::error::{fac_path} too small ({len(fac)} B)", file=sys.stderr)
+                  sys.exit(1)
+              if fac[0] != 0xE9 or fac[2] != 0x02:
+                  print(
+                      f"::error::{fac_path} invalid bootloader header at 0x0: {fac[:4].hex()} (expected 0xE9 + DIO 0x02)",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              fac_spi_size = (fac[3] >> 4) & 0x0F
+              if fac_spi_size != expected_spi_size:
+                  print(
+                      f"::error::{fac_path} bootloader spi_size nibble={fac_spi_size} (expected {expected_spi_size})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              ota_seq = struct.unpack_from("<I", fac, 0xE000)[0]
+              if ota_seq != 1:
+                  print(
+                      f"::error::{fac_path} otadata @ 0xe000 has ota_seq={ota_seq} (expected 1 for app0 first boot)",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              for label, off in (("factory", 0x10000), ("app0", 0x150000)):
+                  magic = struct.unpack_from("<I", fac, off + 0x20)[0]
+                  if fac[off] != 0xE9 or magic != 0xABCD5432:
+                      print(
+                          f"::error::{fac_path} invalid {label} image at 0x{off:X}: byte0=0x{fac[off]:02X}, magic=0x{magic:08X}",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+
+              with open(ota_path, "rb") as fh:
+                  ota = fh.read()
+              if len(ota) < 4096:
+                  print(f"::error::{ota_path} too small ({len(ota)} B)", file=sys.stderr)
+                  sys.exit(1)
+              ota_magic = struct.unpack_from("<I", ota, 0x20)[0]
+              ota_spi_size = (ota[3] >> 4) & 0x0F
+              if ota[0] != 0xE9 or ota_magic != 0xABCD5432 or ota_spi_size != expected_spi_size:
+                  print(
+                      f"::error::{ota_path} invalid OTA image: byte0=0x{ota[0]:02X}, magic=0x{ota_magic:08X}, spi_size={ota_spi_size}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              print(
+                  f"[verify-dist] {tag}: factory={len(fac)} B (0x0={fac[:4].hex()}, otadata_seq=1, "
+                  f"0x10000=0xABCD5432, 0x150000=0xABCD5432), ota={len(ota)} B (0x0={ota[:4].hex()}, magic=0xABCD5432)"
+              )
+          PY
+
+          (cd dist && sha256sum *.bin > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          ls -lh dist/
+
+          {
+            echo "## MYNOVA-SmartPower v2.2 Firmware Artifacts (3-Partition Immortal Boot)"
+            echo ""
+            echo "| File | Size | Purpose |"
+            echo "| --- | ---: | --- |"
+            for f in dist/*.bin; do
+              name="$(basename "$f")"
+              bytes="$(stat -c%s "$f")"
+              kb="$(awk "BEGIN {printf \"%.1f KB\", $bytes/1024}")"
+              if [[ "$name" == *_factory.bin ]]; then
+                purpose="Wired UART flash at \`0x0\` (Custom GPIO4 Bootloader + \`factory\` Rescue + \`app0\` Main)"
+              else
+                purpose="Web OTA / \`MYNOVA-Rescue\` wireless upgrade (\`ota_0\` / \`ota_1\`)"
+              fi
+              echo "| \`$name\` | $kb | $purpose |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mynova-v2-firmware
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mynova-v2-firmware
+          path: dist
+
+      - name: Verify downloaded artifacts
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
+            TAG_NAME="$REF_NAME"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_RELEASE_TAG" ]]; then
+            TAG_NAME="$INPUT_RELEASE_TAG"
+          elif [[ "$GITHUB_REF_FULL" == refs/tags/v* ]]; then
+            TAG_NAME="$REF_NAME"
+          else
+            echo "::error::Could not resolve release tag for event '$EVENT_NAME' (ref '$GITHUB_REF_FULL')."
+            exit 1
+          fi
+
+          if [[ ! "$TAG_NAME" =~ ^v[^[:space:]/]+$ ]]; then
+            echo "::error::Invalid release tag '$TAG_NAME'. Must start with 'v' and contain no spaces or slashes."
+            exit 1
+          fi
+
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG_NAME"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: MYNOVA-SmartPower ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/mynova_v2_esp32s3_8mb_factory.bin
+            dist/mynova_v2_esp32s3_8mb_ota.bin
+            dist/mynova_v2_esp32s3_16mb_factory.bin
+            dist/mynova_v2_esp32s3_16mb_ota.bin
+            dist/SHA256SUMS.txt
