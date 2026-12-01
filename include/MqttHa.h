@@ -15,8 +15,12 @@ public:
     MqttHa();
     ~MqttHa();
 
-    // Initialize MQTT subsystem with config and unique device identifier (e.g. MAC hex).
-    bool begin(const MqttConfig& cfg, const char* deviceId);
+    // Initialize MQTT subsystem with config, unique device identifier (e.g. mynova_983158),
+    // and human-readable device name for HA discovery (defaults to hostname e.g. mynova-983158).
+    bool begin(const MqttConfig& cfg, const char* deviceId, const char* deviceName = nullptr);
+
+    // Update HA discovery device name (e.g. when hostname changes) and re-publish discovery if connected.
+    void setDeviceName(const char* deviceName);
 
     // Apply updated MQTT configuration (reconnects/stops client cleanly).
     void applyConfig(const MqttConfig& cfg);

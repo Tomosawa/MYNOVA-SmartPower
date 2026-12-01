@@ -1,4 +1,5 @@
 #include "Scheduler.h"
+#include "LogBuffer.h"
 
 #include <Arduino.h>
 #include <algorithm>
@@ -100,13 +101,13 @@ void Scheduler::setCountdown(uint32_t seconds) {
         _countdownActive  = false;
         _countdownRemSec  = 0;
         _countdownSetAtMs = 0;
-        Serial.println("[Scheduler] Countdown cancelled");
+        Console.println("[Scheduler] Countdown cancelled");
     } else {
         _countdownActive  = true;
         _countdownRemSec  = seconds;
         _countdownSetAtMs = millis();
         _powerOffStreak   = 0;
-        Serial.printf("[Scheduler] Countdown set: %lu s\n", static_cast<unsigned long>(seconds));
+        Console.printf("[Scheduler] Countdown set: %lu s\n", static_cast<unsigned long>(seconds));
     }
 }
 
@@ -183,12 +184,12 @@ uint32_t Scheduler::addPeriodTask(TimeTaskType type,
         return 0;
     }
     if (type == TimeTaskType::PERIOD && startHour == endHour && startMinute == endMinute) {
-        Serial.println("[Scheduler] Rejected PERIOD task with start == end");
+        Console.println("[Scheduler] Rejected PERIOD task with start == end");
         return 0;
     }
     // Prevent legacy infinite-loop bug when WEEKLY task has empty weekday bitmask
     if (repeatType == RepeatType::WEEKLY && (weekDays & 0x7F) == 0) {
-        Serial.println("[Scheduler] Rejected WEEKLY period task with weekDays == 0");
+        Console.println("[Scheduler] Rejected WEEKLY period task with weekDays == 0");
         return 0;
     }
 
@@ -197,7 +198,7 @@ uint32_t Scheduler::addPeriodTask(TimeTaskType type,
     {
         LockGuard lock(_mutex);
         if (_periodTasks.size() >= MAX_PERIOD_TASKS) {
-            Serial.println("[Scheduler] Rejected period task: limit reached");
+            Console.println("[Scheduler] Rejected period task: limit reached");
             return 0;
         }
         id = nextTaskIdLocked();
@@ -273,7 +274,7 @@ uint32_t Scheduler::addCondTask(CondSource source, CondMetric metric, CompareOp 
     {
         LockGuard lock(_mutex);
         if (_condTasks.size() >= MAX_COND_TASKS) {
-            Serial.println("[Scheduler] Rejected cond task: limit reached");
+            Console.println("[Scheduler] Rejected cond task: limit reached");
             return 0;
         }
         id = nextTaskIdLocked();
@@ -399,7 +400,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                     _countdownSetAtMs = 0;
                     triggerPowerOff   = true;
                     powerOffSource    = EventSource::COUNTDOWN;
-                    Serial.println("[Scheduler] Countdown expired -> power OFF");
+                    Console.println("[Scheduler] Countdown expired -> power OFF");
                 }
             }
         }
@@ -428,7 +429,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                             _armState           = ArmState::ARMED;
                             _armCountingSinceMs = 0;
                             _armRemainSec       = 0;
-                            Serial.printf("[Scheduler] ArmCutoff ARMED (wout=%.1fW >= %.1fW)\n",
+                            Console.printf("[Scheduler] ArmCutoff ARMED (wout=%.1fW >= %.1fW)\n",
                                           static_cast<double>(wout),
                                           static_cast<double>(_armCfg.armW));
                         }
@@ -439,7 +440,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                             _armState           = ArmState::COUNTING;
                             _armCountingSinceMs = nonZeroMs;
                             _armRemainSec       = static_cast<uint32_t>(_armCfg.holdMin) * 60UL;
-                            Serial.printf("[Scheduler] ArmCutoff COUNTING (wout=%.1fW <= %.1fW, hold=%um)\n",
+                            Console.printf("[Scheduler] ArmCutoff COUNTING (wout=%.1fW <= %.1fW, hold=%um)\n",
                                           static_cast<double>(wout),
                                           static_cast<double>(_armCfg.cutoffW),
                                           static_cast<unsigned>(_armCfg.holdMin));
@@ -451,7 +452,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                             _armState           = ArmState::ARMED;
                             _armCountingSinceMs = 0;
                             _armRemainSec       = 0;
-                            Serial.printf("[Scheduler] ArmCutoff resumed ARMED (wout=%.1fW > %.1fW)\n",
+                            Console.printf("[Scheduler] ArmCutoff resumed ARMED (wout=%.1fW > %.1fW)\n",
                                           static_cast<double>(wout),
                                           static_cast<double>(_armCfg.cutoffW));
                         } else {
@@ -463,7 +464,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                                 _armState           = ArmState::IDLE;
                                 _armCountingSinceMs = 0;
                                 _armRemainSec       = 0;
-                                Serial.println("[Scheduler] ArmCutoff hold expired -> power OFF");
+                                Console.println("[Scheduler] ArmCutoff hold expired -> power OFF");
                             } else {
                                 _armRemainSec = (targetMs - elapsedMs + 999UL) / 1000UL;
                             }
@@ -508,7 +509,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                         }
                         triggerPowerOff = true;
                         task.activeSinceMs = 0;
-                        Serial.printf("[Scheduler] Cond task #%lu triggered (val=%.2f) -> power OFF\n",
+                        Console.printf("[Scheduler] Cond task #%lu triggered (val=%.2f) -> power OFF\n",
                                       static_cast<unsigned long>(task.id), curVal);
                     }
                 }
@@ -543,7 +544,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                             if (matchStart && weekdayMatches(task.repeatType, task.weekDays, tmNow.tm_wday)) {
                                 triggerPowerOn = true;
                                 powerOnSource  = EventSource::SCHEDULE;
-                                Serial.printf("[Scheduler] Timer ON #%lu fired\n",
+                                Console.printf("[Scheduler] Timer ON #%lu fired\n",
                                               static_cast<unsigned long>(task.id));
                                 if (task.repeatType == RepeatType::ONCE) {
                                     task.enabled = false;
@@ -554,7 +555,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                             if (matchEnd && weekdayMatches(task.repeatType, task.weekDays, tmNow.tm_wday)) {
                                 if (!triggerPowerOff) powerOffSource = EventSource::SCHEDULE;
                                 triggerPowerOff = true;
-                                Serial.printf("[Scheduler] Timer OFF #%lu fired\n",
+                                Console.printf("[Scheduler] Timer OFF #%lu fired\n",
                                               static_cast<unsigned long>(task.id));
                                 if (task.repeatType == RepeatType::ONCE) {
                                     task.enabled = false;
@@ -575,7 +576,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                                 } else {
                                     task.started = true;
                                 }
-                                Serial.printf("[Scheduler] Period #%lu start -> power ON\n",
+                                Console.printf("[Scheduler] Period #%lu start -> power ON\n",
                                               static_cast<unsigned long>(task.id));
                             }
                             if (matchEnd) {
@@ -588,7 +589,7 @@ void Scheduler::tick(const PsuTelemetry& telem, bool timeSynced, int16_t tzOffse
                                 if (weekdayMatches(task.repeatType, task.weekDays, endWday)) {
                                     if (!triggerPowerOff) powerOffSource = EventSource::SCHEDULE;
                                     triggerPowerOff = true;
-                                    Serial.printf("[Scheduler] Period #%lu end -> power OFF\n",
+                                    Console.printf("[Scheduler] Period #%lu end -> power OFF\n",
                                                   static_cast<unsigned long>(task.id));
                                     if (task.repeatType == RepeatType::ONCE) {
                                         task.enabled = false;

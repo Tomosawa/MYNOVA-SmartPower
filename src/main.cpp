@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "LogBuffer.h"
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -70,7 +71,7 @@ int64_t currentEpochSec() {
 void postAppEvent(const AppEvent& ev) {
     if (!gEventQueue) return;
     if (xQueueSend(gEventQueue, &ev, pdMS_TO_TICKS(50)) != pdTRUE) {
-        Serial.printf("[Main] Event queue full, dropped event type=%u\n",
+        Console.printf("[Main] Event queue full, dropped event type=%u\n",
                       static_cast<unsigned>(ev.type));
     }
 }
@@ -91,8 +92,8 @@ void executePowerCommand(bool on, EventSource src, bool fromSchedule) {
                              : (fromSchedule ? "Schedule" : "Web");
 
     if (on && gPmbus.isSafetyLatched()) {
-        Serial.printf("[Main] Blocked Power ON (%s): safety latched\n", srcStr);
-        gDisplay.showToast("Latched! Unlatch first", 3000);
+        Console.printf("[Main] Blocked Power ON (%s): safety latched\n", srcStr);
+        gDisplay.showToastLang("已锁存 请先解锁", "Latched! Unlatch first", 3000);
         gImmediateSync = true;
         return;
     }
@@ -103,11 +104,12 @@ void executePowerCommand(bool on, EventSource src, bool fromSchedule) {
 
     if (fromSchedule) {
         if (src == EventSource::ARM_CUTOFF) {
-            gDisplay.showToast("ArmCutoff: OFF", 2500);
+            gDisplay.showToastLang("回落自动关机", "ArmCutoff: OFF", 2500);
         } else if (src == EventSource::COUNTDOWN) {
-            gDisplay.showToast("Countdown: OFF", 2500);
+            gDisplay.showToastLang("倒计时关机", "Countdown: OFF", 2500);
         } else {
-            gDisplay.showToast(on ? "Schedule: ON" : "Schedule: OFF");
+            gDisplay.showToastLang(on ? "定时任务: 开" : "定时任务: 关",
+                                   on ? "Schedule: ON" : "Schedule: OFF");
         }
     }
 
@@ -179,7 +181,11 @@ void buttonTaskFunc(void* /*arg*/) {
                         b.longFired = false;
                     } else if (!suppressSingle) {
                         if (!b.longFired) {
-                            if (b.pendingClick && (nowMs - b.lastReleaseMs) <= DOUBLE_CLICK_MS) {
+                            if (b.id == ButtonId::LEFT) {
+                                // Left (SET) fires SINGLE_CLICK immediately on release (0ms latency)
+                                // so 3-tap power confirmation counts 1 -> 2 -> 3 cleanly at any speed.
+                                postButtonEvent(b.id, ButtonAction::SINGLE_CLICK);
+                            } else if (b.pendingClick && (nowMs - b.lastReleaseMs) <= DOUBLE_CLICK_MS) {
                                 b.pendingClick = false;
                                 postButtonEvent(b.id, ButtonAction::DOUBLE_CLICK);
                             } else {
@@ -242,7 +248,7 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
     // Subscribe PmbusTask to TWDT so I2C lockups or safety-task hangs trigger recovery
     const esp_err_t wdtErr = esp_task_wdt_add(nullptr);
     if (wdtErr != ESP_OK && wdtErr != ESP_ERR_INVALID_ARG) {
-        Serial.printf("[PmbusTask] Warning: esp_task_wdt_add failed (%d)\n", static_cast<int>(wdtErr));
+        Console.printf("[PmbusTask] Warning: esp_task_wdt_add failed (%d)\n", static_cast<int>(wdtErr));
     }
 
     bool     prevPowerOn            = false;
@@ -276,7 +282,7 @@ void pmbusSchedulerTaskFunc(void* /*arg*/) {
                 }
                 if (latchedLiveStreak >= 3 && !shutdownFailedReported) {
                     shutdownFailedReported = true;
-                    Serial.println("[Safety] SHUTDOWN_FAILED: 12V rail remained >= 1.0V for >= 3s while latched");
+                    Console.println("[Safety] SHUTDOWN_FAILED: 12V rail remained >= 1.0V for >= 3s while latched");
                     gEventLog.record(EventType::FAULT,
                                      "Safety",
                                      "SHUTDOWN_FAILED: 12V rail stuck ON",
@@ -484,6 +490,7 @@ void handleAppEvent(const AppEvent& ev) {
             gNet.applyWifiConfig(cfg.wifi);
             gNet.applyNtpConfig(cfg.ntp);
             gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec, cfg.armCutoff.enabled);
+            gMqtt.setDeviceName(cfg.wifi.hostname);
             gMqtt.applyConfig(cfg.mqtt);
             gWeb.applyAuthConfig(cfg.auth);
             gImmediateSync = true;
@@ -492,7 +499,7 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::TASKS_CHANGED: {
             if (!gConfigStore.saveTasks(gScheduler.getPeriodTasks(), gScheduler.getCondTasks())) {
-                Serial.println("[Main] Warning: failed to persist scheduled tasks to NVS");
+                Console.println("[Main] Warning: failed to persist scheduled tasks to NVS");
             }
             break;
         }
@@ -505,9 +512,9 @@ void handleAppEvent(const AppEvent& ev) {
             if (wasLatched) {
                 const char* srcStr = (ev.source != EventSource::UNKNOWN) ? eventSourceToStr(ev.source) : "Web";
                 gEventLog.record(EventType::SAFETY_UNLATCH, srcStr, "Safety latch cleared", currentEpochSec());
-                gDisplay.showToast("Safety Unlatched", 2200);
+                gDisplay.showToastLang("已解除安全锁存", "Safety Unlatched", 2200);
             } else {
-                gDisplay.showToast("Faults Cleared");
+                gDisplay.showToastLang("已清除故障", "Faults Cleared");
             }
             gImmediateSync = true;
             break;
@@ -517,8 +524,9 @@ void handleAppEvent(const AppEvent& ev) {
             const PsuTelemetry t = gPmbus.getTelemetry();
             gDisplay.setSafetyLatched(t.safetyLatched, t.safetyTripReason);
             gDisplay.notifyPowerChange(false);
-            gDisplay.notifyAlert("SAFETY TRIP!",
-                                 t.safetyTripReason[0] != '\0' ? t.safetyTripReason : "Protection Tripped");
+            gDisplay.notifyAlertLang("安全保护跳闸!",
+                                     "SAFETY TRIP!",
+                                     t.safetyTripReason[0] != '\0' ? t.safetyTripReason : "Protection Tripped");
             gImmediateSync = true;
             break;
         }
@@ -531,9 +539,9 @@ void handleAppEvent(const AppEvent& ev) {
             const char* srcStr = (ev.source != EventSource::UNKNOWN) ? eventSourceToStr(ev.source) : "Web";
             if (wasLatched) {
                 gEventLog.record(EventType::SAFETY_UNLATCH, srcStr, "Safety latch cleared", currentEpochSec());
-                gDisplay.showToast("Safety Unlatched", 2200);
+                gDisplay.showToastLang("已解除安全锁存", "Safety Unlatched", 2200);
             } else {
-                gDisplay.showToast("Faults Cleared");
+                gDisplay.showToastLang("已清除故障", "Faults Cleared");
             }
             gImmediateSync = true;
             break;
@@ -552,7 +560,9 @@ void handleAppEvent(const AppEvent& ev) {
             });
             gScheduler.setArmCutoffConfig(armCfg);
             gMqtt.syncRuntimeConfig(acAutoOn, offOnSec, armCfg.enabled);
-            gDisplay.showToast(en ? "ArmCutoff: ON" : "ArmCutoff: OFF", 1800);
+            gDisplay.showToastLang(en ? "回落断电: 开" : "回落断电: 关",
+                                   en ? "ArmCutoff: ON" : "ArmCutoff: OFF",
+                                   1800);
             gImmediateSync = true;
             break;
         }
@@ -569,7 +579,7 @@ void handleAppEvent(const AppEvent& ev) {
         case AppEventType::ENERGY_RESET: {
             gPmbus.resetEnergy();
             gConfigStore.saveEnergy(0.0, 0.0, true);
-            gDisplay.showToast("Energy Reset");
+            gDisplay.showToastLang("电量统计已清零", "Energy Reset");
             gImmediateSync = true;
             break;
         }
@@ -588,24 +598,28 @@ void handleAppEvent(const AppEvent& ev) {
 
         case AppEventType::SAFETY_ALERT: {
             const PsuTelemetry t = gPmbus.getTelemetry();
-            const char* title  = "PSU FAULT";
-            const char* detail = t.faultText;
+            const char* zhTitle = "电源故障告警";
+            const char* enTitle = "PSU FAULT";
+            const char* detail  = t.faultText;
             if (ev.arg1 & 0x08) {
-                title  = "SHUTDOWN FAIL!";
-                detail = "12V rail stuck ON";
+                zhTitle = "关机失败告警!";
+                enTitle = "SHUTDOWN FAIL!";
+                detail  = "12V rail stuck ON";
             } else if (ev.arg1 & 0x01) {
-                title = "OVER TEMP!";
+                zhTitle = "温度过高!";
+                enTitle = "OVER TEMP!";
             } else if (ev.arg1 & 0x02) {
-                title = "FAN STALL!";
+                zhTitle = "风扇停转!";
+                enTitle = "FAN STALL!";
             }
-            gDisplay.notifyAlert(title, detail);
+            gDisplay.notifyAlertLang(zhTitle, enTitle, detail);
             gImmediateSync = true;
             break;
         }
 
         case AppEventType::WIFI_AP_RECOVERY: {
             gNet.startApRecovery();
-            gDisplay.showToast("AP Rescue Enabled", 3000);
+            gDisplay.showToastLang("已强制开启热点", "Hotspot Rescue ON", 3000);
             break;
         }
 
@@ -623,11 +637,8 @@ void handleAppEvent(const AppEvent& ev) {
                 gEventLog.record(EventType::POWER_OFF, srcStr, detail, currentEpochSec());
             }
             gConfigStore.saveEnergy(t.kwhIn, t.kwhOut, true);
-            gDisplay.showToast("Rebooting...", 1500);
-            gDisplay.update(gPmbus.getTelemetry(), gNet.getStatus(), gMqtt.getStatus(),
-                            gScheduler.getCountdownRemaining(), gNet.isTimeSynced(),
-                            gScheduler.getArmState(), gScheduler.getArmCutoffRemainingSec());
-            Serial.flush();
+            gDisplay.showToastLang("正在重启设备...", "Rebooting...", 1500, true);
+            Console.flush();
             vTaskDelay(pdMS_TO_TICKS(500));
             ESP.restart();
             break;
@@ -651,11 +662,8 @@ void handleAppEvent(const AppEvent& ev) {
             gPmbus.resetEnergy();
             gEventLog.clear(true);
             gConfigStore.factoryReset();
-            gDisplay.showToast("Factory Reset...", 1500);
-            gDisplay.update(gPmbus.getTelemetry(), gNet.getStatus(), gMqtt.getStatus(),
-                            gScheduler.getCountdownRemaining(), gNet.isTimeSynced(),
-                            gScheduler.getArmState(), gScheduler.getArmCutoffRemainingSec());
-            Serial.flush();
+            gDisplay.showToastLang("恢复出厂中...", "Factory Reset...", 1500, true);
+            Console.flush();
             vTaskDelay(pdMS_TO_TICKS(600));
             ESP.restart();
             break;
@@ -665,8 +673,8 @@ void handleAppEvent(const AppEvent& ev) {
             const esp_partition_t* factoryPart = esp_partition_find_first(
                 ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
             if (!factoryPart) {
-                Serial.println("[Main] Boot Rescue ignored: no factory partition");
-                gDisplay.showToast("No Rescue Slot!", 2500);
+                Console.println("[Main] Boot Rescue ignored: no factory partition");
+                gDisplay.showToastLang("无救援分区!", "No Rescue Slot!", 2500);
                 break;
             }
             const PsuTelemetry t = gPmbus.getTelemetry();
@@ -684,18 +692,15 @@ void handleAppEvent(const AppEvent& ev) {
             gConfigStore.saveEnergy(t.kwhIn, t.kwhOut, true);
             const esp_err_t err = esp_ota_set_boot_partition(factoryPart);
             if (err != ESP_OK) {
-                Serial.printf("[Main] esp_ota_set_boot_partition(factory) failed (%d)\n",
+                Console.printf("[Main] esp_ota_set_boot_partition(factory) failed (%d)\n",
                               static_cast<int>(err));
-                gDisplay.showToast("Rescue Boot Err", 2500);
+                gDisplay.showToastLang("进救援失败", "Rescue Boot Err", 2500);
                 break;
             }
             gEventLog.record(EventType::BOOT, srcStr, "Boot Rescue Mode", currentEpochSec());
-            Serial.println("[Main] Boot partition set to factory -> restarting into Rescue Mode");
-            gDisplay.showToast("Booting Rescue...", 1500);
-            gDisplay.update(gPmbus.getTelemetry(), gNet.getStatus(), gMqtt.getStatus(),
-                            gScheduler.getCountdownRemaining(), gNet.isTimeSynced(),
-                            gScheduler.getArmState(), gScheduler.getArmCutoffRemainingSec());
-            Serial.flush();
+            Console.println("[Main] Boot partition set to factory -> restarting into Rescue Mode");
+            gDisplay.showToastLang("进入救援模式...", "Booting Rescue...", 1500, true);
+            Console.flush();
             vTaskDelay(pdMS_TO_TICKS(500));
             ESP.restart();
             break;
@@ -743,17 +748,31 @@ void setupWatchdog() {
 }  // namespace
 
 void setup() {
-    Serial.begin(115200);
+    Console.begin(115200);
     gBootMs = millis();
 
     const esp_reset_reason_t reason = esp_reset_reason();
-    Serial.println();
-    Serial.printf("=== MYNOVA-SmartPower v%s (%dMB Flash) ===\n",
+    Console.println();
+    Console.printf("=== MYNOVA-SmartPower v%s (%dMB Flash) ===\n",
                   MYNOVA_FW_VERSION, MYNOVA_FLASH_MB);
-    Serial.printf("[Boot] Reset reason: %s (%d), Free heap: %lu B\n",
+    Console.printf("[Boot] Reset reason: %s (%d), Free heap: %lu B\n",
                   resetReasonToStr(static_cast<int>(reason)),
                   static_cast<int>(reason),
                   static_cast<unsigned long>(ESP.getFreeHeap()));
+
+    // Inspect flash coredump partition once at boot on Core 1 so /api/crash is zero-I/O
+    LogBuffer::refreshCrashSummary();
+    {
+        const CrashSummary cs = LogBuffer::getCrashSummary();
+        if (cs.hasCrash) {
+            Console.printf("[Crash] Stored CoreDump (%lu B, valid=%d): task=%s pc=0x%08lX %s\n",
+                           static_cast<unsigned long>(cs.imageSize),
+                           cs.valid ? 1 : 0,
+                           cs.taskName[0] ? cs.taskName : "?",
+                           static_cast<unsigned long>(cs.excPc),
+                           cs.panicReason[0] ? cs.panicReason : "");
+        }
+    }
 
     gEventQueue = xQueueCreate(32, sizeof(AppEvent));
 
@@ -770,7 +789,7 @@ void setup() {
     const EnergyStats energy = gConfigStore.getEnergy();
 
     // 2. Initialize OLED display early for immediate visual feedback
-    gDisplay.begin(cfg.display);
+    gDisplay.begin(cfg.display, cfg.wifi.hostname);
     gDisplay.setAcAutoOn(cfg.acAutoOn);
     gDisplay.setStaEnabled(cfg.wifi.staEnabled);
     gDisplay.setFanTargetPct(cfg.fanTargetPct);
@@ -788,7 +807,7 @@ void setup() {
             savedLatched) {
             gPmbus.restoreSafetyLatch(true, savedLatchReason);
             gDisplay.setSafetyLatched(true, savedLatchReason);
-            Serial.printf("[Boot] Restored persisted safety latch: %s\n", savedLatchReason);
+            Console.printf("[Boot] Restored persisted safety latch: %s\n", savedLatchReason);
         }
     }
 
@@ -862,12 +881,16 @@ void setup() {
         gDisplay.setStaEnabled(updated.wifi.staEnabled);
         gNet.applyWifiConfig(updated.wifi);
         if (staEn) {
-            gDisplay.showToast(updated.wifi.staSsid[0] != '\0' ? "WiFi STA: ON" : "STA ON (No SSID)", 1800);
+            gDisplay.showToastLang(updated.wifi.staSsid[0] != '\0' ? "家庭WiFi: 开" : "WiFi开(未设名称)",
+                                   updated.wifi.staSsid[0] != '\0' ? "Home WiFi: ON" : "WiFi ON (No SSID)",
+                                   1800);
         } else if (apForced) {
-            gDisplay.showToast("STA OFF (AP ON)", 2000);
+            gDisplay.showToastLang("WiFi关(热点已开)", "WiFi OFF (AP ON)", 2000);
         } else {
             const bool apNow = gNet.getStatus().apActive;
-            gDisplay.showToast(apNow ? "STA OFF (AP Kept)" : "WiFi STA: OFF", 1800);
+            gDisplay.showToastLang(apNow ? "WiFi关(保留热点)" : "家庭WiFi: 关",
+                                   apNow ? "WiFi OFF (AP Kept)" : "Home WiFi: OFF",
+                                   1800);
         }
         gImmediateSync = true;
     };
@@ -875,10 +898,18 @@ void setup() {
         gNet.setApEnabled(apEn);
         const bool nowActive = gNet.getStatus().apActive;
         if (apEn) {
-            gDisplay.showToast(nowActive ? "AP Enabled" : "AP Start Failed", 1800);
+            gDisplay.showToastLang(nowActive ? "设备热点已开启" : "热点开启失败",
+                                   nowActive ? "Hotspot ON" : "Hotspot Failed",
+                                   1800);
         } else {
-            gDisplay.showToast(!nowActive ? "AP Disabled" : "AP Kept: No STA", 2000);
+            gDisplay.showToastLang(!nowActive ? "设备热点已关闭" : "未连WiFi 保留热点",
+                                   !nowActive ? "Hotspot OFF" : "AP Kept: No WiFi",
+                                   2000);
         }
+        gImmediateSync = true;
+    };
+    gDisplay.onLanguageCommit = [](DisplayLang lang) {
+        gConfigStore.updateConfig([lang](AppConfig& c) { c.display.lang = lang; });
         gImmediateSync = true;
     };
     gDisplay.onFaultClearRequest = []() {
@@ -997,7 +1028,7 @@ void setup() {
         ev.source = EventSource::HA;
         postAppEvent(ev);
     };
-    gMqtt.begin(cfg.mqtt, deviceId);
+    gMqtt.begin(cfg.mqtt, deviceId, cfg.wifi.hostname);
     gMqtt.syncRuntimeConfig(cfg.acAutoOn, cfg.display.offOnSec, cfg.armCutoff.enabled);
 
     // 8. Initialize Web Server (PROGMEM gzipped UI + REST + SSE + Web OTA + EventLog)
@@ -1024,18 +1055,18 @@ void setup() {
     const bool genuineAcPowerOn = (reason == ESP_RST_POWERON || reason == ESP_RST_EXT);
     if (cfg.acAutoOn) {
         if (!genuineAcPowerOn) {
-            Serial.printf("[Boot] AC Auto Power-On skipped (reset=%s, requires POWERON/EXT)\n",
+            Console.printf("[Boot] AC Auto Power-On skipped (reset=%s, requires POWERON/EXT)\n",
                           resetReasonToStr(static_cast<int>(reason)));
         } else if (gPmbus.isSafetyLatched()) {
-            Serial.println("[Boot] AC Auto Power-On blocked by persisted safety latch");
+            Console.println("[Boot] AC Auto Power-On blocked by persisted safety latch");
         } else {
-            Serial.println("[Boot] AC Auto Power-On enabled (genuine AC power-on) -> powering ON PSU");
+            Console.println("[Boot] AC Auto Power-On enabled (genuine AC power-on) -> powering ON PSU");
             gPmbus.powerOn();
             gEventLog.record(EventType::POWER_ON, "ACAuto", "Boot AC Auto Power-On", 0);
         }
     }
 
-    Serial.println("[Boot] All subsystems started cleanly");
+    Console.println("[Boot] All subsystems started cleanly");
 }
 
 void loop() {
@@ -1053,9 +1084,9 @@ void loop() {
             otaState == ESP_OTA_IMG_PENDING_VERIFY) {
             const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
             if (err == ESP_OK) {
-                Serial.println("[OTA] Running image marked valid (rollback cancelled)");
+                Console.println("[OTA] Running image marked valid (rollback cancelled)");
             } else {
-                Serial.printf("[OTA] Warning: esp_ota_mark_app_valid_cancel_rollback failed (%d)\n",
+                Console.printf("[OTA] Warning: esp_ota_mark_app_valid_cancel_rollback failed (%d)\n",
                               static_cast<int>(err));
             }
         }

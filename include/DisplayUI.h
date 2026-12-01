@@ -15,8 +15,8 @@ public:
     DisplayUI();
     ~DisplayUI();
 
-    // Initialize I2C0 (Wire) and SSD1306 OLED with initial DisplayConfig.
-    bool begin(const DisplayConfig& cfg);
+    // Initialize I2C0 (Wire) and SSD1306 OLED with initial DisplayConfig and optional boot hostname.
+    bool begin(const DisplayConfig& cfg, const char* bootHostname = nullptr);
 
     // Apply updated display configuration (brightness, timeouts, screensaver, night mode).
     void applyConfig(const DisplayConfig& cfg);
@@ -42,7 +42,12 @@ public:
                       const MqttStatus& mqtt);
     void notifyPowerChange(bool powerOn);
     void notifyAlert(const char* title, const char* detail);
+    void notifyAlertLang(const char* zhTitle, const char* enTitle, const char* detail);
     void showToast(const char* msg, uint16_t durationMs = 2000);
+    void showToastLang(const char* zhMsg,
+                       const char* enMsg,
+                       uint16_t durationMs = 2000,
+                       bool flushImmediate = false);
 
     // Main loop tick (~60 Hz during animation, dirty/1-2 Hz idle, 0 Hz I2C in SLEEP).
     // PsuTelemetry carries v2.1 ratedPowerW, sessionWh, peakW, safetyLatched, safetyTripReason.
@@ -65,6 +70,7 @@ public:
     std::function<void(bool acAutoOn)>    onAcAutoOnCommit;
     std::function<void(bool staEnabled)>  onStaToggleRequest;
     std::function<void(bool apEnabled)>   onApToggleRequest;
+    std::function<void(DisplayLang lang)> onLanguageCommit;
     std::function<void()>                 onFaultClearRequest;
     std::function<void()>                 onSafetyUnlatchRequest;
     std::function<void()>                 onRebootRequest;

@@ -11,6 +11,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+#include "ConfigStore.h"
 #include "PinConfig.h"
 
 namespace mynova {
@@ -21,7 +22,7 @@ namespace {
 constexpr int16_t DISP_W        = 128;
 constexpr int16_t DISP_H        = 64;
 constexpr int16_t STATUS_BAR_H  = 11;
-constexpr uint8_t NUM_PAGES     = 4;
+constexpr uint8_t NUM_PAGES     = 5;
 constexpr uint8_t SPARK_SAMPLES = 60;
 
 // Timing constants
@@ -54,6 +55,7 @@ enum MenuItem : uint8_t {
     MENU_AC_AUTO_ON,
     MENU_WIFI_STA,
     MENU_AP_HOTSPOT,
+    MENU_LANGUAGE,
     MENU_CLEAR_FAULTS,
     MENU_SLEEP_NOW,
     MENU_REBOOT,
@@ -61,9 +63,10 @@ enum MenuItem : uint8_t {
     MENU_COUNT
 };
 
-constexpr uint8_t MENU_VISIBLE_ROWS = 4;
-constexpr int16_t MENU_ROW_H        = 12;
-constexpr int16_t MENU_TOP_Y        = 13;
+constexpr uint8_t MENU_VISIBLE_ROWS = 3;
+constexpr int16_t MENU_ROW_H        = 16;
+constexpr int16_t MENU_BOX_H        = 15;
+constexpr int16_t MENU_TOP_Y        = 14;
 
 // RAII wrapper for FreeRTOS recursive mutex
 class RecursiveLock {
@@ -224,16 +227,60 @@ struct DeferredAction {
         AC_AUTO_ON,
         STA_TOGGLE,
         AP_TOGGLE,
+        LANGUAGE,
         FAULT_CLEAR,
         SAFETY_UNLATCH,
         REBOOT,
         BOOT_RESCUE
     };
-    Type     type   = Type::NONE;
-    bool     bVal   = false;
-    uint8_t  u8Val  = 0;
-    uint16_t u16Val = 0;
+    Type        type    = Type::NONE;
+    bool        bVal    = false;
+    uint8_t     u8Val   = 0;
+    uint16_t    u16Val  = 0;
+    DisplayLang langVal = DisplayLang::ZH;
 };
+
+bool hasNonAsciiUtf8(const char* s) {
+    if (!s) return false;
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        if (static_cast<uint8_t>(s[i]) >= 0x80u) return true;
+    }
+    return false;
+}
+
+void popUtf8Char(char* buf, size_t& len) {
+    if (len == 0) return;
+    while (len > 0 && (static_cast<uint8_t>(buf[len - 1]) & 0xC0u) == 0x80u) {
+        --len;
+    }
+    if (len > 0) --len;
+    buf[len] = '\0';
+}
+
+template <typename U8g2T>
+void truncateUtf8ToWidth(U8g2T& u8g2, char* buf, size_t bufSize, int16_t maxW, bool addEllipsis) {
+    if (!buf || bufSize == 0 || maxW <= 0) return;
+    if (static_cast<int16_t>(u8g2.getUTF8Width(buf)) <= maxW) return;
+
+    size_t len = std::strlen(buf);
+    while (len > 0 && static_cast<int16_t>(u8g2.getUTF8Width(buf)) > maxW) {
+        popUtf8Char(buf, len);
+    }
+    if (addEllipsis && bufSize >= 4) {
+        while (len > 0) {
+            if (len + 2 < bufSize) {
+                buf[len]     = '.';
+                buf[len + 1] = '.';
+                buf[len + 2] = '\0';
+                if (static_cast<int16_t>(u8g2.getUTF8Width(buf)) <= maxW) {
+                    return;
+                }
+                buf[len] = '\0';
+            }
+            popUtf8Char(buf, len);
+        }
+    }
+}
 
 }  // namespace
 
@@ -283,7 +330,9 @@ struct DisplayUI::Impl {
     float   menuCursorY       = 0.0f;  // Smoothed highlight box Y (relative to MENU_TOP_Y)
     float   menuCursorW       = 72.0f; // Smoothed highlight box width
 
-    // Confirmation state for safe 2-step PSU power, reboot & rescue boot
+    // Confirmation state for safe 3-step PSU power, reboot & rescue boot
+    uint8_t  powerConfirmStep     = 0;
+    bool     powerConfirmTargetOn = false;
     uint32_t powerConfirmUntilMs  = 0;
     uint32_t rebootConfirmUntilMs = 0;
     uint32_t rescueConfirmUntilMs = 0;
@@ -320,15 +369,17 @@ struct DisplayUI::Impl {
     char     lastBssid[18]    = "";
     bool     lastMqttConn     = false;
 
-    // Toast & Alert overlays
-    char     toastMsg[40]     = "";
+    // Toast & Alert overlays (sized generously for 3-byte UTF-8 Chinese strings)
+    char     toastMsg[64]     = "";
     uint32_t toastUntilMs     = 0;
     float    toastY           = 66.0f;
 
-    char     alertTitle[32]   = "";
+    char     alertTitle[48]   = "";
     char     alertDetail[64]  = "";
     uint32_t alertUntilMs     = 0;
-    float    alertY           = -36.0f;
+    float    alertY           = -38.0f;
+
+    bool isZh() const { return cfg.lang != DisplayLang::EN; }
 
     Impl() {
         mutex = xSemaphoreCreateRecursiveMutex();
@@ -382,7 +433,8 @@ struct DisplayUI::Impl {
         toastUntilMs    = 0;
         toastY          = 66.0f;
         alertUntilMs    = 0;
-        alertY          = -36.0f;
+        alertY          = -38.0f;
+        powerConfirmStep     = 0;
         powerConfirmUntilMs  = 0;
         rebootConfirmUntilMs = 0;
         rescueConfirmUntilMs = 0;
@@ -418,6 +470,7 @@ struct DisplayUI::Impl {
     }
 
     void openMenuLocked(const PsuTelemetry& telem) {
+        powerConfirmStep     = 0;
         powerConfirmUntilMs  = 0;
         rebootConfirmUntilMs = 0;
         rescueConfirmUntilMs = 0;
@@ -440,17 +493,21 @@ struct DisplayUI::Impl {
     // Immediate blocking banner draw for pre-reboot / factory-reset toasts
     // (main.cpp calls vTaskDelay + ESP.restart right after showToast without returning to loop())
     void flushImmediateNoticeLocked(const char* msg) {
-        if (!initialized || !status.screenOn || status.state == DisplayState::SLEEP) {
+        if (!initialized || !status.screenOn || status.state == DisplayState::SLEEP || !msg) {
             return;
         }
         u8g2.clearBuffer();
         u8g2.setDrawColor(1);
         u8g2.setFontMode(1);
-        u8g2.drawRFrame(6, 18, 116, 28, 3);
-        u8g2.setFont(u8g2_font_6x10_tf);
-        const int16_t w = static_cast<int16_t>(u8g2.getStrWidth(msg));
-        const int16_t x = clampi16(static_cast<int16_t>((DISP_W - w) / 2), 10, 110);
-        u8g2.drawStr(x, 36, msg);
+        u8g2.drawRFrame(4, 18, 120, 28, 3);
+        const bool useZh = isZh() || hasNonAsciiUtf8(msg);
+        u8g2.setFont(useZh ? u8g2_font_wqy12_t_gb2312 : u8g2_font_6x10_tf);
+        char buf[64];
+        copyStr(buf, sizeof(buf), msg);
+        truncateUtf8ToWidth(u8g2, buf, sizeof(buf), 112, true);
+        const int16_t w = static_cast<int16_t>(u8g2.getUTF8Width(buf));
+        const int16_t x = clampi16(static_cast<int16_t>((DISP_W - w) / 2), 8, 110);
+        u8g2.drawUTF8(x, useZh ? 36 : 35, buf);
         u8g2.sendBuffer();
     }
 
@@ -709,7 +766,7 @@ struct DisplayUI::Impl {
                 u8g2.drawStr(51 + ox, 8 + oy, "FAULT");
             }
         } else {
-            const int16_t startX = 53 + ox;
+            const int16_t startX = 49 + ox;
             const int16_t dotY   = 5 + oy;
             for (uint8_t i = 0; i < NUM_PAGES; ++i) {
                 const int16_t px = static_cast<int16_t>(startX + i * 7);
@@ -740,21 +797,39 @@ struct DisplayUI::Impl {
         u8g2.setDrawColor(1);
         u8g2.setFontMode(1);
 
+        const bool zh = isZh();
+
         if (!telem.online) {
-            u8g2.setFont(u8g2_font_7x13B_tr);
-            const char* t1 = "PSU OFFLINE";
-            const int16_t w1 = static_cast<int16_t>(u8g2.getStrWidth(t1));
-            u8g2.drawRFrame(baseX + (DISP_W - w1) / 2 - 6, 20 + oy, w1 + 12, 18, 3);
-            u8g2.drawStr(baseX + (DISP_W - w1) / 2, 34 + oy, t1);
+            if (zh) {
+                u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+                const char*   t1 = "电源未连接";
+                const int16_t w1 = static_cast<int16_t>(u8g2.getUTF8Width(t1));
+                u8g2.drawRFrame(baseX + (DISP_W - w1) / 2 - 6, 17 + oy, w1 + 12, 18, 3);
+                u8g2.drawUTF8(baseX + (DISP_W - w1) / 2, 30 + oy, t1);
 
-            u8g2.setFont(u8g2_font_5x7_tf);
-            const char* t2 = "Check PMBus I2C (0x58)";
-            const int16_t w2 = static_cast<int16_t>(u8g2.getStrWidth(t2));
-            u8g2.drawStr(baseX + (DISP_W - w2) / 2, 49 + oy, t2);
+                const char*   t2 = "请检查电源/PMBus";
+                const int16_t w2 = static_cast<int16_t>(u8g2.getUTF8Width(t2));
+                u8g2.drawUTF8(baseX + (DISP_W - w2) / 2, 47 + oy, t2);
 
-            const char* t3 = "Hold SET: Menu  >: Next";
-            const int16_t w3 = static_cast<int16_t>(u8g2.getStrWidth(t3));
-            u8g2.drawStr(baseX + (DISP_W - w3) / 2, 60 + oy, t3);
+                const char*   t3 = "长按SET菜单 >切页";
+                const int16_t w3 = static_cast<int16_t>(u8g2.getUTF8Width(t3));
+                u8g2.drawUTF8(baseX + (DISP_W - w3) / 2, 60 + oy, t3);
+            } else {
+                u8g2.setFont(u8g2_font_7x13B_tr);
+                const char*   t1 = "PSU OFFLINE";
+                const int16_t w1 = static_cast<int16_t>(u8g2.getStrWidth(t1));
+                u8g2.drawRFrame(baseX + (DISP_W - w1) / 2 - 6, 20 + oy, w1 + 12, 18, 3);
+                u8g2.drawStr(baseX + (DISP_W - w1) / 2, 34 + oy, t1);
+
+                u8g2.setFont(u8g2_font_5x7_tf);
+                const char*   t2 = "Check PMBus I2C (0x58)";
+                const int16_t w2 = static_cast<int16_t>(u8g2.getStrWidth(t2));
+                u8g2.drawStr(baseX + (DISP_W - w2) / 2, 49 + oy, t2);
+
+                const char*   t3 = "Hold SET: Menu  >: Next";
+                const int16_t w3 = static_cast<int16_t>(u8g2.getStrWidth(t3));
+                u8g2.drawStr(baseX + (DISP_W - w3) / 2, 60 + oy, t3);
+            }
             return;
         }
 
@@ -762,15 +837,22 @@ struct DisplayUI::Impl {
             if (safetyLatched) {
                 // Crisp 1px-outlined Safety Latch banner + truncated trip reason
                 const int16_t boxX = baseX + 2;
-                const int16_t boxY = 15 + oy;
+                const int16_t boxY = 14 + oy;
                 const int16_t boxW = 124;
-                const int16_t boxH = 32;
+                const int16_t boxH = 33;
                 u8g2.drawRFrame(boxX, boxY, boxW, boxH, 3);
 
-                u8g2.setFont(u8g2_font_6x10_tf);
-                const char* title = "SAFETY LATCH";
-                const int16_t tw  = static_cast<int16_t>(u8g2.getStrWidth(title));
-                u8g2.drawStr(baseX + (DISP_W - tw) / 2, 27 + oy, title);
+                if (zh) {
+                    u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+                    const char*   title = "安全保护锁存";
+                    const int16_t tw    = static_cast<int16_t>(u8g2.getUTF8Width(title));
+                    u8g2.drawUTF8(baseX + (DISP_W - tw) / 2, 28 + oy, title);
+                } else {
+                    u8g2.setFont(u8g2_font_6x10_tf);
+                    const char*   title = "SAFETY LATCH";
+                    const int16_t tw    = static_cast<int16_t>(u8g2.getStrWidth(title));
+                    u8g2.drawStr(baseX + (DISP_W - tw) / 2, 27 + oy, title);
+                }
 
                 u8g2.setFont(u8g2_font_5x7_tf);
                 const char* rawReason = (safetyTripReason[0] != '\0')
@@ -787,38 +869,70 @@ struct DisplayUI::Impl {
                 const int16_t rw = static_cast<int16_t>(u8g2.getStrWidth(reasonBuf));
                 u8g2.drawStr(baseX + (DISP_W - rw) / 2, 41 + oy, reasonBuf);
 
-                const char* hint = "Hold SET->Unlatch";
-                const int16_t hw = static_cast<int16_t>(u8g2.getStrWidth(hint));
-                u8g2.drawStr(baseX + (DISP_W - hw) / 2, 59 + oy, hint);
+                if (zh) {
+                    u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+                    const char*   hint = "长按SET进入解锁";
+                    const int16_t hw   = static_cast<int16_t>(u8g2.getUTF8Width(hint));
+                    u8g2.drawUTF8(baseX + (DISP_W - hw) / 2, 60 + oy, hint);
+                } else {
+                    const char*   hint = "Hold SET->Unlatch";
+                    const int16_t hw   = static_cast<int16_t>(u8g2.getStrWidth(hint));
+                    u8g2.drawStr(baseX + (DISP_W - hw) / 2, 59 + oy, hint);
+                }
                 return;
             }
 
             // Ultra-clean anti-burn-in Standby layout
-            u8g2.setFont(u8g2_font_7x13B_tr);
-            const char* lbl = "OFF";
-            const int16_t lw = static_cast<int16_t>(u8g2.getStrWidth(lbl));
-            u8g2.drawRFrame(baseX + (DISP_W - lw) / 2 - 12, 17 + oy, lw + 24, 19, 3);
-            u8g2.drawStr(baseX + (DISP_W - lw) / 2, 31 + oy, lbl);
+            if (zh) {
+                u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+                const char*   lbl = "待机 OFF";
+                const int16_t lw  = static_cast<int16_t>(u8g2.getUTF8Width(lbl));
+                u8g2.drawRFrame(baseX + (DISP_W - lw) / 2 - 8, 15 + oy, lw + 16, 18, 3);
+                u8g2.drawUTF8(baseX + (DISP_W - lw) / 2, 28 + oy, lbl);
 
-            u8g2.setFont(u8g2_font_6x10_tf);
-            char info[32];
-            std::snprintf(info, sizeof(info), "Vin:%.0fV  T:%.0fC", telem.vin, telem.temp[0]);
-            const int16_t iw = static_cast<int16_t>(u8g2.getStrWidth(info));
-            u8g2.drawStr(baseX + (DISP_W - iw) / 2, 48 + oy, info);
+                char info[48];
+                std::snprintf(info, sizeof(info), "输入:%.0fV  温:%.0fC", telem.vin, telem.temp[0]);
+                const int16_t iw = static_cast<int16_t>(u8g2.getUTF8Width(info));
+                u8g2.drawUTF8(baseX + (DISP_W - iw) / 2, 46 + oy, info);
 
-            u8g2.setFont(u8g2_font_5x7_tf);
-            char hint[32];
-            if (countdownSec > 0) {
-                char cd[16];
-                formatRuntime(countdownSec, cd, sizeof(cd));
-                std::snprintf(hint, sizeof(hint), "Timer: %s", cd);
-            } else if (telem.ratedPowerW > 0) {
-                std::snprintf(hint, sizeof(hint), "%uW  SET:On Hold:Menu", static_cast<unsigned>(telem.ratedPowerW));
+                char hint[48];
+                if (countdownSec > 0) {
+                    char cd[16];
+                    formatRuntime(countdownSec, cd, sizeof(cd));
+                    std::snprintf(hint, sizeof(hint), "定时: %s", cd);
+                } else {
+                    copyStr(hint, sizeof(hint), "3次SET开机 长按菜单");
+                }
+                truncateUtf8ToWidth(u8g2, hint, sizeof(hint), 124, false);
+                const int16_t hw = static_cast<int16_t>(u8g2.getUTF8Width(hint));
+                u8g2.drawUTF8(baseX + (DISP_W - hw) / 2, 60 + oy, hint);
             } else {
-                copyStr(hint, sizeof(hint), "SET:Power  Hold:Menu");
+                u8g2.setFont(u8g2_font_7x13B_tr);
+                const char*   lbl = "OFF";
+                const int16_t lw  = static_cast<int16_t>(u8g2.getStrWidth(lbl));
+                u8g2.drawRFrame(baseX + (DISP_W - lw) / 2 - 12, 17 + oy, lw + 24, 19, 3);
+                u8g2.drawStr(baseX + (DISP_W - lw) / 2, 31 + oy, lbl);
+
+                u8g2.setFont(u8g2_font_6x10_tf);
+                char info[32];
+                std::snprintf(info, sizeof(info), "Vin:%.0fV  T:%.0fC", telem.vin, telem.temp[0]);
+                const int16_t iw = static_cast<int16_t>(u8g2.getStrWidth(info));
+                u8g2.drawStr(baseX + (DISP_W - iw) / 2, 48 + oy, info);
+
+                u8g2.setFont(u8g2_font_5x7_tf);
+                char hint[32];
+                if (countdownSec > 0) {
+                    char cd[16];
+                    formatRuntime(countdownSec, cd, sizeof(cd));
+                    std::snprintf(hint, sizeof(hint), "Timer: %s", cd);
+                } else if (telem.ratedPowerW > 0) {
+                    std::snprintf(hint, sizeof(hint), "%uW 3xSET:On Hold:Menu", static_cast<unsigned>(telem.ratedPowerW));
+                } else {
+                    copyStr(hint, sizeof(hint), "3xSET:Power Hold:Menu");
+                }
+                const int16_t hw = static_cast<int16_t>(u8g2.getStrWidth(hint));
+                u8g2.drawStr(baseX + (DISP_W - hw) / 2, 60 + oy, hint);
             }
-            const int16_t hw = static_cast<int16_t>(u8g2.getStrWidth(hint));
-            u8g2.drawStr(baseX + (DISP_W - hw) / 2, 60 + oy, hint);
             return;
         }
 
@@ -1099,22 +1213,22 @@ struct DisplayUI::Impl {
 
         const bool hasMeshInfo = wifi.staConnected && (wifi.bssid[0] != '\0');
 
-        // Row 1: STA SSID (+ RSSI when no separate Mesh line)
-        u8g2.setFont(u8g2_font_6x10_tf);
-        char row1[32];
+        // Row 1: Home WiFi SSID (+ RSSI when no separate Mesh line; UTF-8 safe for Chinese SSIDs)
+        const bool zh = isZh();
+        char row1[48];
         if (wifi.staConnected) {
-            if (hasMeshInfo) {
-                std::snprintf(row1, sizeof(row1), "STA:%.16s", wifi.ssid[0] ? wifi.ssid : "Connected");
-            } else {
-                std::snprintf(row1, sizeof(row1), "STA:%.11s", wifi.ssid[0] ? wifi.ssid : "Connected");
-            }
+            std::snprintf(row1, sizeof(row1), "WiFi:%s", wifi.ssid[0] ? wifi.ssid : (zh ? "已连接" : "Connected"));
         } else if (wifi.staEnabled) {
-            copyStr(row1, sizeof(row1), "STA:Connecting");
+            copyStr(row1, sizeof(row1), zh ? "WiFi:连接中..." : "WiFi:Connecting");
         } else {
-            copyStr(row1, sizeof(row1), "STA:Disabled");
+            copyStr(row1, sizeof(row1), zh ? "WiFi:未开启" : "WiFi:OFF");
         }
-        const int16_t row1Y = hasMeshInfo ? static_cast<int16_t>(21 + oy) : static_cast<int16_t>(22 + oy);
-        u8g2.drawStr(baseX + 2, row1Y, row1);
+        const bool useUtf8Row1 = zh || hasNonAsciiUtf8(row1);
+        u8g2.setFont(useUtf8Row1 ? u8g2_font_wqy12_t_gb2312 : u8g2_font_6x10_tf);
+        const int16_t maxRow1W = (wifi.staConnected && !hasMeshInfo) ? 92 : 122;
+        truncateUtf8ToWidth(u8g2, row1, sizeof(row1), maxRow1W, true);
+        const int16_t row1Y = hasMeshInfo ? static_cast<int16_t>(22 + oy) : static_cast<int16_t>(23 + oy);
+        u8g2.drawUTF8(baseX + 2, row1Y, row1);
 
         if (wifi.staConnected && !hasMeshInfo) {
             u8g2.setFont(u8g2_font_5x7_tf);
@@ -1157,22 +1271,33 @@ struct DisplayUI::Impl {
             u8g2.drawStr(baseX + 125 - rw, 40 + oy, rssiBuf);
         }
 
-        // AP status/SSID + MQTT/HA status (uses pre-populated WifiStatus::apSsid, zero heap alloc)
+        // AP status/SSID (or mDNS hostname when AP is OFF) + MQTT/HA status
         const int16_t apRowY = hasMeshInfo ? static_cast<int16_t>(49 + oy) : static_cast<int16_t>(46 + oy);
-        char apBuf[28];
+        const char*   haStr  = mqtt.connected ? "HA:OK" : (mqtt.enabled ? "HA:WAIT" : "HA:OFF");
+        const int16_t haw    = static_cast<int16_t>(u8g2.getStrWidth(haStr));
+        const int16_t maxLeftW = static_cast<int16_t>(120 - haw);
+
+        char apBuf[48];
         if (wifi.apActive) {
             if (wifi.apSsid[0] != '\0') {
-                std::snprintf(apBuf, sizeof(apBuf), "AP:%.11s", wifi.apSsid);
+                std::snprintf(apBuf, sizeof(apBuf), "AP:%s", wifi.apSsid);
             } else {
                 copyStr(apBuf, sizeof(apBuf), "AP:ON");
             }
+        } else if (wifi.hostname[0] != '\0') {
+            copyStr(apBuf, sizeof(apBuf), wifi.hostname);
         } else {
             copyStr(apBuf, sizeof(apBuf), "AP:OFF");
         }
-        u8g2.drawStr(baseX + 2, apRowY, apBuf);
-
-        const char* haStr = mqtt.connected ? "HA:OK" : (mqtt.enabled ? "HA:WAIT" : "HA:OFF");
-        const int16_t haw = static_cast<int16_t>(u8g2.getStrWidth(haStr));
+        if (hasNonAsciiUtf8(apBuf)) {
+            u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+            truncateUtf8ToWidth(u8g2, apBuf, sizeof(apBuf), maxLeftW, true);
+            u8g2.drawUTF8(baseX + 2, apRowY + 1, apBuf);
+            u8g2.setFont(u8g2_font_5x7_tf);
+        } else {
+            truncateUtf8ToWidth(u8g2, apBuf, sizeof(apBuf), maxLeftW, true);
+            u8g2.drawStr(baseX + 2, apRowY, apBuf);
+        }
         u8g2.drawStr(baseX + 125 - haw, apRowY, haStr);
 
         const int16_t divY = hasMeshInfo ? static_cast<int16_t>(52 + oy) : static_cast<int16_t>(50 + oy);
@@ -1197,56 +1322,83 @@ struct DisplayUI::Impl {
                          const WifiStatus& wifi,
                          char* out,
                          size_t outSize) const {
+        const bool zh = isZh();
         switch (idx) {
             case MENU_POWER:
                 if (safetyLatched && !telem.powerOn) {
-                    copyStr(out, outSize, "Power 12V: LOCK");
+                    copyStr(out, outSize, zh ? "主电源: 锁存" : "Power 12V: LOCK");
+                } else if (zh) {
+                    std::snprintf(out, outSize, "主电源: %s", telem.powerOn ? "开" : "关");
                 } else {
                     std::snprintf(out, outSize, "Power 12V: %s", telem.powerOn ? "ON" : "OFF");
                 }
                 break;
             case MENU_UNLATCH_SAFETY:
-                copyStr(out, outSize, safetyLatched ? "Unlatch Safety!" : "Unlatch Safety");
+                if (zh) {
+                    copyStr(out, outSize, safetyLatched ? "解除安全锁存!" : "解除安全锁存");
+                } else {
+                    copyStr(out, outSize, safetyLatched ? "Unlatch Safety!" : "Unlatch Safety");
+                }
                 break;
             case MENU_FAN_SPEED:
                 if (fanTargetPct > 0) {
-                    std::snprintf(out, outSize, "Fan Speed: %u%%", static_cast<unsigned>(fanTargetPct));
+                    std::snprintf(out, outSize, zh ? "风扇: 手动%u%%" : "Fan Speed: %u%%",
+                                  static_cast<unsigned>(fanTargetPct));
                 } else if (telem.appliedFanPct > 0) {
-                    std::snprintf(out, outSize, "Fan Curve: %u%%", static_cast<unsigned>(telem.appliedFanPct));
+                    std::snprintf(out, outSize, zh ? "风扇: 温控%u%%" : "Fan Curve: %u%%",
+                                  static_cast<unsigned>(telem.appliedFanPct));
                 } else {
-                    copyStr(out, outSize, "Fan Speed: Auto");
+                    copyStr(out, outSize, zh ? "风扇: 自动" : "Fan Speed: Auto");
                 }
                 break;
             case MENU_BRIGHTNESS:
-                std::snprintf(out, outSize, "Bright: %u%%", static_cast<unsigned>(status.brightness));
+                std::snprintf(out, outSize, zh ? "屏幕亮度: %u%%" : "Bright: %u%%",
+                              static_cast<unsigned>(status.brightness));
                 break;
             case MENU_AUTO_OFF:
                 if (cfg.offOnSec == 0) {
-                    copyStr(out, outSize, "AutoOff: Never");
+                    copyStr(out, outSize, zh ? "自动息屏: 常亮" : "AutoOff: Never");
                 } else {
-                    std::snprintf(out, outSize, "AutoOff: %us", static_cast<unsigned>(cfg.offOnSec));
+                    std::snprintf(out, outSize, zh ? "自动息屏: %us" : "AutoOff: %us",
+                                  static_cast<unsigned>(cfg.offOnSec));
                 }
                 break;
             case MENU_AC_AUTO_ON:
-                std::snprintf(out, outSize, "AC Auto: %s", acAutoOn ? "ON" : "OFF");
+                if (zh) {
+                    std::snprintf(out, outSize, "来电自启: %s", acAutoOn ? "开" : "关");
+                } else {
+                    std::snprintf(out, outSize, "AC Auto: %s", acAutoOn ? "ON" : "OFF");
+                }
                 break;
             case MENU_WIFI_STA:
-                std::snprintf(out, outSize, "WiFi STA: %s", staEnabled ? "ON" : "OFF");
+                if (zh) {
+                    std::snprintf(out, outSize, "家庭WiFi: %s", staEnabled ? "开" : "关");
+                } else {
+                    std::snprintf(out, outSize, "Home WiFi: %s", staEnabled ? "ON" : "OFF");
+                }
                 break;
             case MENU_AP_HOTSPOT:
-                std::snprintf(out, outSize, "AP Mode: %s", wifi.apActive ? "ON" : "OFF");
+                if (zh) {
+                    std::snprintf(out, outSize, "设备热点: %s", wifi.apActive ? "开" : "关");
+                } else {
+                    std::snprintf(out, outSize, "Hotspot AP: %s", wifi.apActive ? "ON" : "OFF");
+                }
+                break;
+            case MENU_LANGUAGE:
+                // Always show both "语言" and "Lang" so users can easily switch back from either language
+                copyStr(out, outSize, zh ? "语言/Lang: 中文" : "Lang/语言: EN");
                 break;
             case MENU_CLEAR_FAULTS:
-                copyStr(out, outSize, "Clear Faults");
+                copyStr(out, outSize, zh ? "清除电源故障" : "Clear Faults");
                 break;
             case MENU_SLEEP_NOW:
-                copyStr(out, outSize, "Sleep Now");
+                copyStr(out, outSize, zh ? "立即息屏" : "Sleep Now");
                 break;
             case MENU_REBOOT:
-                copyStr(out, outSize, "Reboot MCU");
+                copyStr(out, outSize, zh ? "重启设备" : "Reboot MCU");
                 break;
             case MENU_BOOT_RESCUE:
-                copyStr(out, outSize, "Boot Rescue");
+                copyStr(out, outSize, zh ? "进入不死救援" : "Boot Rescue");
                 break;
             default:
                 copyStr(out, outSize, "");
@@ -1262,6 +1414,7 @@ struct DisplayUI::Impl {
 
         // Slide menu smoothly up from bottom (64 -> 0)
         const int16_t slideY = static_cast<int16_t>(std::lround((1.0f - menuSlide) * static_cast<float>(DISP_H)));
+        const bool    zh     = isZh();
 
         // Clear background under overlay so dashboard doesn't bleed through
         u8g2.setDrawColor(0);
@@ -1269,39 +1422,46 @@ struct DisplayUI::Impl {
         u8g2.setDrawColor(1);
         u8g2.setFontMode(1);
 
-        // Header bar
-        u8g2.setFont(u8g2_font_5x7_tf);
-        u8g2.drawStr(3 + ox, 8 + oy + slideY, "SETTINGS");
+        // Header bar with always-visible button guidance (baseline y=11 keeps 10px ascent >=0 at oy==-1)
+        if (zh) {
+            u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+            u8g2.drawUTF8(2 + ox, 11 + oy + slideY, "SET选>下 长按退");
+            u8g2.setFont(u8g2_font_5x7_tf);
+        } else {
+            u8g2.setFont(u8g2_font_5x7_tf);
+            u8g2.drawStr(2 + ox, 8 + oy + slideY, "SET:OK >Dn Hold:X");
+        }
         char idxBuf[16];
         std::snprintf(idxBuf, sizeof(idxBuf), "%u/%u", static_cast<unsigned>(menuIdx + 1), static_cast<unsigned>(MENU_COUNT));
         const int16_t iw = static_cast<int16_t>(u8g2.getStrWidth(idxBuf));
-        u8g2.drawStr(124 + ox - iw, 8 + oy + slideY, idxBuf);
-        drawDottedHLine(2 + ox, 125 + ox, 10 + oy + slideY);
+        u8g2.drawStr(124 + ox - iw, 9 + oy + slideY, idxBuf);
+        drawDottedHLine(2 + ox, 125 + ox, 12 + oy + slideY);
 
         // Clip viewport to rows area so scrolling rows never bleed into header
         const int16_t clipTop = static_cast<int16_t>(MENU_TOP_Y + oy + slideY - 1);
         if (clipTop < DISP_H - 1) {
             u8g2.setClipWindow(0, clampi16(clipTop, 0, DISP_H - 1), DISP_W - 1, DISP_H - 1);
 
-            // Draw menu items
-            u8g2.setFont(u8g2_font_6x10_tf);
+            // Draw menu items (always use wqy12 in ZH or for MENU_LANGUAGE which has bilingual label)
             const int16_t scrollPx = static_cast<int16_t>(std::lround(menuScrollY));
             for (uint8_t i = 0; i < MENU_COUNT; ++i) {
                 const int16_t rowTop = static_cast<int16_t>(MENU_TOP_Y + i * MENU_ROW_H - scrollPx + oy + slideY);
                 if (rowTop < MENU_TOP_Y - MENU_ROW_H || rowTop > DISP_H) {
                     continue;
                 }
-                char itemStr[32];
+                char itemStr[48];
                 formatMenuLabel(i, telem, wifi, itemStr, sizeof(itemStr));
-                u8g2.drawStr(7 + ox, rowTop + 9, itemStr);
+                const bool useUtf8 = zh || (i == MENU_LANGUAGE);
+                u8g2.setFont(useUtf8 ? u8g2_font_wqy12_t_gb2312 : u8g2_font_6x10_tf);
+                u8g2.drawUTF8(7 + ox, rowTop + (useUtf8 ? 12 : 11), itemStr);
             }
 
             // Smooth Astra/WouoUI rounded outline selector box (Y slide + width morph, zero solid fill)
             const int16_t boxY = static_cast<int16_t>(MENU_TOP_Y + std::lround(menuCursorY) + oy + slideY);
-            const int16_t boxW = clampi16(static_cast<int16_t>(std::lround(menuCursorW)), 40, 118);
-            u8g2.drawRFrame(3 + ox, boxY, boxW, MENU_ROW_H, 2);
+            const int16_t boxW = clampi16(static_cast<int16_t>(std::lround(menuCursorW)), 44, 118);
+            u8g2.drawRFrame(3 + ox, boxY, boxW, MENU_BOX_H, 2);
             // Subtle 2px left accent bar inside selector
-            u8g2.drawBox(4 + ox, boxY + 2, 2, MENU_ROW_H - 4);
+            u8g2.drawBox(4 + ox, boxY + 2, 2, MENU_BOX_H - 4);
 
             u8g2.setMaxClipWindow();
         }
@@ -1309,11 +1469,11 @@ struct DisplayUI::Impl {
         // Sleek 2px vertical scrollbar on right edge
         const int16_t trackX = 124 + ox;
         const int16_t trackY = MENU_TOP_Y + 1 + oy + slideY;
-        const int16_t trackH = 46;
+        const int16_t trackH = 44;
         for (int16_t y = trackY; y < trackY + trackH; y += 3) {
             u8g2.drawPixel(trackX, y);
         }
-        const int16_t thumbH = 12;
+        const int16_t thumbH = 10;
         const float   maxSc  = static_cast<float>((MENU_COUNT - MENU_VISIBLE_ROWS) * MENU_ROW_H);
         const float   frac   = (maxSc > 0.0f) ? clampf(menuScrollY / maxSc, 0.0f, 1.0f) : 0.0f;
         const int16_t thumbY = static_cast<int16_t>(trackY + std::lround(frac * static_cast<float>(trackH - thumbH)));
@@ -1326,30 +1486,17 @@ struct DisplayUI::Impl {
     void drawToastOverlay(int16_t ox) {
         if (toastY >= 64.5f || toastMsg[0] == '\0') return;
 
-        u8g2.setFont(u8g2_font_5x7_tf);
+        const bool useUtf8 = isZh() || hasNonAsciiUtf8(toastMsg);
+        u8g2.setFont(useUtf8 ? u8g2_font_wqy12_t_gb2312 : u8g2_font_5x7_tf);
         constexpr int16_t MAX_BOX_W  = 124;
         constexpr int16_t MAX_TEXT_W = MAX_BOX_W - 10;
         char dispMsg[sizeof(toastMsg)];
         copyStr(dispMsg, sizeof(dispMsg), toastMsg);
-        size_t mLen      = std::strlen(dispMsg);
-        bool   truncated = false;
-        while (mLen > 3 && static_cast<int16_t>(u8g2.getStrWidth(dispMsg)) > MAX_TEXT_W) {
-            dispMsg[--mLen] = '\0';
-            truncated       = true;
-        }
-        if (truncated && mLen >= 2) {
-            dispMsg[mLen - 2] = '.';
-            dispMsg[mLen - 1] = '.';
-            while (mLen > 3 && static_cast<int16_t>(u8g2.getStrWidth(dispMsg)) > MAX_TEXT_W) {
-                dispMsg[--mLen]   = '\0';
-                dispMsg[mLen - 2] = '.';
-                dispMsg[mLen - 1] = '.';
-            }
-        }
+        truncateUtf8ToWidth(u8g2, dispMsg, sizeof(dispMsg), MAX_TEXT_W, true);
 
-        const int16_t tw   = static_cast<int16_t>(u8g2.getStrWidth(dispMsg));
+        const int16_t tw   = static_cast<int16_t>(u8g2.getUTF8Width(dispMsg));
         const int16_t boxW = clampi16(static_cast<int16_t>(tw + 10), 40, MAX_BOX_W);
-        const int16_t boxH = 13;
+        const int16_t boxH = useUtf8 ? 16 : 13;
         const int16_t boxX = clampi16(static_cast<int16_t>((DISP_W - boxW) / 2 + ox), 2, DISP_W - boxW - 2);
         const int16_t boxY = static_cast<int16_t>(std::lround(toastY));
 
@@ -1365,18 +1512,18 @@ struct DisplayUI::Impl {
                                boxX + boxW - 3,
                                clampi16(static_cast<int16_t>(boxY + boxH - 1), 0, DISP_H - 1));
             const int16_t textX = static_cast<int16_t>(boxX + std::max<int16_t>(3, static_cast<int16_t>((boxW - tw) / 2)));
-            u8g2.drawStr(textX, boxY + 9, dispMsg);
+            u8g2.drawUTF8(textX, boxY + (useUtf8 ? 12 : 9), dispMsg);
             u8g2.setMaxClipWindow();
         }
     }
 
     void drawAlertOverlay(int16_t ox, uint32_t nowMs) {
-        if (alertY <= -34.0f || alertTitle[0] == '\0') return;
+        if (alertY <= -36.0f || alertTitle[0] == '\0') return;
 
         const int16_t boxX = clampi16(static_cast<int16_t>(6 + ox), 2, 10);
         const int16_t boxY = static_cast<int16_t>(std::lround(alertY));
         const int16_t boxW = 116;
-        const int16_t boxH = 32;
+        const int16_t boxH = 34;
 
         u8g2.setDrawColor(0);
         u8g2.drawRBox(boxX, boxY, boxW, boxH, 3);
@@ -1387,15 +1534,25 @@ struct DisplayUI::Impl {
             u8g2.drawRFrame(boxX + 2, boxY + 2, boxW - 4, boxH - 4, 2);
         }
 
-        u8g2.setFont(u8g2_font_6x10_tf);
-        const int16_t tw = static_cast<int16_t>(u8g2.getStrWidth(alertTitle));
-        u8g2.drawStr(boxX + clampi16(static_cast<int16_t>((boxW - tw) / 2), 4, 90), boxY + 13, alertTitle);
+        const bool useUtf8Title = isZh() || hasNonAsciiUtf8(alertTitle);
+        u8g2.setFont(useUtf8Title ? u8g2_font_wqy12_t_gb2312 : u8g2_font_6x10_tf);
+        char ttl[sizeof(alertTitle)];
+        copyStr(ttl, sizeof(ttl), alertTitle);
+        truncateUtf8ToWidth(u8g2, ttl, sizeof(ttl), boxW - 10, true);
+        const int16_t tw = static_cast<int16_t>(u8g2.getUTF8Width(ttl));
+        u8g2.drawUTF8(boxX + clampi16(static_cast<int16_t>((boxW - tw) / 2), 4, 90),
+                      boxY + (useUtf8Title ? 15 : 14),
+                      ttl);
 
-        u8g2.setFont(u8g2_font_5x7_tf);
-        char det[24];
+        const bool useUtf8Det = hasNonAsciiUtf8(alertDetail);
+        u8g2.setFont(useUtf8Det ? u8g2_font_wqy12_t_gb2312 : u8g2_font_5x7_tf);
+        char det[sizeof(alertDetail)];
         copyStr(det, sizeof(det), alertDetail);
-        const int16_t dw = static_cast<int16_t>(u8g2.getStrWidth(det));
-        u8g2.drawStr(boxX + clampi16(static_cast<int16_t>((boxW - dw) / 2), 4, 90), boxY + 25, det);
+        truncateUtf8ToWidth(u8g2, det, sizeof(det), boxW - 10, true);
+        const int16_t dw = static_cast<int16_t>(u8g2.getUTF8Width(det));
+        u8g2.drawUTF8(boxX + clampi16(static_cast<int16_t>((boxW - dw) / 2), 4, 90),
+                      boxY + (useUtf8Det ? 29 : 27),
+                      det);
     }
 
     // ------------------------------------------------------------------------
@@ -1424,6 +1581,30 @@ struct DisplayUI::Impl {
         u8g2.sendBuffer();
     }
 
+    // ------------------------------------------------------------------------
+    // Page 4: Physical Button Cheat Sheet (Bilingual ZH / EN)
+    // ------------------------------------------------------------------------
+    void drawPageHelp(int16_t baseX, int16_t oy) {
+        if (baseX <= -DISP_W || baseX >= DISP_W) return;
+
+        u8g2.setDrawColor(1);
+        u8g2.setFontMode(1);
+
+        if (isZh()) {
+            u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+            u8g2.drawUTF8(baseX + 3, 24 + oy, "SET三击:开关12V输出");
+            u8g2.drawUTF8(baseX + 3, 36 + oy, "SET长按:打开设置菜单");
+            u8g2.drawUTF8(baseX + 3, 48 + oy, ">单击:切页 双击:息屏");
+            u8g2.drawUTF8(baseX + 3, 60 + oy, "双键5秒:强制开热点");
+        } else {
+            u8g2.setFont(u8g2_font_5x7_tf);
+            u8g2.drawStr(baseX + 3, 23 + oy, "SET x3 : Toggle 12V");
+            u8g2.drawStr(baseX + 3, 35 + oy, "SET Lng: Settings Menu");
+            u8g2.drawStr(baseX + 3, 47 + oy, "> Tap  : Page  2x:Sleep");
+            u8g2.drawStr(baseX + 3, 59 + oy, "BOTH 5s: Force Rescue AP");
+        }
+    }
+
     void drawPageByIndex(uint8_t pageIdx,
                          int16_t baseX,
                          int16_t oy,
@@ -1445,6 +1626,9 @@ struct DisplayUI::Impl {
             case 3:
                 drawPageNetwork(baseX, oy, wifi, mqtt, timeSynced);
                 break;
+            case 4:
+                drawPageHelp(baseX, oy);
+                break;
             default:
                 break;
         }
@@ -1462,13 +1646,14 @@ DisplayUI::~DisplayUI() {
     _impl = nullptr;
 }
 
-bool DisplayUI::begin(const DisplayConfig& cfg) {
+bool DisplayUI::begin(const DisplayConfig& cfg, const char* bootHostname) {
     RecursiveLock lock(_impl->mutex);
     _impl->cfg               = cfg;
     _impl->status.brightness = (cfg.brightness > 100) ? 100 : cfg.brightness;
     _impl->status.state      = DisplayState::ACTIVE;
     _impl->status.screenOn   = true;
     _impl->status.activePage = 0;
+    _impl->status.lang       = cfg.lang;
 
     _impl->u8g2.setBusClock(OLED_I2C_FREQ_HZ);
     _impl->u8g2.begin();
@@ -1491,19 +1676,29 @@ bool DisplayUI::begin(const DisplayConfig& cfg) {
     _impl->applyUltraDimLocked(wantUltra, true);
     _impl->applyHardwareContrastLocked(contrast, true);
 
-    // Clean low-pixel-duty boot splash
+    // Clean low-pixel-duty boot splash with per-chip identity (mynova-<sn>)
+    _impl->u8g2.enableUTF8Print();
     _impl->u8g2.clearBuffer();
     _impl->u8g2.setDrawColor(1);
     _impl->u8g2.setFontMode(1);
     _impl->u8g2.drawRFrame(2, 2, 124, 60, 4);
     _impl->u8g2.setFont(u8g2_font_7x13B_tr);
-    _impl->u8g2.drawStr(34, 26, "MYNOVA");
+    _impl->u8g2.drawStr(34, 23, "MYNOVA");
     _impl->u8g2.setFont(u8g2_font_5x7_tf);
     char ver[32];
     std::snprintf(ver, sizeof(ver), "SmartPower v%s", MYNOVA_FW_VERSION);
     const int16_t vw = static_cast<int16_t>(_impl->u8g2.getStrWidth(ver));
-    _impl->u8g2.drawStr((DISP_W - vw) / 2, 41, ver);
-    _impl->u8g2.drawHLine(24, 49, 80);
+    _impl->u8g2.drawStr((DISP_W - vw) / 2, 36, ver);
+    _impl->u8g2.drawHLine(24, 42, 80);
+    char host[33] = "";
+    if (bootHostname && bootHostname[0] != '\0') {
+        copyStr(host, sizeof(host), bootHostname);
+    } else {
+        ConfigStore::defaultHostname(host, sizeof(host));
+    }
+    truncateUtf8ToWidth(_impl->u8g2, host, sizeof(host), 116, true);
+    const int16_t hw = static_cast<int16_t>(_impl->u8g2.getStrWidth(host));
+    _impl->u8g2.drawStr((DISP_W - hw) / 2, 54, host);
     _impl->u8g2.sendBuffer();
 
     return true;
@@ -1513,6 +1708,7 @@ void DisplayUI::applyConfig(const DisplayConfig& cfg) {
     RecursiveLock lock(_impl->mutex);
     _impl->cfg               = cfg;
     _impl->status.brightness = (cfg.brightness > 100) ? 100 : cfg.brightness;
+    _impl->status.lang       = cfg.lang;
     _impl->dirty             = true;
 
     if (_impl->initialized && _impl->status.screenOn && _impl->status.state == DisplayState::ACTIVE) {
@@ -1598,14 +1794,30 @@ void DisplayUI::notifyPowerChange(bool powerOn) {
     RecursiveLock lock(_impl->mutex);
     const uint32_t nowMs = millis();
     _impl->wakeLocked(nowMs);
+    _impl->powerConfirmStep    = 0;
     _impl->powerConfirmUntilMs = 0;
-    _impl->showToastLocked(powerOn ? "Output: ON" : "Output: OFF", 1800, nowMs);
+    const bool zh = _impl->isZh();
+    _impl->showToastLocked(powerOn ? (zh ? "12V 输出: 已开启" : "Output: ON")
+                                   : (zh ? "12V 输出: 已关闭" : "Output: OFF"),
+                           1800,
+                           nowMs);
 }
 
 void DisplayUI::notifyAlert(const char* title, const char* detail) {
     RecursiveLock lock(_impl->mutex);
     const uint32_t nowMs = millis();
     _impl->wakeLocked(nowMs);
+    copyStr(_impl->alertTitle, sizeof(_impl->alertTitle), title ? title : "ALERT");
+    copyStr(_impl->alertDetail, sizeof(_impl->alertDetail), detail ? detail : "");
+    _impl->alertUntilMs = nowMs + ALERT_DURATION_MS;
+    _impl->dirty        = true;
+}
+
+void DisplayUI::notifyAlertLang(const char* zhTitle, const char* enTitle, const char* detail) {
+    RecursiveLock lock(_impl->mutex);
+    const uint32_t nowMs = millis();
+    _impl->wakeLocked(nowMs);
+    const char* title = _impl->isZh() ? (zhTitle ? zhTitle : enTitle) : (enTitle ? enTitle : zhTitle);
     copyStr(_impl->alertTitle, sizeof(_impl->alertTitle), title ? title : "ALERT");
     copyStr(_impl->alertDetail, sizeof(_impl->alertDetail), detail ? detail : "");
     _impl->alertUntilMs = nowMs + ALERT_DURATION_MS;
@@ -1623,9 +1835,29 @@ void DisplayUI::showToast(const char* msg, uint16_t durationMs) {
                 std::strstr(msg, "Factory Reset") != nullptr ||
                 std::strstr(msg, "Booting Rescue") != nullptr)) {
         _impl->flushImmediateNoticeLocked(msg);
-        _impl->lastDrawMs   = nowMs;
+        _impl->toastUntilMs = 0;
+        _impl->lastDrawMs   = millis();
         _impl->dirty        = false;
         _impl->urgentRedraw = false;
+    }
+}
+
+void DisplayUI::showToastLang(const char* zhMsg,
+                              const char* enMsg,
+                              uint16_t durationMs,
+                              bool flushImmediate) {
+    RecursiveLock lock(_impl->mutex);
+    const uint32_t nowMs = millis();
+    _impl->wakeLocked(nowMs);
+    const char* msg = _impl->isZh() ? (zhMsg ? zhMsg : enMsg) : (enMsg ? enMsg : zhMsg);
+    if (flushImmediate && msg) {
+        _impl->flushImmediateNoticeLocked(msg);
+        _impl->toastUntilMs = 0;
+        _impl->lastDrawMs   = millis();
+        _impl->dirty        = false;
+        _impl->urgentRedraw = false;
+    } else {
+        _impl->showToastLocked(msg, durationMs, nowMs);
     }
 }
 
@@ -1635,21 +1867,23 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                              const MqttStatus& mqtt) {
     (void)mqtt;
     DeferredAction action;
-    std::function<void(bool)>     cbPower;
-    std::function<void(uint8_t)>  cbFan;
-    std::function<void(uint8_t)>  cbBright;
-    std::function<void(uint16_t)> cbAutoOff;
-    std::function<void(bool)>     cbAcAuto;
-    std::function<void(bool)>     cbStaToggle;
-    std::function<void(bool)>     cbApToggle;
-    std::function<void()>         cbFaultClear;
-    std::function<void()>         cbSafetyUnlatch;
-    std::function<void()>         cbReboot;
-    std::function<void()>         cbRescueBoot;
+    std::function<void(bool)>        cbPower;
+    std::function<void(uint8_t)>     cbFan;
+    std::function<void(uint8_t)>     cbBright;
+    std::function<void(uint16_t)>    cbAutoOff;
+    std::function<void(bool)>        cbAcAuto;
+    std::function<void(bool)>        cbStaToggle;
+    std::function<void(bool)>        cbApToggle;
+    std::function<void(DisplayLang)> cbLang;
+    std::function<void()>            cbFaultClear;
+    std::function<void()>            cbSafetyUnlatch;
+    std::function<void()>            cbReboot;
+    std::function<void()>            cbRescueBoot;
 
     {
         RecursiveLock lock(_impl->mutex);
         const uint32_t nowMs = millis();
+        const bool     zh    = _impl->isZh();
 
         // Safe Wake & First-Click Swallow: any input while DIM/SCREENSAVER/SLEEP
         // wakes cleanly to ACTIVE and consumes that button event.
@@ -1683,12 +1917,20 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
         if (!_impl->menuOpen) {
             // ---------------- Dashboard Mode ----------------
             if (ev.id == ButtonId::RIGHT && ev.action == ButtonAction::SINGLE_CLICK) {
+                if (_impl->powerConfirmStep > 0) {
+                    _impl->toastUntilMs = 0;
+                }
+                _impl->powerConfirmStep    = 0;
                 _impl->powerConfirmUntilMs = 0;
                 const uint8_t nextPage     = static_cast<uint8_t>((_impl->status.activePage + 1) % NUM_PAGES);
                 _impl->status.activePage   = nextPage;
                 // Circular slide: 3 -> 4 (which wraps cleanly to 0 once settled)
                 _impl->pageTarget += 1.0f;
             } else if (ev.id == ButtonId::RIGHT && ev.action == ButtonAction::LONG_PRESS) {
+                if (_impl->powerConfirmStep > 0) {
+                    _impl->toastUntilMs = 0;
+                }
+                _impl->powerConfirmStep    = 0;
                 _impl->powerConfirmUntilMs = 0;
                 if (_impl->status.activePage != 0) {
                     _impl->status.activePage = 0;
@@ -1699,36 +1941,50 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
             } else if (ev.id == ButtonId::LEFT && ev.action == ButtonAction::LONG_PRESS) {
                 // Enter Settings Menu Overlay
                 _impl->openMenuLocked(telem);
-            } else if (ev.id == ButtonId::LEFT && ev.action == ButtonAction::DOUBLE_CLICK) {
-                // Quick power toggle shortcut (blocked if safety latched)
-                _impl->powerConfirmUntilMs = 0;
+            } else if (ev.id == ButtonId::LEFT &&
+                       (ev.action == ButtonAction::SINGLE_CLICK || ev.action == ButtonAction::DOUBLE_CLICK)) {
+                // Safe 3-tap progressive power toggle confirmation (prevents accidental 1- or 2-tap cutoffs
+                // and latches intended ON/OFF direction across taps 1 -> 3).
                 const bool isLatched = _impl->safetyLatched || telem.safetyLatched;
                 if (!telem.powerOn && isLatched) {
-                    _impl->showToastLocked("Latched! Unlatch first", 2200, nowMs);
-                } else {
-                    action.type = DeferredAction::Type::POWER;
-                    action.bVal = !telem.powerOn;
-                    cbPower     = onPowerRequest;
-                    _impl->showToastLocked(action.bVal ? "Powering ON..." : "Powering OFF...", 1500, nowMs);
-                }
-            } else if (ev.id == ButtonId::LEFT && ev.action == ButtonAction::SINGLE_CLICK) {
-                // Safe 2-step power toggle confirmation (blocked if safety latched)
-                const bool isLatched = _impl->safetyLatched || telem.safetyLatched;
-                if (!telem.powerOn && isLatched) {
+                    _impl->powerConfirmStep    = 0;
                     _impl->powerConfirmUntilMs = 0;
-                    _impl->showToastLocked("Latched! Unlatch first", 2200, nowMs);
-                } else if (_impl->powerConfirmUntilMs != 0 &&
-                           static_cast<int32_t>(_impl->powerConfirmUntilMs - nowMs) > 0) {
-                    _impl->powerConfirmUntilMs = 0;
-                    action.type = DeferredAction::Type::POWER;
-                    action.bVal = !telem.powerOn;
-                    cbPower     = onPowerRequest;
-                    _impl->showToastLocked(action.bVal ? "Powering ON..." : "Powering OFF...", 1500, nowMs);
+                    _impl->showToastLocked(zh ? "已锁存 请先解锁" : "Latched! Unlatch first", 2200, nowMs);
                 } else {
-                    _impl->powerConfirmUntilMs = nowMs + CONFIRM_TIMEOUT_MS;
-                    _impl->showToastLocked(telem.powerOn ? "SET again: PWR OFF" : "SET again: PWR ON",
-                                           static_cast<uint16_t>(CONFIRM_TIMEOUT_MS),
-                                           nowMs);
+                    const bool desiredOn = !telem.powerOn;
+                    const bool activeWin = (_impl->powerConfirmUntilMs != 0 &&
+                                            static_cast<int32_t>(_impl->powerConfirmUntilMs - nowMs) > 0);
+                    if (!activeWin || _impl->powerConfirmStep == 0 ||
+                        _impl->powerConfirmTargetOn != desiredOn) {
+                        _impl->powerConfirmStep     = 0;
+                        _impl->powerConfirmTargetOn = desiredOn;
+                    }
+                    ++_impl->powerConfirmStep;
+                    if (_impl->powerConfirmStep >= 3) {
+                        _impl->powerConfirmStep    = 0;
+                        _impl->powerConfirmUntilMs = 0;
+                        action.type = DeferredAction::Type::POWER;
+                        action.bVal = _impl->powerConfirmTargetOn;
+                        cbPower     = onPowerRequest;
+                        _impl->showToastLocked(action.bVal ? (zh ? "正在开启 12V..." : "Powering ON...")
+                                                           : (zh ? "正在关闭 12V..." : "Powering OFF..."),
+                                               1500,
+                                               nowMs);
+                    } else {
+                        _impl->powerConfirmUntilMs = nowMs + CONFIRM_TIMEOUT_MS;
+                        const uint8_t rem = static_cast<uint8_t>(3 - _impl->powerConfirmStep);
+                        char msg[48];
+                        if (zh) {
+                            std::snprintf(msg, sizeof(msg), "%s? 再按%u次",
+                                          _impl->powerConfirmTargetOn ? "开启12V" : "关闭12V",
+                                          static_cast<unsigned>(rem));
+                        } else {
+                            std::snprintf(msg, sizeof(msg), "%s? %u more",
+                                          _impl->powerConfirmTargetOn ? "PWR ON" : "PWR OFF",
+                                          static_cast<unsigned>(rem));
+                        }
+                        _impl->showToastLocked(msg, static_cast<uint16_t>(CONFIRM_TIMEOUT_MS), nowMs);
+                    }
                 }
             }
         } else {
@@ -1752,20 +2008,24 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                 switch (_impl->menuIdx) {
                     case MENU_POWER:
                         if (!telem.powerOn && (_impl->safetyLatched || telem.safetyLatched)) {
-                            _impl->showToastLocked("Latched! Unlatch first", 2200, nowMs);
+                            _impl->showToastLocked(zh ? "已锁存 请先解锁" : "Latched! Unlatch first", 2200, nowMs);
                         } else {
                             action.type = DeferredAction::Type::POWER;
                             action.bVal = !telem.powerOn;
                             cbPower     = onPowerRequest;
-                            _impl->showToastLocked(action.bVal ? "Power ON" : "Power OFF", 1500, nowMs);
+                            _impl->showToastLocked(action.bVal ? (zh ? "主电源: 已开启" : "Power ON")
+                                                               : (zh ? "主电源: 已关闭" : "Power OFF"),
+                                                   1500,
+                                                   nowMs);
                         }
                         break;
 
                     case MENU_UNLATCH_SAFETY:
                         action.type     = DeferredAction::Type::SAFETY_UNLATCH;
                         cbSafetyUnlatch = onSafetyUnlatchRequest;
-                        _impl->showToastLocked((_impl->safetyLatched || telem.safetyLatched) ? "Unlatching..."
-                                                                                             : "Clearing Latch...",
+                        _impl->showToastLocked((_impl->safetyLatched || telem.safetyLatched)
+                                                   ? (zh ? "正在解除锁存..." : "Unlatching...")
+                                                   : (zh ? "清除锁存状态..." : "Clearing Latch..."),
                                                1500,
                                                nowMs);
                         break;
@@ -1778,11 +2038,12 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                         action.type         = DeferredAction::Type::FAN_SPEED;
                         action.u8Val        = next;
                         cbFan               = onFanCommit;
-                        char msg[32];
+                        char msg[48];
                         if (next == 0) {
-                            copyStr(msg, sizeof(msg), "Fan: Auto (0%)");
+                            copyStr(msg, sizeof(msg), zh ? "风扇: 自动模式" : "Fan: Auto (0%)");
                         } else {
-                            std::snprintf(msg, sizeof(msg), "Fan Speed: %u%%", static_cast<unsigned>(next));
+                            std::snprintf(msg, sizeof(msg), zh ? "风扇转速: %u%%" : "Fan Speed: %u%%",
+                                          static_cast<unsigned>(next));
                         }
                         _impl->showToastLocked(msg, 1500, nowMs);
                         break;
@@ -1818,11 +2079,11 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                         action.type         = DeferredAction::Type::AUTO_OFF;
                         action.u16Val       = _impl->cfg.offOnSec;
                         cbAutoOff           = onAutoOffCommit;
-                        char msg[32];
+                        char msg[48];
                         if (_impl->cfg.offOnSec == 0) {
-                            copyStr(msg, sizeof(msg), "Auto-Off: Never");
+                            copyStr(msg, sizeof(msg), zh ? "自动息屏: 常亮" : "Auto-Off: Never");
                         } else {
-                            std::snprintf(msg, sizeof(msg), "Auto-Off: %us",
+                            std::snprintf(msg, sizeof(msg), zh ? "自动息屏: %u秒" : "Auto-Off: %us",
                                           static_cast<unsigned>(_impl->cfg.offOnSec));
                         }
                         _impl->showToastLocked(msg, 1500, nowMs);
@@ -1834,7 +2095,10 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                         action.type     = DeferredAction::Type::AC_AUTO_ON;
                         action.bVal     = _impl->acAutoOn;
                         cbAcAuto        = onAcAutoOnCommit;
-                        _impl->showToastLocked(_impl->acAutoOn ? "AC Auto-On: ON" : "AC Auto-On: OFF", 1500, nowMs);
+                        _impl->showToastLocked(_impl->acAutoOn ? (zh ? "来电自启: 开" : "AC Auto-On: ON")
+                                                               : (zh ? "来电自启: 关" : "AC Auto-On: OFF"),
+                                               1500,
+                                               nowMs);
                         break;
 
                     case MENU_WIFI_STA:
@@ -1849,10 +2113,23 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                         cbApToggle  = onApToggleRequest;
                         break;
 
+                    case MENU_LANGUAGE: {
+                        const DisplayLang nextLang = (_impl->cfg.lang == DisplayLang::EN) ? DisplayLang::ZH : DisplayLang::EN;
+                        _impl->cfg.lang    = nextLang;
+                        _impl->status.lang = nextLang;
+                        action.type     = DeferredAction::Type::LANGUAGE;
+                        action.langVal  = nextLang;
+                        cbLang          = onLanguageCommit;
+                        _impl->showToastLocked(nextLang == DisplayLang::ZH ? "语言: 简体中文" : "Language: English",
+                                               1500,
+                                               nowMs);
+                        break;
+                    }
+
                     case MENU_CLEAR_FAULTS:
                         action.type  = DeferredAction::Type::FAULT_CLEAR;
                         cbFaultClear = onFaultClearRequest;
-                        _impl->showToastLocked("Clearing Faults...", 1500, nowMs);
+                        _impl->showToastLocked(zh ? "正在清除故障..." : "Clearing Faults...", 1500, nowMs);
                         break;
 
                     case MENU_SLEEP_NOW:
@@ -1868,7 +2145,7 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                             cbReboot                    = onRebootRequest;
                         } else {
                             _impl->rebootConfirmUntilMs = nowMs + CONFIRM_TIMEOUT_MS;
-                            _impl->showToastLocked("SET again: Reboot",
+                            _impl->showToastLocked(zh ? "再按SET确认重启" : "SET again: Reboot",
                                                    static_cast<uint16_t>(CONFIRM_TIMEOUT_MS),
                                                    nowMs);
                         }
@@ -1883,7 +2160,7 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
                             cbRescueBoot                = onRescueBootRequest;
                         } else {
                             _impl->rescueConfirmUntilMs = nowMs + CONFIRM_TIMEOUT_MS;
-                            _impl->showToastLocked("SET again: Rescue",
+                            _impl->showToastLocked(zh ? "再按SET进入救援" : "SET again: Rescue",
                                                    static_cast<uint16_t>(CONFIRM_TIMEOUT_MS),
                                                    nowMs);
                         }
@@ -1917,6 +2194,9 @@ void DisplayUI::handleButton(const ButtonEvent& ev,
             break;
         case DeferredAction::Type::AP_TOGGLE:
             if (cbApToggle) cbApToggle(action.bVal);
+            break;
+        case DeferredAction::Type::LANGUAGE:
+            if (cbLang) cbLang(action.langVal);
             break;
         case DeferredAction::Type::FAULT_CLEAR:
             if (cbFaultClear) cbFaultClear();
@@ -2062,14 +2342,20 @@ void DisplayUI::update(const PsuTelemetry& telem,
     if (easeTo(_impl->menuSlide, _impl->menuOpen ? 1.0f : 0.0f, 15.0f, dt, 0.01f)) {
         animating = true;
     }
+    if (_impl->powerConfirmUntilMs != 0 && static_cast<int32_t>(_impl->powerConfirmUntilMs - nowMs) <= 0) {
+        _impl->powerConfirmUntilMs = 0;
+        _impl->powerConfirmStep    = 0;
+    }
+
     if (_impl->menuOpen || _impl->menuSlide > 0.01f) {
         const float targetScroll = static_cast<float>(_impl->menuTopIdx * MENU_ROW_H);
         const float targetCurY   = static_cast<float>((_impl->menuIdx - _impl->menuTopIdx) * MENU_ROW_H);
 
-        char selStr[32];
+        char selStr[48];
         _impl->formatMenuLabel(_impl->menuIdx, telem, wifi, selStr, sizeof(selStr));
-        _impl->u8g2.setFont(u8g2_font_6x10_tf);
-        const float targetCurW = clampf(static_cast<float>(_impl->u8g2.getStrWidth(selStr) + 12), 48.0f, 118.0f);
+        const bool useUtf8Sel = _impl->isZh() || (_impl->menuIdx == MENU_LANGUAGE);
+        _impl->u8g2.setFont(useUtf8Sel ? u8g2_font_wqy12_t_gb2312 : u8g2_font_6x10_tf);
+        const float targetCurW = clampf(static_cast<float>(_impl->u8g2.getUTF8Width(selStr) + 12), 48.0f, 118.0f);
 
         if (easeTo(_impl->menuScrollY, targetScroll, 16.0f, dt, 0.25f)) animating = true;
         if (easeTo(_impl->menuCursorY, targetCurY, 18.0f, dt, 0.25f))   animating = true;
@@ -2078,7 +2364,8 @@ void DisplayUI::update(const PsuTelemetry& telem,
 
     // 6c. Toast & Alert slide transitions
     const bool  toastActive = (_impl->toastUntilMs != 0 && static_cast<int32_t>(_impl->toastUntilMs - nowMs) > 0);
-    const float targetToast = toastActive ? 49.0f : 66.0f;
+    const bool  toastUtf8   = _impl->isZh() || hasNonAsciiUtf8(_impl->toastMsg);
+    const float targetToast = toastActive ? (toastUtf8 ? 45.0f : 49.0f) : 66.0f;
     if (!toastActive && _impl->toastUntilMs != 0) {
         _impl->toastUntilMs = 0;
     }
@@ -2087,7 +2374,7 @@ void DisplayUI::update(const PsuTelemetry& telem,
     }
 
     const bool  alertActive = (_impl->alertUntilMs != 0 && static_cast<int32_t>(_impl->alertUntilMs - nowMs) > 0);
-    const float targetAlert = alertActive ? 14.0f : -36.0f;
+    const float targetAlert = alertActive ? 14.0f : -38.0f;
     if (!alertActive && _impl->alertUntilMs != 0) {
         _impl->alertUntilMs = 0;
     }

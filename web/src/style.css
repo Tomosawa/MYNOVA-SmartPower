@@ -135,6 +135,12 @@ body{font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--txt);m
 .sep{height:1px;background:var(--bd);margin:12px 0}
 .act{display:flex;justify-content:flex-end;gap:8px;margin-top:12px;flex-wrap:wrap}
 .note{padding:8px 10px;border-radius:8px;font-size:12px;color:var(--warn);background:color-mix(in srgb,var(--warn) 15%,var(--card2));border:1px solid color-mix(in srgb,var(--warn) 40%,transparent)}
+.tip{padding:8px 11px;border-radius:8px;font-size:12px;color:var(--sub);background:color-mix(in srgb,var(--pri) 9%,var(--card));border:1px solid color-mix(in srgb,var(--pri) 28%,transparent);margin-bottom:10px;line-height:1.5}
+.kbd{display:inline-block;padding:1px 5px;border-radius:4px;font:700 11px/1.3 ui-monospace,monospace;background:var(--card2);border:1px solid var(--bd);color:var(--txt)}
+.kgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+@media (max-width:600px){.kgrid{grid-template-columns:1fr}}
+.kitem{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:8px;background:var(--card2);border:1px solid var(--bd);font-size:12px}
+.con{max-height:280px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.45;padding:9px 10px;border-radius:8px;background:var(--card2);border:1px solid var(--bd);color:var(--txt);min-height:84px}
 
 .tlist{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
 .titem{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;background:var(--card2);border:1px solid var(--bd)}

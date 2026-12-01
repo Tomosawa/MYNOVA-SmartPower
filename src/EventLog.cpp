@@ -1,4 +1,5 @@
 #include "EventLog.h"
+#include "LogBuffer.h"
 
 #include <Arduino.h>
 #include <esp_timer.h>
@@ -49,7 +50,7 @@ void EventLog::begin(ConfigStore* store) {
         _entries[0]  = restored;
         _head        = 1 % MAX_ENTRIES;
         _count       = 1;
-        Serial.printf("[EventLog] Restored last critical event: [%s] %s - %s\n",
+        Console.printf("[EventLog] Restored last critical event: [%s] %s - %s\n",
                       eventTypeToStr(static_cast<EventType>(restored.type)),
                       restored.source,
                       restored.detail);
@@ -78,7 +79,7 @@ uint32_t EventLog::record(EventType type, const char* source, const char* detail
         storePtr = _store;
     }
 
-    Serial.printf("[EventLog] #%lu [%s] (%s) %s\n",
+    Console.printf("[EventLog] #%lu [%s] (%s) %s\n",
                   static_cast<unsigned long>(entry.seq),
                   eventTypeToStr(type),
                   entry.source,

@@ -1,4 +1,5 @@
 #include "WebServer.h"
+#include "LogBuffer.h"
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -380,22 +381,28 @@ void buildTelemetryJson(JsonDocument& doc,
     dObj["state"]      = displayStateToStr(disp.state);
     dObj["on"]         = disp.screenOn;
     dObj["brightness"] = disp.brightness;
+    dObj["lang"]       = (disp.lang == DisplayLang::EN) ? "en" : "zh";
 
     JsonObject wObj = doc["wifi"].to<JsonObject>();
-    wObj["rssi"]    = wifi.staConnected ? static_cast<int>(wifi.rssi) : 0;
-    wObj["ip"]      = wifi.staConnected ? wifi.ip : (wifi.apActive ? wifi.apIp : "");
-    wObj["sta"]     = wifi.staConnected;
-    wObj["ap"]      = wifi.apActive;
-    wObj["ssid"]    = wifi.ssid;
-    wObj["bssid"]   = wifi.staConnected ? wifi.bssid : "";
-    wObj["channel"] = wifi.staConnected ? static_cast<int>(wifi.channel) : 0;
+    wObj["rssi"]     = wifi.staConnected ? static_cast<int>(wifi.rssi) : 0;
+    wObj["ip"]       = wifi.staConnected ? wifi.ip : (wifi.apActive ? wifi.apIp : "");
+    wObj["sta"]      = wifi.staConnected;
+    wObj["ap"]       = wifi.apActive;
+    wObj["ssid"]     = wifi.ssid;
+    wObj["apSsid"]   = wifi.apSsid;
+    wObj["hostname"] = wifi.hostname;
+    wObj["bssid"]    = wifi.staConnected ? wifi.bssid : "";
+    wObj["channel"]  = wifi.staConnected ? static_cast<int>(wifi.channel) : 0;
 
     JsonObject mObj = doc["mqtt"].to<JsonObject>();
     mObj["enabled"]   = mqtt.enabled;
     mObj["connected"] = mqtt.connected;
 
+    char chipSn[12] = "";
+    ConfigStore::getShortSn(chipSn, sizeof(chipSn), false);
     JsonObject sObj = doc["sys"].to<JsonObject>();
     sObj["fw"]          = MYNOVA_FW_VERSION;
+    sObj["sn"]          = chipSn;
     sObj["flashMb"]     = MYNOVA_FLASH_MB;
     sObj["heap"]        = ESP.getFreeHeap();
     sObj["uptime"]      = static_cast<uint64_t>(esp_timer_get_time() / 1000000LL);
@@ -828,6 +835,7 @@ void populateConfigJson(JsonObject root, const AppConfig& cfg) {
     d["nightMode"]   = cfg.display.nightMode;
     d["nightStart"]  = cfg.display.nightStartHour;
     d["nightEnd"]    = cfg.display.nightEndHour;
+    d["lang"]        = (cfg.display.lang == DisplayLang::EN) ? "en" : "zh";
 
     JsonObject w = root["wifi"].to<JsonObject>();
     w["staEnabled"]       = cfg.wifi.staEnabled;
@@ -956,6 +964,10 @@ void applyConfigJsonToAppConfig(JsonObjectConst doc, AppConfig& cfg, bool preser
         } else if (!d["nightEndHour"].isNull()) {
             cfg.display.nightEndHour = clampHour(d["nightEndHour"]);
         }
+        if (d["lang"].is<const char*>()) {
+            const char* ls = d["lang"].as<const char*>();
+            cfg.display.lang = (ls && strcasecmp(ls, "en") == 0) ? DisplayLang::EN : DisplayLang::ZH;
+        }
     }
 
     if (doc["wifi"].is<JsonObjectConst>()) {
@@ -1001,9 +1013,7 @@ void applyConfigJsonToAppConfig(JsonObjectConst doc, AppConfig& cfg, bool preser
         if (!w["apEnabled"].isNull()) cfg.wifi.apEnabled = w["apEnabled"].as<bool>();
         if (w["apSsid"].is<const char*>()) {
             const char* s = w["apSsid"].as<const char*>();
-            if (s && s[0] != '\0') {
-                copyStr(cfg.wifi.apSsid, sizeof(cfg.wifi.apSsid), s);
-            }
+            copyStr(cfg.wifi.apSsid, sizeof(cfg.wifi.apSsid), s ? s : "");
         }
         if (!preserveEmptyPasswords && w["clearApPassword"].as<bool>()) {
             cfg.wifi.apPass[0] = '\0';
@@ -1018,9 +1028,7 @@ void applyConfigJsonToAppConfig(JsonObjectConst doc, AppConfig& cfg, bool preser
         }
         if (w["hostname"].is<const char*>()) {
             const char* h = w["hostname"].as<const char*>();
-            if (h && h[0] != '\0') {
-                copyStr(cfg.wifi.hostname, sizeof(cfg.wifi.hostname), h);
-            }
+            copyStr(cfg.wifi.hostname, sizeof(cfg.wifi.hostname), h ? h : "");
         }
         if (!w["roamEnabled"].isNull()) {
             cfg.wifi.roamEnabled = w["roamEnabled"].as<bool>();
@@ -1255,8 +1263,9 @@ struct WebServer::Impl {
     uint32_t         pendingActionAtMs = 0;
 
     // Web OTA exclusive session lock (per-request state lives in req->_tempObject)
-    bool             otaActive         = false;
-    bool             otaIoBusy         = false;
+    bool             otaActive             = false;
+    bool             otaIoBusy             = false;
+    size_t           crashDownloadInFlight = 0;
     bool             chunkBodyInFlight = false;
 
     // Resumable chunked Web OTA session state (guarded by mutex)
@@ -1533,7 +1542,12 @@ struct WebServer::Impl {
         serializeJson(doc, out);
         auto* resp = req->beginResponse(200, "application/json; charset=utf-8", out);
         resp->addHeader("Cache-Control", "no-store");
-        resp->addHeader("Content-Disposition", "attachment; filename=\"mynova-config.json\"");
+        char hostFile[33] = "";
+        copyStr(hostFile, sizeof(hostFile), cfg.wifi.hostname);
+        ConfigStore::sanitizeHostname(hostFile, sizeof(hostFile));
+        char dispHdr[96];
+        std::snprintf(dispHdr, sizeof(dispHdr), "attachment; filename=\"%s-config.json\"", hostFile);
+        resp->addHeader("Content-Disposition", dispHdr);
         req->send(resp);
     }
 
@@ -1822,6 +1836,175 @@ struct WebServer::Impl {
         sendOk(req);
     }
 
+    bool isOtaBusyLocked() const {
+        return otaActive || otaIoBusy || chunkOta.active || chunkOta.verifying ||
+               chunkOta.ioBusy || chunkBodyInFlight ||
+               (pendingAction == PendingAction::OTA_REBOOT);
+    }
+
+    void handleGetConsole(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) return;
+
+        bool     hasSince = false;
+        uint32_t sinceCur = 0;
+        if (req->hasParam("since")) {
+            const String val = req->getParam("since")->value();
+            if (val.length() > 0) {
+                char* endp = nullptr;
+                const unsigned long parsed = std::strtoul(val.c_str(), &endp, 10);
+                if (endp && *endp == '\0') {
+                    hasSince = true;
+                    sinceCur = static_cast<uint32_t>(parsed);
+                }
+            }
+        }
+        const bool isDownload = req->hasParam("download") && req->getParam("download")->value() == "1";
+        if (isDownload) {
+            hasSince = false;
+        }
+
+        String   text;
+        uint32_t nextCursor = 0;
+        bool     truncated  = false;
+        LogBuffer::snapshot(sinceCur, hasSince, text, nextCursor, truncated);
+
+        auto* resp = req->beginResponse(200, "text/plain; charset=utf-8", text);
+        resp->addHeader("Cache-Control", "no-store");
+        resp->addHeader("X-Console-Cursor", String(static_cast<unsigned long>(nextCursor)));
+        resp->addHeader("X-Console-Truncated", truncated ? "1" : "0");
+        resp->addHeader("X-Console-Capacity", String(static_cast<unsigned long>(LogBuffer::RING_CAPACITY)));
+        if (isDownload) {
+            char hostFile[33] = "";
+            if (deps.configStore) {
+                copyStr(hostFile, sizeof(hostFile), deps.configStore->getConfig().wifi.hostname);
+            }
+            ConfigStore::sanitizeHostname(hostFile, sizeof(hostFile));
+            char dispHdr[96];
+            std::snprintf(dispHdr, sizeof(dispHdr), "attachment; filename=\"%s-console.log\"", hostFile);
+            resp->addHeader("Content-Disposition", dispHdr);
+        }
+        req->send(resp);
+    }
+
+    void handleDeleteConsole(AsyncWebServerRequest* req) {
+        if (!checkMutationAllowed(req)) return;
+        LogBuffer::clear();
+        sendOk(req);
+    }
+
+    void handleGetCrash(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) return;
+        const CrashSummary cs = LogBuffer::getCrashSummary();
+
+        JsonDocument doc;
+        doc["hasCrash"] = cs.hasCrash;
+        if (cs.hasCrash) {
+            doc["valid"]  = cs.valid;
+            doc["size"]   = cs.imageSize;
+            doc["reason"] = cs.panicReason;
+            if (cs.valid) {
+                doc["task"]      = cs.taskName;
+                char hexBuf[16];
+                std::snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", static_cast<unsigned long>(cs.excPc));
+                doc["pc"]        = hexBuf;
+                doc["excCause"]  = cs.excCause;
+                std::snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", static_cast<unsigned long>(cs.excVaddr));
+                doc["excVaddr"]  = hexBuf;
+                doc["elfSha256"] = cs.elfSha256;
+                doc["corrupted"] = cs.btCorrupted;
+                JsonArray btArr  = doc["backtrace"].to<JsonArray>();
+                for (uint8_t i = 0; i < cs.btDepth && i < 16u; ++i) {
+                    std::snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", static_cast<unsigned long>(cs.bt[i]));
+                    btArr.add(hexBuf);
+                }
+            }
+        }
+        sendJson(req, 200, doc);
+    }
+
+    void handleDownloadCrash(AsyncWebServerRequest* req) {
+        if (!checkAuth(req)) return;
+        {
+            LockGuard lock(mutex);
+            if (isOtaBusyLocked()) {
+                sendError(req, 409, "OTA in progress");
+                return;
+            }
+            ++crashDownloadInFlight;
+        }
+        std::shared_ptr<void> dlGuard(nullptr, [this](void*) {
+            LockGuard lock(mutex);
+            if (crashDownloadInFlight > 0) {
+                --crashDownloadInFlight;
+            }
+        });
+
+        const CrashSummary cs = LogBuffer::getCrashSummary();
+        if (!cs.hasCrash || cs.imageSize == 0) {
+            sendError(req, 404, "No stored crash dump");
+            return;
+        }
+        const esp_partition_t* part = esp_partition_find_first(
+            ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, nullptr);
+        if (!part || part->size == 0) {
+            sendError(req, 404, "No coredump partition");
+            return;
+        }
+        const size_t relOffset = (cs.imageAddr >= part->address && cs.imageAddr < part->address + part->size)
+                                     ? static_cast<size_t>(cs.imageAddr - part->address)
+                                     : 0u;
+        const size_t totalSize = std::min<size_t>(cs.imageSize, part->size - relOffset);
+        if (totalSize == 0) {
+            sendError(req, 404, "Empty crash dump");
+            return;
+        }
+
+        auto* resp = req->beginChunkedResponse(
+            "application/octet-stream",
+            [part, relOffset, totalSize, dlGuard](uint8_t* buffer, size_t maxLen, size_t index) -> size_t {
+                (void)dlGuard;
+                if (index >= totalSize || maxLen == 0) {
+                    return 0;
+                }
+                const size_t toRead = std::min<size_t>(std::min<size_t>(maxLen, 1024u), totalSize - index);
+                if (esp_partition_read(part, relOffset + index, buffer, toRead) != ESP_OK) {
+                    return 0;
+                }
+                return toRead;
+            });
+        char hostFile[33] = "";
+        if (deps.configStore) {
+            copyStr(hostFile, sizeof(hostFile), deps.configStore->getConfig().wifi.hostname);
+        }
+        ConfigStore::sanitizeHostname(hostFile, sizeof(hostFile));
+        char dispHdr[96];
+        std::snprintf(dispHdr, sizeof(dispHdr), "attachment; filename=\"%s-coredump.bin\"", hostFile);
+        resp->addHeader("Content-Disposition", dispHdr);
+        resp->addHeader("Cache-Control", "no-store");
+        req->send(resp);
+    }
+
+    void handleDeleteCrash(AsyncWebServerRequest* req) {
+        if (!checkMutationAllowed(req)) return;
+        {
+            LockGuard lock(mutex);
+            if (isOtaBusyLocked()) {
+                sendError(req, 409, "OTA in progress");
+                return;
+            }
+            if (crashDownloadInFlight > 0) {
+                sendError(req, 409, "Crash dump download in progress");
+                return;
+            }
+        }
+        if (!LogBuffer::eraseCrashDump()) {
+            sendError(req, 500, "Failed to erase coredump");
+            return;
+        }
+        Console.println("[Crash] Stored CoreDump erased via Web");
+        sendOk(req);
+    }
+
     void handleGetInfo(AsyncWebServerRequest* req) {
         if (!checkAuth(req)) return;
         PsuTelemetry telem;
@@ -1836,7 +2019,11 @@ struct WebServer::Impl {
         doc["mfrLoc"]      = telem.mfrValid ? telem.mfrLocation : "";
         doc["mfrDate"]     = telem.mfrValid ? telem.mfrDate : "";
         doc["mfrSerial"]   = telem.mfrValid ? telem.mfrSerial : "";
+        char chipSn[12] = "";
+        ConfigStore::getShortSn(chipSn, sizeof(chipSn), false);
         doc["fw"]          = MYNOVA_FW_VERSION;
+        doc["sn"]          = chipSn;
+        doc["hostname"]    = wifi.hostname;
         doc["flashMb"]     = MYNOVA_FLASH_MB;
         doc["heap"]        = ESP.getFreeHeap();
         doc["rssi"]        = wifi.staConnected ? static_cast<int>(wifi.rssi) : 0;
@@ -1844,6 +2031,7 @@ struct WebServer::Impl {
         doc["uptime"]      = static_cast<uint64_t>(esp_timer_get_time() / 1000000LL);
         doc["resetReason"] = resetReasonToStr(static_cast<int>(esp_reset_reason()));
         doc["hasRescue"]   = hasFactoryRescuePartition();
+        doc["hasCrash"]    = LogBuffer::getCrashSummary().hasCrash;
         sendJson(req, 200, doc);
     }
 
@@ -2043,7 +2231,7 @@ struct WebServer::Impl {
                     }
                     if (aborted) {
                         Update.abort();
-                        Serial.println("[WebServer] OTA aborted on client disconnect");
+                        Console.println("[WebServer] OTA aborted on client disconnect");
                         notifyOtaState(false);
                     }
                 });
@@ -2112,7 +2300,7 @@ struct WebServer::Impl {
             }
 
             if (beginUpdate) {
-                Serial.printf("[WebServer] OTA start: %s\n", filename.c_str());
+                Console.printf("[WebServer] OTA start: %s\n", filename.c_str());
                 const bool begun = Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH);
                 const char* errStr = begun ? "" : Update.errorString();
                 {
@@ -2126,7 +2314,7 @@ struct WebServer::Impl {
                             st->errorCode   = 500;
                             copyStr(st->error, sizeof(st->error), errStr);
                         }
-                        Serial.printf("[WebServer] Update.begin failed: %s\n", errStr);
+                        Console.printf("[WebServer] Update.begin failed: %s\n", errStr);
                         return;
                     }
                 }
@@ -2211,7 +2399,7 @@ struct WebServer::Impl {
                         copyStr(st->error, sizeof(st->error), writeErr);
                     }
                 }
-                Serial.printf("[WebServer] Update.write failed: %s\n", writeErr);
+                Console.printf("[WebServer] Update.write failed: %s\n", writeErr);
                 notifyStop = true;
             } else if (final) {
                 const bool  endOk  = Update.end(true);
@@ -2232,10 +2420,10 @@ struct WebServer::Impl {
                     }
                 }
                 if (endOk) {
-                    Serial.printf("[WebServer] OTA success (%u bytes)\n",
+                    Console.printf("[WebServer] OTA success (%u bytes)\n",
                                   static_cast<unsigned>(index + len));
                 } else {
-                    Serial.printf("[WebServer] Update.end failed: %s\n", endErr);
+                    Console.printf("[WebServer] Update.end failed: %s\n", endErr);
                 }
                 notifyStop = true;
             } else {
@@ -2377,7 +2565,7 @@ struct WebServer::Impl {
                 (nowMs - chunkOta.lastActivityMs) >= OTA_SESSION_IDLE_TIMEOUT_MS) {
                 chunkOta.reset();
                 expiredOld = true;
-                Serial.println("[WebServer] Expired idle chunked OTA session before begin");
+                Console.println("[WebServer] Expired idle chunked OTA session before begin");
             }
             if (otaActive || otaIoBusy || chunkOta.verifying || chunkOta.ioBusy || chunkBodyInFlight ||
                 pendingAction == PendingAction::BOOT_RESCUE) {
@@ -2414,7 +2602,7 @@ struct WebServer::Impl {
                         resumed                 = true;
                         curReceived             = chunkOta.received;
                         curChunkSize            = chunkOta.chunkSize;
-                        Serial.printf("[WebServer] Chunked OTA resumed: %u/%u bytes\n",
+                        Console.printf("[WebServer] Chunked OTA resumed: %u/%u bytes\n",
                                       static_cast<unsigned>(curReceived),
                                       static_cast<unsigned>(fwSize));
                     } else {
@@ -2432,7 +2620,7 @@ struct WebServer::Impl {
                         curReceived             = 0;
                         curChunkSize            = chunkOta.chunkSize;
                         freshStarted            = true;
-                        Serial.printf("[WebServer] Chunked OTA begin: size=%u part=%s chunk=%u\n",
+                        Console.printf("[WebServer] Chunked OTA begin: size=%u part=%s chunk=%u\n",
                                       static_cast<unsigned>(fwSize),
                                       nextPart->label,
                                       static_cast<unsigned>(curChunkSize));
@@ -2746,13 +2934,13 @@ struct WebServer::Impl {
             }
 
             if (eraseFailed) {
-                Serial.printf("[WebServer] Chunked OTA erase failed at 0x%x (err=%d)\n",
+                Console.printf("[WebServer] Chunked OTA erase failed at 0x%x (err=%d)\n",
                               static_cast<unsigned>(eraseStart), static_cast<int>(eraseErr));
                 sendError(req, 500, "Flash erase failed");
                 return;
             }
             if (writeErr != ESP_OK) {
-                Serial.printf("[WebServer] Chunked OTA write failed at 0x%x (err=%d)\n",
+                Console.printf("[WebServer] Chunked OTA write failed at 0x%x (err=%d)\n",
                               static_cast<unsigned>(offset), static_cast<int>(writeErr));
             } else {
                 JsonDocument okDoc;
@@ -2812,18 +3000,18 @@ struct WebServer::Impl {
             errCode = 500;
             errMsg  = "Failed to read flash for SHA-256 verification";
         } else if (strcasecmp(actualSha, expectedSha) != 0) {
-            Serial.printf("[WebServer] Chunked OTA SHA-256 mismatch: got=%.16s... exp=%.16s...\n",
+            Console.printf("[WebServer] Chunked OTA SHA-256 mismatch: got=%.16s... exp=%.16s...\n",
                           actualSha, expectedSha);
             errCode = 400;
             errMsg  = "sha256 mismatch";
         } else if (!validateOtaPartitionImage(part, errMsg)) {
-            Serial.printf("[WebServer] Chunked OTA image validation failed: %s\n",
+            Console.printf("[WebServer] Chunked OTA image validation failed: %s\n",
                           errMsg ? errMsg : "invalid image");
             errCode = 400;
         } else {
             const esp_err_t bootErr = esp_ota_set_boot_partition(part);
             if (bootErr != ESP_OK) {
-                Serial.printf("[WebServer] esp_ota_set_boot_partition failed (err=%d)\n",
+                Console.printf("[WebServer] esp_ota_set_boot_partition failed (err=%d)\n",
                               static_cast<int>(bootErr));
                 errCode = 500;
                 errMsg  = "Failed to activate OTA boot partition";
@@ -2842,7 +3030,7 @@ struct WebServer::Impl {
             return;
         }
 
-        Serial.printf("[WebServer] Chunked OTA verified (SHA-256 OK, %u bytes) -> rebooting\n",
+        Console.printf("[WebServer] Chunked OTA verified (SHA-256 OK, %u bytes) -> rebooting\n",
                       static_cast<unsigned>(totalSize));
         auto* resp = req->beginResponse(200, "application/json; charset=utf-8",
                                         "{\"ok\":true,\"rebooting\":true}");
@@ -2868,7 +3056,7 @@ struct WebServer::Impl {
         if (wasActive) {
             notifyOtaState(false);
         }
-        Serial.println("[WebServer] Chunked OTA session aborted");
+        Console.println("[WebServer] Chunked OTA session aborted");
         sendOk(req);
     }
 };
@@ -3052,6 +3240,23 @@ bool WebServer::begin(const WebServerDeps& deps) {
     });
     _impl->server.on("/api/log", HTTP_DELETE, [this](AsyncWebServerRequest* req) {
         _impl->handleDeleteLog(req);
+    });
+
+    // WiFi Console log ring buffer (/api/console) & Flash CoreDump summary (/api/crash)
+    _impl->server.on("/api/console", HTTP_GET, [this](AsyncWebServerRequest* req) {
+        _impl->handleGetConsole(req);
+    });
+    _impl->server.on("/api/console", HTTP_DELETE, [this](AsyncWebServerRequest* req) {
+        _impl->handleDeleteConsole(req);
+    });
+    _impl->server.on("/api/crash/download", HTTP_GET, [this](AsyncWebServerRequest* req) {
+        _impl->handleDownloadCrash(req);
+    });
+    _impl->server.on("/api/crash", HTTP_GET, [this](AsyncWebServerRequest* req) {
+        _impl->handleGetCrash(req);
+    });
+    _impl->server.on("/api/crash", HTTP_DELETE, [this](AsyncWebServerRequest* req) {
+        _impl->handleDeleteCrash(req);
     });
 
     // POST /api/fan {pct}
@@ -3336,7 +3541,7 @@ bool WebServer::begin(const WebServerDeps& deps) {
 
     _impl->server.begin();
     _impl->started = true;
-    Serial.println("[WebServer] Started on port 80 (PROGMEM gzip + SSE + OTA)");
+    Console.println("[WebServer] Started on port 80 (PROGMEM gzip + SSE + OTA)");
     return true;
 }
 
@@ -3414,7 +3619,7 @@ void WebServer::loop() {
     }
     if (otaExpired) {
         _impl->notifyOtaState(false);
-        Serial.println("[WebServer] Chunked OTA session expired after 10 min idle");
+        Console.println("[WebServer] Chunked OTA session expired after 10 min idle");
     }
 
     if (actionToRun != PendingAction::NONE) {

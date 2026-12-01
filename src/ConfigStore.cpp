@@ -1,4 +1,5 @@
 #include "ConfigStore.h"
+#include "LogBuffer.h"
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -6,14 +7,17 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <esp_mac.h>
 
 namespace mynova {
 
 namespace {
 
-constexpr const char* NVS_NAMESPACE        = "mynova_v2";
-constexpr uint16_t    CONFIG_SCHEMA_VER    = 2;  // v2.1 (gracefully migrates v1)
+constexpr const char* NVS_NAMESPACE         = "mynova_v2";
+constexpr uint16_t    CONFIG_SCHEMA_VER     = 2;  // Keep v2 for full OTA rollback compatibility with v2.1/v2.2.0
+constexpr uint16_t    MAX_COMPAT_SCHEMA_VER = 3;  // Also accept transitional cfg_ver=3 cleanly and normalize to 2
 constexpr uint32_t    ENERGY_BLOB_MAGIC    = 0x4D594E45u;  // "MYNE"
 constexpr uint16_t    ENERGY_BLOB_VER      = 1;
 constexpr uint32_t    EXT_CFG_BLOB_MAGIC   = 0x4D594558u;  // "MYEX"
@@ -189,12 +193,17 @@ void sanitizeConfig(AppConfig& c) {
     if (c.display.loadDeltaW > 2000.0f) c.display.loadDeltaW = 2000.0f;
     if (c.display.nightStartHour > 23) c.display.nightStartHour = 23;
     if (c.display.nightEndHour > 23) c.display.nightEndHour = 7;
+    if (static_cast<uint8_t>(c.display.lang) > static_cast<uint8_t>(DisplayLang::EN)) {
+        c.display.lang = DisplayLang::ZH;
+    }
 
     // WiFi + Mesh
     if (c.wifi.txPowerDbm < 8) c.wifi.txPowerDbm = 8;
     if (c.wifi.txPowerDbm > 20) c.wifi.txPowerDbm = 20;
-    if (c.wifi.apSsid[0] == '\0') copyStr(c.wifi.apSsid, sizeof(c.wifi.apSsid), "MYNOVA");
-    if (c.wifi.hostname[0] == '\0') copyStr(c.wifi.hostname, sizeof(c.wifi.hostname), "mynova");
+    if (c.wifi.apSsid[0] == '\0') {
+        ConfigStore::defaultApSsid(c.wifi.apSsid, sizeof(c.wifi.apSsid));
+    }
+    ConfigStore::sanitizeHostname(c.wifi.hostname, sizeof(c.wifi.hostname));
     if (c.wifi.roamThresholdDbm < -90) c.wifi.roamThresholdDbm = -90;
     if (c.wifi.roamThresholdDbm > -50) c.wifi.roamThresholdDbm = -50;
     if (c.wifi.roamHysteresisDb < 3) c.wifi.roamHysteresisDb = 3;
@@ -379,7 +388,7 @@ bool extConfigChanged(const AppConfig& a, const AppConfig& b) {
 
 ConfigStore::ConfigStore() {
     _mutex = xSemaphoreCreateRecursiveMutex();
-    _cfg = defaultConfig();
+    // Leave _cfg at plain POD defaults until begin() so eFuse MAC reads occur after startup.
     _persistedCfg = _cfg;
 }
 
@@ -387,6 +396,106 @@ ConfigStore::~ConfigStore() {
     if (_mutex) {
         vSemaphoreDelete(_mutex);
         _mutex = nullptr;
+    }
+}
+
+namespace {
+
+bool readCachedFactoryMac(uint8_t out[6]) {
+    static portMUX_TYPE s_macMux = portMUX_INITIALIZER_UNLOCKED;
+    static bool         s_valid  = false;
+    static uint8_t      s_mac[6] = {0};
+
+    portENTER_CRITICAL(&s_macMux);
+    if (s_valid) {
+        std::memcpy(out, s_mac, 6);
+        portEXIT_CRITICAL(&s_macMux);
+        return true;
+    }
+    portEXIT_CRITICAL(&s_macMux);
+
+    uint8_t tmp[6] = {0};
+    if (esp_read_mac(tmp, ESP_MAC_WIFI_STA) != ESP_OK ||
+        (tmp[0] | tmp[1] | tmp[2] | tmp[3] | tmp[4] | tmp[5]) == 0) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&s_macMux);
+    std::memcpy(s_mac, tmp, 6);
+    s_valid = true;
+    portEXIT_CRITICAL(&s_macMux);
+    std::memcpy(out, tmp, 6);
+    return true;
+}
+
+}  // namespace
+
+void ConfigStore::getHardwareMac(char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    uint8_t mac[6] = {0};
+    if (!readCachedFactoryMac(mac)) {
+        out[0] = '\0';
+        return;
+    }
+    std::snprintf(out, outSize, "%02X:%02X:%02X:%02X:%02X:%02X",
+                  static_cast<unsigned>(mac[0]),
+                  static_cast<unsigned>(mac[1]),
+                  static_cast<unsigned>(mac[2]),
+                  static_cast<unsigned>(mac[3]),
+                  static_cast<unsigned>(mac[4]),
+                  static_cast<unsigned>(mac[5]));
+}
+
+void ConfigStore::getShortSn(char* out, size_t outSize, bool uppercase) {
+    if (!out || outSize == 0) return;
+    uint8_t mac[6] = {0};
+    if (!readCachedFactoryMac(mac)) {
+        copyStr(out, outSize, uppercase ? "S3" : "s3");
+        return;
+    }
+    std::snprintf(out, outSize, uppercase ? "%02X%02X%02X" : "%02x%02x%02x",
+                  static_cast<unsigned>(mac[3]),
+                  static_cast<unsigned>(mac[4]),
+                  static_cast<unsigned>(mac[5]));
+}
+
+void ConfigStore::defaultHostname(char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    char sn[12] = "";
+    getShortSn(sn, sizeof(sn), false);
+    std::snprintf(out, outSize, "mynova-%s", sn);
+}
+
+void ConfigStore::defaultApSsid(char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    char sn[12] = "";
+    getShortSn(sn, sizeof(sn), true);
+    std::snprintf(out, outSize, "MYNOVA-%s", sn);
+}
+
+void ConfigStore::sanitizeHostname(char* buf, size_t bufSize) {
+    if (!buf || bufSize == 0) return;
+    // Cap to 31 chars to match Arduino Core 3.x NetworkManager::default_hostname[32]
+    char tmp[32] = "";
+    const size_t maxOut = std::min<size_t>(bufSize - 1, sizeof(tmp) - 1);
+    size_t j = 0;
+    for (size_t i = 0; buf[i] != '\0' && j < maxOut; ++i) {
+        const unsigned char uc = static_cast<unsigned char>(buf[i]);
+        char ch = static_cast<char>(std::tolower(uc));
+        if (ch == '_') ch = '-';
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+            if (ch == '-' && (j == 0 || tmp[j - 1] == '-')) continue;
+            tmp[j++] = ch;
+        }
+    }
+    while (j > 0 && tmp[j - 1] == '-') {
+        --j;
+    }
+    tmp[j] = '\0';
+    if (j == 0) {
+        defaultHostname(buf, bufSize);
+    } else {
+        copyStr(buf, bufSize, tmp);
     }
 }
 
@@ -402,6 +511,7 @@ AppConfig ConfigStore::defaultConfig() {
     c.display.nightMode      = false;
     c.display.nightStartHour = 23;
     c.display.nightEndHour   = 7;
+    c.display.lang           = DisplayLang::ZH;
 
     c.wifi.staEnabled       = false;
     copyStr(c.wifi.staSsid, sizeof(c.wifi.staSsid), "");
@@ -413,10 +523,10 @@ AppConfig ConfigStore::defaultConfig() {
     copyStr(c.wifi.dns, sizeof(c.wifi.dns), "");
     c.wifi.txPowerDbm       = 19;
     c.wifi.apEnabled        = true;
-    copyStr(c.wifi.apSsid, sizeof(c.wifi.apSsid), "MYNOVA");
+    defaultApSsid(c.wifi.apSsid, sizeof(c.wifi.apSsid));
     copyStr(c.wifi.apPass, sizeof(c.wifi.apPass), "MyNova123");
     c.wifi.apAutoOffSec     = 300;
-    copyStr(c.wifi.hostname, sizeof(c.wifi.hostname), "mynova");
+    defaultHostname(c.wifi.hostname, sizeof(c.wifi.hostname));
     c.wifi.roamEnabled      = true;
     c.wifi.roamThresholdDbm = -75;
     c.wifi.roamHysteresisDb = 8;
@@ -505,11 +615,13 @@ bool ConfigStore::loadFromNvsLocked() {
     }
 
     const uint16_t ver = prefs.getUShort("cfg_ver", 0);
-    if (ver == 0 || ver > CONFIG_SCHEMA_VER) {
+    if (ver == 0 || ver > MAX_COMPAT_SCHEMA_VER) {
         prefs.end();
         _persistedCfg = _cfg;
         return true;
     }
+
+    const bool idMigrated = prefs.getBool("id_mig", false);
 
     auto readStr = [&prefs](const char* key, char* dst, size_t dstSize, const char* defVal) {
         String s = prefs.getString(key, defVal);
@@ -527,6 +639,7 @@ bool ConfigStore::loadFromNvsLocked() {
     _cfg.display.nightMode      = prefs.getBool("d_ngt", _cfg.display.nightMode);
     _cfg.display.nightStartHour = prefs.getUChar("d_ngt_s", _cfg.display.nightStartHour);
     _cfg.display.nightEndHour   = prefs.getUChar("d_ngt_e", _cfg.display.nightEndHour);
+    _cfg.display.lang           = static_cast<DisplayLang>(prefs.getUChar("d_lang", static_cast<uint8_t>(_cfg.display.lang)));
 
     // WiFi (v1 & v2)
     _cfg.wifi.staEnabled   = prefs.getBool("w_sta_en", _cfg.wifi.staEnabled);
@@ -583,12 +696,62 @@ bool ConfigStore::loadFromNvsLocked() {
             unpackExtBlob(ext, _cfg);
         }
     } else if (ver == 1) {
-        Serial.println("[ConfigStore] Migrating NVS schema v1 -> v2 (preserving existing keys + v2.1 defaults)");
+        Console.println("[ConfigStore] Migrating NVS schema v1 -> v2 (preserving existing keys + v2.1 defaults)");
     }
 
     prefs.end();
 
+    // One-time rollback-safe identity migration: upgrade legacy generic defaults ("mynova" / "MYNOVA")
+    // to per-chip "mynova-<sn>" / "MYNOVA-<SN>" while preserving any user-customized names.
+    // Tracked via independent "id_mig" key so cfg_ver stays at 2 (backward-compatible with v2.2.0 rollback).
+    bool migratedIdentity = false;
+    if (!idMigrated) {
+        if (std::strcmp(_cfg.wifi.hostname, "mynova") == 0) {
+            defaultHostname(_cfg.wifi.hostname, sizeof(_cfg.wifi.hostname));
+            migratedIdentity = true;
+        }
+        if (std::strcmp(_cfg.wifi.apSsid, "MYNOVA") == 0) {
+            defaultApSsid(_cfg.wifi.apSsid, sizeof(_cfg.wifi.apSsid));
+            migratedIdentity = true;
+        }
+    }
+
     sanitizeConfig(_cfg);
+
+    if (ver != CONFIG_SCHEMA_VER || !idMigrated) {
+        Preferences rwPrefs;
+        if (rwPrefs.begin(NVS_NAMESPACE, false)) {
+            bool ok = true;
+            if (migratedIdentity) {
+                if (rwPrefs.putString("w_host", _cfg.wifi.hostname) != std::strlen(_cfg.wifi.hostname)) ok = false;
+                if (rwPrefs.putString("w_ap_ss", _cfg.wifi.apSsid) != std::strlen(_cfg.wifi.apSsid)) ok = false;
+            }
+            if (ver == 1) {
+                ExtConfigBlobV21 ext{};
+                packExtBlob(_cfg, ext);
+                if (rwPrefs.putBytes("v21_ext_cfg", &ext, sizeof(ext)) != sizeof(ext)) ok = false;
+            }
+            if (ok && ver != CONFIG_SCHEMA_VER) {
+                if (rwPrefs.putUShort("cfg_ver", CONFIG_SCHEMA_VER) != sizeof(uint16_t)) ok = false;
+            }
+            if (ok && !idMigrated) {
+                if (rwPrefs.putBool("id_mig", true) != 1) ok = false;
+            }
+            if (ok) {
+                Console.printf("[ConfigStore] NVS migration complete (ver=%u->%u, host=%s, ap=%s)\n",
+                              static_cast<unsigned>(ver),
+                              static_cast<unsigned>(CONFIG_SCHEMA_VER),
+                              _cfg.wifi.hostname,
+                              _cfg.wifi.apSsid);
+            } else {
+                Console.println("[ConfigStore] Warning: NVS migration write incomplete; will retry next boot");
+            }
+            rwPrefs.end();
+        } else {
+            Console.println("[ConfigStore] Warning: failed to open NVS rw for migration");
+        }
+    }
+
     _persistedCfg = _cfg;
     return true;
 }
@@ -654,9 +817,10 @@ bool ConfigStore::saveConfigLocked(AppConfig& clean) {
         return false;
     }
 
-    const uint16_t storedVer     = prefs.getUShort("cfg_ver", 0);
-    const bool     firstWrite    = (storedVer == 0 || storedVer > CONFIG_SCHEMA_VER);
-    const bool     migratingV1   = (storedVer == 1);
+    const uint16_t storedVer       = prefs.getUShort("cfg_ver", 0);
+    const bool     firstWrite      = (storedVer == 0 || storedVer > MAX_COMPAT_SCHEMA_VER);
+    const bool     migratingV1     = (storedVer == 1);
+    const bool     updateSchemaVer = (storedVer > 0 && storedVer != CONFIG_SCHEMA_VER);
 
     size_t writes = 0;
     bool allOk = true;
@@ -754,6 +918,7 @@ bool ConfigStore::saveConfigLocked(AppConfig& clean) {
     wBool("d_ngt", clean.display.nightMode, p.display.nightMode);
     wU8("d_ngt_s", clean.display.nightStartHour, p.display.nightStartHour);
     wU8("d_ngt_e", clean.display.nightEndHour, p.display.nightEndHour);
+    wU8("d_lang", static_cast<uint8_t>(clean.display.lang), static_cast<uint8_t>(p.display.lang));
 
     // WiFi
     wBool("w_sta_en", clean.wifi.staEnabled, p.wifi.staEnabled);
@@ -807,8 +972,17 @@ bool ConfigStore::saveConfigLocked(AppConfig& clean) {
         }
     }
 
+    // Mark per-chip identity migration complete on first write so fresh devices keep user choices.
+    if (allOk && firstWrite) {
+        if (prefs.putBool("id_mig", true) != 1) {
+            allOk = false;
+        } else {
+            ++writes;
+        }
+    }
+
     // Write schema version LAST so a power loss mid-write never commits partial NVS state.
-    if (allOk && (firstWrite || migratingV1)) {
+    if (allOk && (firstWrite || updateSchemaVer)) {
         if (prefs.putUShort("cfg_ver", CONFIG_SCHEMA_VER) != sizeof(uint16_t)) {
             allOk = false;
         } else {
@@ -819,7 +993,7 @@ bool ConfigStore::saveConfigLocked(AppConfig& clean) {
     prefs.end();
 
     if (!allOk) {
-        Serial.println("[ConfigStore] NVS write failed; keeping previous persisted state");
+        Console.println("[ConfigStore] NVS write failed; keeping previous persisted state");
         return false;
     }
 
@@ -827,7 +1001,7 @@ bool ConfigStore::saveConfigLocked(AppConfig& clean) {
     _persistedCfg = clean;
 
     if (writes > 0) {
-        Serial.printf("[ConfigStore] Saved %u changed NVS key(s)\n", static_cast<unsigned>(writes));
+        Console.printf("[ConfigStore] Saved %u changed NVS key(s)\n", static_cast<unsigned>(writes));
     }
     return true;
 }
@@ -902,7 +1076,7 @@ bool ConfigStore::writeTasksBlobLocked(const std::vector<PeriodTask>& periodTask
     if (needWrite) {
         const size_t written = prefs.putBytes("tasks_bin_v2", buf, offset);
         if (written != offset) {
-            Serial.printf("[ConfigStore] Failed to persist tasks_bin_v2 (%u/%u bytes)\n",
+            Console.printf("[ConfigStore] Failed to persist tasks_bin_v2 (%u/%u bytes)\n",
                           static_cast<unsigned>(written),
                           static_cast<unsigned>(offset));
             ok = false;
@@ -1010,7 +1184,7 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
                 return true;
             }
         }
-        Serial.println("[ConfigStore] Invalid tasks_bin_v2 blob; checking legacy JSON fallback");
+        Console.println("[ConfigStore] Invalid tasks_bin_v2 blob; checking legacy JSON fallback");
         if (!prefs.begin(NVS_NAMESPACE, true)) {
             return false;
         }
@@ -1027,7 +1201,7 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, raw);
     if (err || doc["v"].as<int>() != 1) {
-        Serial.printf("[ConfigStore] Invalid legacy tasks_v2 JSON: %s\n", err.c_str());
+        Console.printf("[ConfigStore] Invalid legacy tasks_v2 JSON: %s\n", err.c_str());
         return false;
     }
 
@@ -1076,7 +1250,7 @@ bool ConfigStore::loadTasks(std::vector<PeriodTask>& periodOut,
 
     // Migrate legacy JSON tasks_v2 -> compact binary tasks_bin_v2 and reclaim JSON key
     if (writeTasksBlobLocked(periodOut, condOut)) {
-        Serial.println("[ConfigStore] Migrated legacy tasks_v2 JSON -> compact binary tasks_bin_v2");
+        Console.println("[ConfigStore] Migrated legacy tasks_v2 JSON -> compact binary tasks_bin_v2");
     }
 
     return true;

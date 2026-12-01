@@ -1,4 +1,5 @@
 #include "MqttHa.h"
+#include "LogBuffer.h"
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -135,7 +136,7 @@ void mqttCleanupTaskFunc(void* arg) {
             }
             esp_mqtt_client_stop(ctx->client);
             esp_mqtt_client_destroy(ctx->client);
-            Serial.println("[MqttHa] Retired client cleaned up asynchronously");
+            Console.println("[MqttHa] Retired client cleaned up asynchronously");
         }
         if (ctx->cleanupFlag) {
             ctx->cleanupFlag->store(false, std::memory_order_release);
@@ -153,6 +154,7 @@ struct MqttHa::Impl {
     MqttConfig cfg;
     MqttStatus status;
     char       deviceId[32]         = "mynova";
+    char       deviceName[40]       = "MYNOVA SmartPower";
     char       baseTopic[80]        = "";
     char       availTopic[96]       = "";
     char       activeAvailTopic[96] = "";
@@ -267,7 +269,7 @@ struct MqttHa::Impl {
                 if (doDiscovery) {
                     esp_mqtt_client_subscribe_single(ev->client, birth, 1);
                 }
-                Serial.println("[MqttHa] Connected to broker");
+                Console.println("[MqttHa] Connected to broker");
                 break;
             }
 
@@ -275,7 +277,7 @@ struct MqttHa::Impl {
                 LockGuard lock(mutex);
                 if (ev->client != client) return;
                 status.connected = false;
-                Serial.println("[MqttHa] Disconnected from broker");
+                Console.println("[MqttHa] Disconnected from broker");
                 break;
             }
 
@@ -308,7 +310,7 @@ struct MqttHa::Impl {
                             discoveryIndex   = 0;
                         }
                         immediatePubNeeded = true;
-                        Serial.println("[MqttHa] HA birth 'online' received -> re-publishing discovery");
+                        Console.println("[MqttHa] HA birth 'online' received -> re-publishing discovery");
                     }
                     return;
                 }
@@ -332,7 +334,7 @@ struct MqttHa::Impl {
                     if (ev->client != client) return;
                 }
                 if (ev->error_handle) {
-                    Serial.printf("[MqttHa] Transport/protocol error type=%d code=%d\n",
+                    Console.printf("[MqttHa] Transport/protocol error type=%d code=%d\n",
                                   static_cast<int>(ev->error_handle->error_type),
                                   static_cast<int>(ev->error_handle->connect_return_code));
                 }
@@ -381,7 +383,7 @@ struct MqttHa::Impl {
                 ctx->cleanupFlag  = cleanupInProgress;
                 cleanupInProgress->store(true, std::memory_order_release);
                 if (xTaskCreate(mqttCleanupTaskFunc, "MqttCleanup", 4096, ctx, 1, nullptr) == pdPASS) {
-                    Serial.println("[MqttHa] Scheduled async client teardown");
+                    Console.println("[MqttHa] Scheduled async client teardown");
                     return;
                 }
                 cleanupInProgress->store(false, std::memory_order_release);
@@ -398,7 +400,7 @@ struct MqttHa::Impl {
         esp_mqtt_client_stop(oldClient);
         feedWatchdogIfSubscribed();
         esp_mqtt_client_destroy(oldClient);
-        Serial.println("[MqttHa] Client stopped");
+        Console.println("[MqttHa] Client stopped");
     }
 
     void startClientIfReady() {
@@ -456,7 +458,7 @@ struct MqttHa::Impl {
 
         esp_mqtt_client_handle_t handle = esp_mqtt_client_init(&mc);
         if (!handle) {
-            Serial.println("[MqttHa] esp_mqtt_client_init failed");
+            Console.println("[MqttHa] esp_mqtt_client_init failed");
             return;
         }
 
@@ -470,19 +472,20 @@ struct MqttHa::Impl {
         if (esp_mqtt_client_start(handle) == ESP_OK) {
             LockGuard lock(mutex);
             clientStarted = true;
-            Serial.printf("[MqttHa] Starting client -> %s:%u (id=%s)\n",
+            Console.printf("[MqttHa] Starting client -> %s:%u (id=%s)\n",
                           c.host, static_cast<unsigned>(c.port), devId);
         } else {
-            Serial.println("[MqttHa] esp_mqtt_client_start failed");
+            Console.println("[MqttHa] esp_mqtt_client_start failed");
             stopClient(true);
         }
     }
 
-    void addDeviceBlock(JsonDocument& doc, const PsuTelemetry& telem, const WifiStatus& wifi) const {
+    void addDeviceBlock(JsonDocument& doc, const PsuTelemetry& telem, const WifiStatus& wifi,
+                        const char* devId, const char* devName) const {
         JsonObject dev = doc["device"].to<JsonObject>();
         JsonArray ids  = dev["identifiers"].to<JsonArray>();
-        ids.add(deviceId);
-        dev["name"]         = "MYNOVA SmartPower";
+        ids.add((devId && devId[0] != '\0') ? devId : deviceId);
+        dev["name"]         = (devName && devName[0] != '\0') ? devName : "MYNOVA SmartPower";
         dev["manufacturer"] = (telem.mfrValid && telem.mfrId[0] != '\0') ? telem.mfrId : "MYNOVA";
         dev["model"]        = (telem.mfrValid && telem.mfrModel[0] != '\0') ? telem.mfrModel : "SmartPower S3";
         if (telem.mfrValid && telem.mfrRevision[0] != '\0') {
@@ -507,6 +510,7 @@ struct MqttHa::Impl {
         char statT[96];
         char cmdPfx[96];
         char devId[32];
+        char devName[40];
         {
             LockGuard lock(mutex);
             if (!client || !status.connected) return -1;
@@ -518,6 +522,7 @@ struct MqttHa::Impl {
             copyStr(statT, sizeof(statT), stateTopic);
             copyStr(cmdPfx, sizeof(cmdPfx), cmdPrefix);
             copyStr(devId, sizeof(devId), deviceId);
+            copyStr(devName, sizeof(devName), deviceName);
         }
 
         const char* domain = nullptr;
@@ -527,7 +532,7 @@ struct MqttHa::Impl {
         doc["availability_topic"]    = avail;
         doc["payload_available"]     = "online";
         doc["payload_not_available"] = "offline";
-        addDeviceBlock(doc, telem, wifi);
+        addDeviceBlock(doc, telem, wifi, devId, devName);
 
         auto setSensor = [&](const char* obj, const char* name, const char* devClass,
                              const char* stateClass, const char* unit, const char* valTpl,
@@ -902,20 +907,35 @@ MqttHa::~MqttHa() {
     }
 }
 
-bool MqttHa::begin(const MqttConfig& cfg, const char* deviceId) {
+bool MqttHa::begin(const MqttConfig& cfg, const char* deviceId, const char* deviceName) {
     LockGuard lock(_impl->mutex);
     _impl->cfg            = cfg;
     _impl->status.enabled = cfg.enabled;
     _impl->status.connected = false;
     copyStr(_impl->deviceId, sizeof(_impl->deviceId),
             (deviceId && deviceId[0] != '\0') ? deviceId : "mynova");
+    copyStr(_impl->deviceName, sizeof(_impl->deviceName),
+            (deviceName && deviceName[0] != '\0') ? deviceName : _impl->deviceId);
     _impl->refreshCachedSettingsFromNvsLocked();
     _impl->rebuildTopicsLocked();
     _impl->configDirty = true;
 
-    Serial.printf("[MqttHa] Initialized (enabled=%d, id=%s, prefix=%s)\n",
-                  cfg.enabled ? 1 : 0, _impl->deviceId, _impl->baseTopic);
+    Console.printf("[MqttHa] Initialized (enabled=%d, id=%s, name=%s, prefix=%s)\n",
+                  cfg.enabled ? 1 : 0, _impl->deviceId, _impl->deviceName, _impl->baseTopic);
     return true;
+}
+
+void MqttHa::setDeviceName(const char* deviceName) {
+    LockGuard lock(_impl->mutex);
+    const char* next = (deviceName && deviceName[0] != '\0') ? deviceName : _impl->deviceId;
+    if (std::strcmp(_impl->deviceName, next) == 0) {
+        return;
+    }
+    copyStr(_impl->deviceName, sizeof(_impl->deviceName), next);
+    if (_impl->status.connected && _impl->cfg.haDiscovery) {
+        _impl->discoveryPending = true;
+        _impl->discoveryIndex   = 0;
+    }
 }
 
 void MqttHa::applyConfig(const MqttConfig& cfg) {
@@ -1154,7 +1174,7 @@ void MqttHa::loop(const PsuTelemetry& telem,
                     _impl->discoveryHadMfr    = telem.mfrValid;
                     copyStr(_impl->discoveryIp, sizeof(_impl->discoveryIp), wifi.ip);
                     _impl->immediatePubNeeded = true;
-                    Serial.printf("[MqttHa] Published all %u HA discovery entities\n",
+                    Console.printf("[MqttHa] Published all %u HA discovery entities\n",
                                   static_cast<unsigned>(TOTAL_DISCOVERY_ENTITIES));
                     break;
                 }

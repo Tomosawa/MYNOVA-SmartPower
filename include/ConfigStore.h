@@ -68,8 +68,15 @@ public:
     // Erase all MYNOVA v2 (and legacy v1 "MYNOVA") NVS data and restore factory defaults.
     bool factoryReset();
 
-    // Populate a fresh AppConfig with verified v2.1 defaults.
+    // Populate a fresh AppConfig with verified defaults (including per-chip mynova-<sn> hostname & AP SSID).
     static AppConfig defaultConfig();
+
+    // Per-chip hardware identity derived from factory eFuse STA MAC (always valid even in AP-only mode).
+    static void getHardwareMac(char* out, size_t outSize);
+    static void getShortSn(char* out, size_t outSize, bool uppercase = false);
+    static void defaultHostname(char* out, size_t outSize);
+    static void defaultApSsid(char* out, size_t outSize);
+    static void sanitizeHostname(char* buf, size_t bufSize);
 
 private:
     bool loadFromNvsLocked();

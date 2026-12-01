@@ -1,10 +1,12 @@
 #include "PmbusDriver.h"
+#include "LogBuffer.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <driver/gpio.h>
 #include <esp_timer.h>
 
 namespace mynova {
@@ -151,11 +153,14 @@ bool PmbusDriver::begin(TwoWire* wire,
     _pskillPin = pskillPin;
     _addr      = addr;
 
-    // Safe startup state: write LOW latch BEFORE switching to OUTPUT to prevent soft-reset glitch.
-    digitalWrite(_psonPin, LOW);
-    digitalWrite(_pskillPin, LOW);
+    // Safe startup state: pre-latch GPIO output registers LOW via ESP-IDF driver before
+    // enabling OUTPUT mode (avoids both soft-reset glitch and Arduino Core 3.x Periman warning).
+    gpio_set_level(static_cast<gpio_num_t>(_psonPin), 0);
+    gpio_set_level(static_cast<gpio_num_t>(_pskillPin), 0);
     pinMode(_psonPin, OUTPUT);
     pinMode(_pskillPin, OUTPUT);
+    digitalWrite(_psonPin, LOW);
+    digitalWrite(_pskillPin, LOW);
     _commandedOn = false;
 
     // Release any stuck slave holding SDA low after a mid-transaction reset.
@@ -165,7 +170,7 @@ bool PmbusDriver::begin(TwoWire* wire,
     _wire->setTimeOut(50);  // Prevent indefinite I2C clock-stretch lockups
     _lastIntegrateMs = millis();
 
-    Serial.printf("[PmbusDriver] Init %s (SDA=%u, SCL=%u, addr=0x%02X @ %luHz)\n",
+    Console.printf("[PmbusDriver] Init %s (SDA=%u, SCL=%u, addr=0x%02X @ %luHz)\n",
                   ok ? "OK" : "FAILED", _sdaPin, _sclPin, addr,
                   static_cast<unsigned long>(PMBUS_I2C_FREQ_HZ));
     return ok;
@@ -173,12 +178,12 @@ bool PmbusDriver::begin(TwoWire* wire,
 
 void PmbusDriver::recoverI2cBusLocked() {
     if (!_wire) return;
-    Serial.println("[PmbusDriver] Attempting I2C stuck-bus recovery (9x SCL + STOP)");
+    Console.println("[PmbusDriver] Attempting I2C stuck-bus recovery (9x SCL + STOP)");
     _wire->end();
     vTaskDelay(pdMS_TO_TICKS(5));  // Allow ESP-IDF 5 Periman cleanup before re-init
     releaseI2cBusPins(_sdaPin, _sclPin);
     if (!_wire->begin(_sdaPin, _sclPin, PMBUS_I2C_FREQ_HZ)) {
-        Serial.println("[PmbusDriver] ERROR: Wire re-begin failed during I2C recovery");
+        Console.println("[PmbusDriver] ERROR: Wire re-begin failed during I2C recovery");
         return;
     }
     _wire->setTimeOut(50);
@@ -195,7 +200,7 @@ void PmbusDriver::setPower(bool on) {
 void PmbusDriver::powerOn() {
     LockGuard lock(_mutex);
     if (_safetyLatched) {
-        Serial.printf("[PmbusDriver] Blocked powerOn: safety latched (%s)\n", _telem.safetyTripReason);
+        Console.printf("[PmbusDriver] Blocked powerOn: safety latched (%s)\n", _telem.safetyTripReason);
         return;
     }
     // Safe no-op if already energized (prevents re-arming inrush blanking on redundant ON commands)
@@ -211,7 +216,7 @@ void PmbusDriver::powerOn() {
     _powerTransitionMs  = millis();
     _hasPowerTransition = true;
     _inrushBlankPending = true;
-    Serial.println("[PmbusDriver] PSU Power ON commanded");
+    Console.println("[PmbusDriver] PSU Power ON commanded");
 }
 
 void PmbusDriver::powerOff() {
@@ -223,7 +228,7 @@ void PmbusDriver::powerOff() {
     _commandedOn        = false;
     _powerTransitionMs  = millis();
     _hasPowerTransition = true;
-    Serial.println("[PmbusDriver] PSU Power OFF commanded");
+    Console.println("[PmbusDriver] PSU Power OFF commanded");
 }
 
 void PmbusDriver::reassertPowerOff() {
@@ -464,7 +469,7 @@ bool PmbusDriver::unlatchSafety() {
     _telem.safetyTripReason[0] = '\0';
     formatFaultTextLocked();
     if (wasLatched) {
-        Serial.println("[PmbusDriver] Software safety latch cleared");
+        Console.println("[PmbusDriver] Software safety latch cleared");
     }
     return wasLatched;
 }
@@ -482,7 +487,7 @@ void PmbusDriver::triggerSafetyLatch(const char* reason) {
         _telem.safetyLatched = true;
     }
     formatFaultTextLocked();
-    Serial.printf("[PmbusDriver] SAFETY TRIP! latched=%u reason=%s\n",
+    Console.printf("[PmbusDriver] SAFETY TRIP! latched=%u reason=%s\n",
                   _safetyLatched ? 1u : 0u,
                   _telem.safetyTripReason);
 }
@@ -1175,7 +1180,7 @@ void PmbusDriver::readMfrInfoLocked() {
         _telem.mfrValid = true;
         _mfrProbed      = true;
         _mfrAttempts    = 0;
-        Serial.printf("[PmbusDriver] PSU MFR: %s %s rev=%s sn=%s\n",
+        Console.printf("[PmbusDriver] PSU MFR: %s %s rev=%s sn=%s\n",
                       _telem.mfrId, _telem.mfrModel, _telem.mfrRevision, _telem.mfrSerial);
     } else if (++_mfrAttempts >= 3) {
         _mfrProbed = true;
@@ -1241,7 +1246,7 @@ void PmbusDriver::detectRatedPowerLocked() {
     }
 
     updateEffectiveRatedPowerLocked();
-    Serial.printf("[PmbusDriver] Rated power: detected=%uW (%.1fA), effective=%uW (%.1fA)\n",
+    Console.printf("[PmbusDriver] Rated power: detected=%uW (%.1fA), effective=%uW (%.1fA)\n",
                   static_cast<unsigned>(_detectedRatedPowerW),
                   static_cast<double>(_detectedRatedCurrentA),
                   static_cast<unsigned>(_telem.ratedPowerW),
@@ -1294,7 +1299,7 @@ void PmbusDriver::pollStatusLocked() {
             if (_telem.activeFaults == SW_CML_BIT) {
                 uint8_t cml = 0;
                 if (readByteLocked(CMD_STATUS_CML, cml) && cml == 0x80u) {
-                    Serial.println("[PmbusDriver] Clearing probe-induced STATUS_CML (0x80 unsupported cmd)");
+                    Console.println("[PmbusDriver] Clearing probe-induced STATUS_CML (0x80 unsupported cmd)");
                     if (sendClearFaultsLocked()) {
                         if (readWordLocked(CMD_STATUS_WORD, sw) && sw != 0xFFFFu) {
                             _telem.faultWord    = sw;

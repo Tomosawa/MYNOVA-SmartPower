@@ -5,7 +5,7 @@
 #include <ctime>
 
 #ifndef MYNOVA_FW_VERSION
-#define MYNOVA_FW_VERSION "2.2.0"
+#define MYNOVA_FW_VERSION "2.2.2"
 #endif
 
 #ifndef MYNOVA_FLASH_MB
@@ -39,17 +39,23 @@ inline bool getLocalTm(time_t utcSec, int16_t tzOffsetMin, struct tm* outTm) {
 // Configuration Structures (POD / fixed-buffer for lock-safe snapshot copies)
 // ============================================================================
 
+enum class DisplayLang : uint8_t {
+    ZH = 0,  // Simplified Chinese (default)
+    EN = 1   // English
+};
+
 struct DisplayConfig {
-    uint8_t  brightness     = 65;     // 0..100% (factory default 65% for OLED longevity)
-    uint16_t dimSec         = 30;     // Inactivity seconds before DIM (0 = disable dim)
-    uint16_t offOnSec       = 180;    // Inactivity seconds before SLEEP when PSU ON (0 = never)
-    uint16_t offStbSec      = 20;     // Inactivity seconds before SLEEP when PSU OFF (0 = never)
-    bool     screensaver    = true;   // Low-pixel-ratio moving readout before SLEEP
-    bool     wakeOnLoad     = true;   // Wake display on significant load step
-    float    loadDeltaW     = 15.0f;  // Load change threshold in Watts
-    bool     nightMode      = false;  // Ultra-dim + quick sleep during night window
-    uint8_t  nightStartHour = 23;     // 0..23
-    uint8_t  nightEndHour   = 7;      // 0..23
+    uint8_t     brightness     = 65;               // 0..100% (factory default 65% for OLED longevity)
+    uint16_t    dimSec         = 30;               // Inactivity seconds before DIM (0 = disable dim)
+    uint16_t    offOnSec       = 180;              // Inactivity seconds before SLEEP when PSU ON (0 = never)
+    uint16_t    offStbSec      = 20;               // Inactivity seconds before SLEEP when PSU OFF (0 = never)
+    bool        screensaver    = true;             // Low-pixel-ratio moving readout before SLEEP
+    bool        wakeOnLoad     = true;             // Wake display on significant load step
+    float       loadDeltaW     = 15.0f;            // Load change threshold in Watts
+    bool        nightMode      = false;            // Ultra-dim + quick sleep during night window
+    uint8_t     nightStartHour = 23;               // 0..23
+    uint8_t     nightEndHour   = 7;                // 0..23
+    DisplayLang lang           = DisplayLang::ZH;  // OLED UI language (ZH / EN)
 
     bool operator==(const DisplayConfig& o) const {
         return brightness == o.brightness &&
@@ -61,7 +67,8 @@ struct DisplayConfig {
                loadDeltaW == o.loadDeltaW &&
                nightMode == o.nightMode &&
                nightStartHour == o.nightStartHour &&
-               nightEndHour == o.nightEndHour;
+               nightEndHour == o.nightEndHour &&
+               lang == o.lang;
     }
     bool operator!=(const DisplayConfig& o) const { return !(*this == o); }
 };
@@ -524,6 +531,7 @@ struct DisplayStatus {
     bool         screenOn   = true;
     uint8_t      brightness = 65;
     uint8_t      activePage = 0;
+    DisplayLang  lang       = DisplayLang::ZH;
 };
 
 struct WifiStatus {
@@ -535,6 +543,7 @@ struct WifiStatus {
     char    apIp[16]     = "10.0.10.1";
     char    ssid[33]     = "";
     char    apSsid[33]   = "";
+    char    hostname[33] = "";
     char    mac[18]      = "";
 
     // v2.1 Mesh WiFi telemetry

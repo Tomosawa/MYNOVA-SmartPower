@@ -27,7 +27,7 @@
 
 <header class="hdr">
   <div class="hdr-in">
-    <div class="brand"><svg class="ic ic-b"><use href="#i-bolt"/></svg><span>MYNOVA <small>v2.2.0</small></span></div>
+    <div class="brand"><svg class="ic ic-b"><use href="#i-bolt"/></svg><span><b id="b-host">MYNOVA</b> <small id="b-fw">v2.2.2</small></span></div>
     <div class="hdr-r">
       <span id="b-link" class="pill pill-dim"><i class="dot"></i><b id="s-link">连接中</b></span>
       <span id="b-rssi" class="pill pill-dim"><svg class="ic"><use href="#i-wifi"/></svg><span id="s-rssi">--</span></span>
@@ -48,6 +48,7 @@
 
 <main class="wrap">
   <section id="p-dash" class="pane on">
+    <div class="tip" data-i18n="Live AC/DC telemetry & 12V control. See bottom card for OLED physical button controls.">实时查看交流/直流电参数与控制 12V 输出；页面底部附带板载 OLED 实体按键速查。</div>
     <div id="al-latch" class="alert alert-err hide">
       <div class="al-msg"><svg class="ic"><use href="#i-warn"/></svg><div><b data-i18n="Safety Latched">安全保护锁存</b><div id="d-latch-txt" class="sub"></div></div></div>
       <button id="btn-unlatch" class="btn btn-sm btn-err" data-i18n="Unlatch">解除安全锁存</button>
@@ -148,13 +149,25 @@
         <input id="q-oled-br" class="rng mt" type="range" min="0" max="100" value="65">
       </div>
     </div>
+
+    <div class="card mt">
+      <div class="card-h"><span data-i18n="Physical Button Guide (OLED)">实体按键操作指南 (OLED)</span><span class="sub" data-i18n="Also on OLED Page 5">OLED 第 5 页自带速查</span></div>
+      <div class="kgrid">
+        <div class="kitem"><span><span class="kbd">SET</span> ×3</span><span class="sub" data-i18n="Toggle 12V output (anti-misclick)">三击开关 12V 输出（防误触）</span></div>
+        <div class="kitem"><span><span class="kbd">SET</span> <span data-i18n="Hold">长按</span></span><span class="sub" data-i18n="Open/Exit menu (SET=OK, >=Next)">打开/退出菜单（SET选 &gt;切项）</span></div>
+        <div class="kitem"><span><span class="kbd">&gt;</span> ×1 / ×2</span><span class="sub" data-i18n="Tap: next page · 2x: sleep · Hold: home">单击切页 · 双击息屏 · 长按回首页</span></div>
+        <div class="kitem"><span><span class="kbd">SET</span>+<span class="kbd">&gt;</span> 5s</span><span class="sub" data-i18n="Force enable setup hotspot">同时长按 5 秒强制开启配网热点</span></div>
+      </div>
+    </div>
   </section>
 
   <section id="p-disp" class="pane">
+    <div class="tip" data-i18n="Configure OLED brightness, ZH/EN language, auto-sleep burn-in protection, and night dim window. Click Save below to apply.">设置板载 OLED 小屏亮度、中英文语言、防烧屏息屏与夜间极暗时段，修改后点底部“保存”生效。</div>
     <form id="f-disp" class="card">
       <div class="card-h"><span data-i18n="OLED Display">OLED 显示与防烧屏</span><button class="btn btn-xs" type="button" data-reload="cfg" data-i18n="Reload">重新加载</button></div>
       <div class="fgrid">
         <label class="fld"><span><span data-i18n="Brightness">屏幕亮度</span> (<b id="c-br-v" class="mono">65%</b>)</span><input id="c-br" class="rng" type="range" min="0" max="100" value="65"></label>
+        <label class="fld"><span data-i18n="OLED Language">屏幕语言 (OLED)</span><select id="c-lang" class="inp"><option value="zh">简体中文</option><option value="en">English</option></select></label>
         <label class="fld"><span data-i18n="Dim (s, 0=off)">变暗超时 (秒, 0=关)</span><input id="c-dim" class="inp" type="number" min="0" max="3600" value="30"></label>
         <label class="fld"><span data-i18n="Off ON (s, 0=off)">开机息屏 (秒, 0=关)</span><input id="c-off-on" class="inp" type="number" min="0" max="3600" value="180"></label>
         <label class="fld"><span data-i18n="Off Idle (s, 0=off)">待机息屏 (秒, 0=关)</span><input id="c-off-stb" class="inp" type="number" min="0" max="3600" value="20"></label>
@@ -178,6 +191,7 @@
   </section>
 
   <section id="p-tasks" class="pane">
+    <div class="tip" data-i18n="Configure AC auto-on, tariff, arm-then-cutoff, soft safety thresholds, fan curve, and offline schedules. Save each card separately.">配置来电自启、电价、回落断电、软件安全保护、风扇温控曲线及离线定时任务；每张卡片单独点“保存”或“添加”。</div>
     <div class="card time-bar">
       <div class="row wrap-m">
         <span class="sub" data-i18n="Device Time">设备时间</span>
@@ -295,31 +309,33 @@
   </section>
 
   <section id="p-net" class="pane">
+    <div class="tip" data-i18n="Click Scan WiFi to pick home WiFi (auto-enables connection), customize .local device name & setup hotspot, NTP time, MQTT/HA, or login protection.">点“扫描 WiFi”选家庭网络会自动开启连接开关；还可改设备名称 (.local)、自身热点、校时、Home Assistant 与登录密码。</div>
     <form id="f-sta" class="card">
       <div class="card-h">
-        <div class="row wrap-m"><span data-i18n="WiFi Station (STA)">WiFi 客户端 (STA)</span><span id="n-sta-st" class="badge b-dim">未连接</span><span id="n-mesh-cur" class="mono sub hide"></span></div>
+        <div class="row wrap-m"><span data-i18n="Home WiFi (STA)">连接家庭 WiFi (STA)</span><span id="n-sta-st" class="badge b-dim">未连接</span><span id="n-mesh-cur" class="mono sub hide"></span></div>
         <button id="btn-scan" class="btn btn-xs" type="button" data-i18n="Scan WiFi">扫描 WiFi</button>
       </div>
       <div id="wifi-list" class="wlist hide"></div>
       <div class="fgrid mt">
-        <label class="sw-lbl"><span data-i18n="Enable STA">启用 STA</span><input id="n-sta-en" class="sw" type="checkbox"></label>
+        <label class="sw-lbl"><span data-i18n="Connect Home WiFi (STA)">开启连接家庭 WiFi (STA)</span><input id="n-sta-en" class="sw" type="checkbox"></label>
         <label class="fld"><span data-i18n="TX Power (dBm)">发射功率 (dBm)</span><select id="n-txp" class="inp"><option value="19.5" data-i18n="19.5 dBm (Max)">19.5 dBm (最大)</option><option value="17">17.0 dBm</option><option value="15" data-i18n="15.0 dBm (Balanced)">15.0 dBm (均衡)</option><option value="11">11.0 dBm</option><option value="8.5" data-i18n="8.5 dBm (Low)">8.5 dBm (低功率)</option></select></label>
-        <label class="fld"><span data-i18n="SSID">WiFi 名称 (SSID)</span><input id="n-ssid" class="inp" maxlength="32"></label>
-        <label class="fld"><span data-i18n="Password">密码</span><input id="n-pass" class="inp" type="password" maxlength="64"></label>
+        <label class="fld"><span data-i18n="WiFi Name (SSID)">WiFi 名称 (SSID)</span><input id="n-ssid" class="inp" maxlength="32"></label>
+        <label class="fld"><span data-i18n="Password">WiFi 密码</span><input id="n-pass" class="inp" type="password" maxlength="64"></label>
+        <label class="fld"><span data-i18n="Device Name (mDNS .local)">设备名称 (mDNS .local)</span><input id="n-host" class="inp mono" maxlength="31" placeholder="mynova-xxxxxx"></label>
       </div>
       <div class="sep"></div>
-      <div class="sub mb-s" data-i18n="Mesh Roam & BSSID Lock">Mesh 智能漫游与 BSSID 锁定</div>
+      <div class="sub mb-s" data-i18n="Mesh Auto-Roam & Router Lock">多节点自动切换 (Mesh 漫游) 与锁定</div>
       <div class="fgrid">
-        <label class="sw-lbl"><span data-i18n="Auto Roam">自动漫游</span><input id="n-roam-en" class="sw" type="checkbox" checked></label>
-        <label class="sw-lbl"><span data-i18n="Lock BSSID">锁定指定 BSSID</span><input id="n-bl-en" class="sw" type="checkbox"></label>
+        <label class="sw-lbl"><span data-i18n="Auto Switch Stronger Node">自动切换更强信号 (漫游)</span><input id="n-roam-en" class="sw" type="checkbox" checked></label>
+        <label class="sw-lbl"><span data-i18n="Lock Router Node (BSSID)">锁定指定路由节点 (BSSID)</span><input id="n-bl-en" class="sw" type="checkbox"></label>
         <label class="fld"><span data-i18n="Trigger (dBm)">触发阈值 (dBm)</span><input id="n-rth" class="inp" type="number" min="-90" max="-50" value="-75"></label>
         <label class="fld"><span data-i18n="Hysteresis (dB)">切换迟滞 (dB)</span><input id="n-rhys" class="inp" type="number" min="3" max="25" value="8"></label>
         <label class="fld"><span data-i18n="Cooldown (s)">冷却时间 (秒)</span><input id="n-rcd" class="inp" type="number" min="30" max="3600" value="180"></label>
-        <label class="fld"><span data-i18n="Locked BSSID">锁定 BSSID (MAC)</span><input id="n-bssid" class="inp mono" maxlength="17" placeholder="AA:BB:CC:DD:EE:FF"></label>
+        <label class="fld"><span data-i18n="Router Node MAC (BSSID)">路由节点 MAC (BSSID)</span><input id="n-bssid" class="inp mono" maxlength="17" placeholder="AA:BB:CC:DD:EE:FF"></label>
       </div>
-      <div id="n-bl-hint" class="note mt hide" data-i18n="BSSID lock disables auto-roam.">锁定 BSSID 时将自动停用漫游；关闭锁定可恢复。</div>
+      <div id="n-bl-hint" class="note mt hide" data-i18n="Router lock disables auto-roam.">锁定指定路由节点后将停用自动切换；取消锁定即可恢复。</div>
       <div class="sep"></div>
-      <label class="sw-lbl"><span data-i18n="Static IP">静态 IP</span><input id="n-sip-en" class="sw" type="checkbox"></label>
+      <label class="sw-lbl"><span data-i18n="Static IP">手动指定固定 IP</span><input id="n-sip-en" class="sw" type="checkbox"></label>
       <div id="n-sip-box" class="fgrid mt hide">
         <label class="fld"><span data-i18n="IP Address">IP 地址</span><input id="n-ip" class="inp" placeholder="192.168.1.50"></label>
         <label class="fld"><span data-i18n="Gateway">网关</span><input id="n-gw" class="inp" placeholder="192.168.1.1"></label>
@@ -331,11 +347,11 @@
 
     <div class="g2 mt">
       <form id="f-ap" class="card">
-        <div class="card-h" data-i18n="SoftAP Hotspot">SoftAP 热点</div>
-        <label class="sw-lbl"><span data-i18n="Enable SoftAP">启用热点</span><input id="n-ap-en" class="sw" type="checkbox"></label>
-        <label class="fld mt"><span data-i18n="AP SSID">热点名称</span><input id="n-ap-ssid" class="inp" maxlength="32" placeholder="MYNOVA"></label>
-        <label class="fld mt"><span data-i18n="AP Password (≥8)">热点密码 (≥8位)</span><input id="n-ap-pass" class="inp" type="password" maxlength="64"></label>
-        <label class="fld mt"><span data-i18n="STA Auto-Off (s)">STA 后关热点 (秒)</span><input id="n-ap-off" class="inp" type="number" min="0" max="3600" value="300"></label>
+        <div class="card-h" data-i18n="Device Setup Hotspot (SoftAP)">设备自身配网热点 (SoftAP)</div>
+        <label class="sw-lbl"><span data-i18n="Enable Device Hotspot (AP)">开启设备热点 (SoftAP)</span><input id="n-ap-en" class="sw" type="checkbox"></label>
+        <label class="fld mt"><span data-i18n="Hotspot Name (AP SSID)">热点名称 (AP SSID)</span><input id="n-ap-ssid" class="inp" maxlength="32" placeholder="MYNOVA-XXXXXX"></label>
+        <label class="fld mt"><span data-i18n="Hotspot Password (≥8)">热点密码 (≥8位)</span><input id="n-ap-pass" class="inp" type="password" maxlength="64"></label>
+        <label class="fld mt"><span data-i18n="Auto-Off After WiFi Connected (s)">连上家庭 WiFi 后自动关热点 (秒)</span><input id="n-ap-off" class="inp" type="number" min="0" max="3600" value="300"></label>
         <div class="act"><button class="btn btn-pri" type="submit" data-i18n="Save">保存</button></div>
       </form>
 
@@ -383,6 +399,7 @@
   </section>
 
   <section id="p-sys" class="pane">
+    <div class="tip" data-i18n="Inspect PSU/ESP32 info, flash *_ota.bin wirelessly, export/import config, and view live console logs or crash backtraces over WiFi without USB.">查看电源/芯片信息、无线升级固件 (*_ota.bin)、导出备份配置，以及通过 WiFi 直接查看运行日志与崩溃现场（免插串口线）。</div>
     <div class="g2">
       <div class="card">
         <div class="card-h"><span data-i18n="PSU Info (PMBus)">电源信息 (PMBus)</span><button class="btn btn-xs" data-reload="info" data-i18n="Refresh">刷新</button></div>
@@ -453,6 +470,42 @@
         </div>
       </div>
       <div id="log-list" class="loglist"><div class="empty" data-i18n="No logs">暂无事件日志</div></div>
+    </div>
+
+    <div class="card mt">
+      <div class="card-h">
+        <div class="row wrap-m"><span data-i18n="Device Console Log (WiFi)">设备串口运行日志 (WiFi 免插线)</span><span id="con-meta" class="mono sub"></span></div>
+        <div class="row wrap-m">
+          <label class="sw-lbl"><span class="sub" data-i18n="Auto">自动刷新</span><input id="con-auto" class="sw" type="checkbox"></label>
+          <button id="btn-con-ref" class="btn btn-xs" data-i18n="Refresh">刷新</button>
+          <button id="btn-con-cpy" class="btn btn-xs" data-i18n="Copy">复制</button>
+          <button id="btn-con-dl" class="btn btn-xs" data-i18n="Download">下载</button>
+          <button id="btn-con-clr" class="btn btn-xs btn-err" data-i18n="Clear">清空</button>
+        </div>
+      </div>
+      <pre id="con-box" class="con mono"></pre>
+    </div>
+
+    <div class="card mt">
+      <div class="card-h">
+        <div class="row wrap-m"><span data-i18n="Last Crash Dump (Flash)">上次崩溃现场 (Flash CoreDump)</span><span id="cr-st" class="badge b-dim">无记录</span></div>
+        <div class="row wrap-m">
+          <button id="btn-cr-ref" class="btn btn-xs" data-i18n="Refresh">刷新</button>
+          <button id="btn-cr-cpy" class="btn btn-xs hide" data-i18n="Copy Info">复制现场</button>
+          <button id="btn-cr-dl" class="btn btn-xs hide" data-i18n="Download .bin">下载 .bin</button>
+          <button id="btn-cr-clr" class="btn btn-xs btn-err hide" data-i18n="Erase">清除记录</button>
+        </div>
+      </div>
+      <div id="cr-empty" class="empty" data-i18n="No panic crash recorded in Flash.">Flash 中无崩溃记录，系统运行稳定。</div>
+      <div id="cr-body" class="hide">
+        <dl class="kv">
+          <dt data-i18n="Task / PC">任务 / PC</dt><dd id="cr-task" class="mono">--</dd>
+          <dt data-i18n="Cause / Size">异常 / 大小</dt><dd id="cr-cause" class="mono">--</dd>
+          <dt data-i18n="ELF SHA256">固件指纹</dt><dd id="cr-sha" class="mono">--</dd>
+        </dl>
+        <div id="cr-reason" class="note mt hide mono"></div>
+        <pre id="cr-bt" class="con mono mt"></pre>
+      </div>
     </div>
 
     <div class="card mt">

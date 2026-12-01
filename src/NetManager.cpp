@@ -1,4 +1,6 @@
 #include "NetManager.h"
+#include "LogBuffer.h"
+#include "ConfigStore.h"
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -236,14 +238,18 @@ struct NetManager::Impl {
         bool   wantSta      = false;
         bool   staConn      = false;
         int8_t txPowerDbm   = 19;
-        char   apSsid[33]   = "MYNOVA";
+        char   apSsid[33]   = "";
         char   apPass[65]   = "";
         {
             LockGuard lock(mutex);
             wantSta    = staWanted;
             staConn    = status.staConnected;
             txPowerDbm = wifiCfg.txPowerDbm;
-            copyStr(apSsid, sizeof(apSsid), (wifiCfg.apSsid[0] != '\0') ? wifiCfg.apSsid : "MYNOVA");
+            if (wifiCfg.apSsid[0] != '\0') {
+                copyStr(apSsid, sizeof(apSsid), wifiCfg.apSsid);
+            } else {
+                ConfigStore::defaultApSsid(apSsid, sizeof(apSsid));
+            }
             copyStr(apPass, sizeof(apPass), wifiCfg.apPass);
         }
 
@@ -291,9 +297,9 @@ struct NetManager::Impl {
                 copyStr(status.apIp, sizeof(status.apIp), ipBuf);
                 copyStr(status.apSsid, sizeof(status.apSsid), apSsid);
             }
-            Serial.printf("[NetManager] SoftAP started: SSID=%s IP=%s ch=%d\n", apSsid, ipBuf, ch);
+            Console.printf("[NetManager] SoftAP started: SSID=%s IP=%s ch=%d\n", apSsid, ipBuf, ch);
         } else {
-            Serial.println("[NetManager] SoftAP start failed");
+            Console.println("[NetManager] SoftAP start failed");
         }
     }
 
@@ -328,7 +334,7 @@ struct NetManager::Impl {
                 WiFi.mode(WIFI_STA);
             }
             applyRadioTuning(txPowerDbm);
-            Serial.println("[NetManager] SoftAP stopped -> pure WIFI_STA");
+            Console.println("[NetManager] SoftAP stopped -> pure WIFI_STA");
         }
     }
 
@@ -348,7 +354,7 @@ struct NetManager::Impl {
             }
         }
         if (scheduled) {
-            Serial.printf("[NetManager] STA connect (%s) failed synchronously, retry in %lu ms\n",
+            Console.printf("[NetManager] STA connect (%s) failed synchronously, retry in %lu ms\n",
                           context ? context : "sta",
                           static_cast<unsigned long>(retryInMs));
         }
@@ -393,14 +399,14 @@ struct NetManager::Impl {
             esp_wifi_disconnect();
             const esp_err_t cfgErr = esp_wifi_set_config(WIFI_IF_STA, &staCfg);
             if (cfgErr != ESP_OK) {
-                Serial.printf("[NetManager] Roam esp_wifi_set_config failed (err=%d)\n",
+                Console.printf("[NetManager] Roam esp_wifi_set_config failed (err=%d)\n",
                               static_cast<int>(cfgErr));
                 return false;
             }
             applyRadioTuning(cfg.txPowerDbm);
             const esp_err_t connErr = esp_wifi_connect();
             if (connErr != ESP_OK) {
-                Serial.printf("[NetManager] Roam esp_wifi_connect failed (err=%d)\n",
+                Console.printf("[NetManager] Roam esp_wifi_connect failed (err=%d)\n",
                               static_cast<int>(connErr));
                 return false;
             }
@@ -415,7 +421,7 @@ struct NetManager::Impl {
         // WiFi.begin() returning stale WL_CONNECT_FAILED from a previous disconnect.
         if (!WiFi.STA.begin() ||
             !WiFi.STA.connect(cfg.staSsid, cfg.staPass, targetCh, targetBssid, false)) {
-            Serial.println("[NetManager] WiFi.STA.connect config failed");
+            Console.println("[NetManager] WiFi.STA.connect config failed");
             return false;
         }
 
@@ -440,7 +446,7 @@ struct NetManager::Impl {
             }
             const esp_err_t cfgErr = esp_wifi_set_config(WIFI_IF_STA, &staCfg);
             if (cfgErr != ESP_OK) {
-                Serial.printf("[NetManager] esp_wifi_set_config failed (err=%d)\n",
+                Console.printf("[NetManager] esp_wifi_set_config failed (err=%d)\n",
                               static_cast<int>(cfgErr));
                 return false;
             }
@@ -449,7 +455,7 @@ struct NetManager::Impl {
         applyRadioTuning(cfg.txPowerDbm);
         const esp_err_t connErr = esp_wifi_connect();
         if (connErr != ESP_OK) {
-            Serial.printf("[NetManager] esp_wifi_connect failed (err=%d)\n",
+            Console.printf("[NetManager] esp_wifi_connect failed (err=%d)\n",
                           static_cast<int>(connErr));
             return false;
         }
@@ -470,7 +476,12 @@ struct NetManager::Impl {
             staWaitStartMs     = millis();
         }
 
-        const char* host = (cfg.hostname[0] != '\0') ? cfg.hostname : "mynova";
+        char host[33] = "";
+        if (cfg.hostname[0] != '\0') {
+            copyStr(host, sizeof(host), cfg.hostname);
+        } else {
+            ConfigStore::defaultHostname(host, sizeof(host));
+        }
         WiFi.setHostname(host);
         WiFi.STA.setHostname(host);
 
@@ -484,7 +495,7 @@ struct NetManager::Impl {
                 }
                 WiFi.config(ip, gw, sn, dns);
             } else {
-                Serial.println("[NetManager] Invalid static IP config, falling back to DHCP");
+                Console.println("[NetManager] Invalid static IP config, falling back to DHCP");
                 WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, INADDR_NONE);
             }
         } else {
@@ -494,7 +505,7 @@ struct NetManager::Impl {
         if (!connectStaWithPolicy(cfg)) {
             scheduleReconnectOnFailure("startSta");
         }
-        Serial.printf("[NetManager] Connecting STA to SSID=%s (TX=%d dBm, bssidLock=%d)\n",
+        Console.printf("[NetManager] Connecting STA to SSID=%s (TX=%d dBm, bssidLock=%d)\n",
                       cfg.staSsid, static_cast<int>(cfg.txPowerDbm), cfg.bssidLock ? 1 : 0);
     }
 
@@ -526,7 +537,7 @@ struct NetManager::Impl {
         esp_sntp_setservername(1, "time.cloudflare.com");
         esp_sntp_init();
         sntpStarted = true;
-        Serial.printf("[NetManager] SNTP started: server=%s tzOffsetMin=%d\n",
+        Console.printf("[NetManager] SNTP started: server=%s tzOffsetMin=%d\n",
                       sntpServer, static_cast<int>(cfg.tzOffsetMin));
     }
 
@@ -660,7 +671,7 @@ struct NetManager::Impl {
                         staEventConnected = true;
                     }
                 }
-                Serial.printf("[NetManager] STA connected: IP=%s\n", ipBuf);
+                Console.printf("[NetManager] STA connected: IP=%s\n", ipBuf);
                 break;
             }
 
@@ -708,7 +719,7 @@ struct NetManager::Impl {
                     }
                 }
                 if (willRetry) {
-                    Serial.printf("[NetManager] STA disconnected (reason=%u), retry in %lu ms\n",
+                    Console.printf("[NetManager] STA disconnected (reason=%u), retry in %lu ms\n",
                                   static_cast<unsigned>(info.wifi_sta_disconnected.reason),
                                   static_cast<unsigned long>(retryInMs));
                 }
@@ -719,8 +730,11 @@ struct NetManager::Impl {
                 LockGuard lock(mutex);
                 status.apActive = true;
                 if (status.apSsid[0] == '\0') {
-                    copyStr(status.apSsid, sizeof(status.apSsid),
-                            (wifiCfg.apSsid[0] != '\0') ? wifiCfg.apSsid : "MYNOVA");
+                    if (wifiCfg.apSsid[0] != '\0') {
+                        copyStr(status.apSsid, sizeof(status.apSsid), wifiCfg.apSsid);
+                    } else {
+                        ConfigStore::defaultApSsid(status.apSsid, sizeof(status.apSsid));
+                    }
                 }
                 break;
             }
@@ -787,7 +801,9 @@ struct NetManager::Impl {
             startSta();
         } else {
             // Pure AP mode (STA disabled or SSID empty)
-            WiFi.disconnect(false, false);
+            if (WiFi.getMode() & WIFI_MODE_STA) {
+                WiFi.disconnect(false, false);
+            }
             {
                 LockGuard lock(mutex);
                 const bool wasConnected = status.staConnected;
@@ -855,26 +871,37 @@ bool NetManager::begin(const WifiConfig& wifiCfg, const NtpConfig& ntpCfg) {
         });
     }
 
-    // Set hostname BEFORE first WiFi.mode(WIFI_STA) so esp_netif_set_hostname() applies it to DHCP Option 12
-    const char* host = (wifiCfg.hostname[0] != '\0') ? wifiCfg.hostname : "mynova";
+    // Set hostname BEFORE first WiFi.mode() so esp_netif_set_hostname() applies it to DHCP Option 12
+    char host[33] = "";
+    if (wifiCfg.hostname[0] != '\0') {
+        copyStr(host, sizeof(host), wifiCfg.hostname);
+    } else {
+        ConfigStore::defaultHostname(host, sizeof(host));
+    }
     WiFi.setHostname(host);
 
-    // Initialize radio to read MAC address cleanly (outside mutex)
-    WiFi.mode(WIFI_STA);
-    Impl::applyRadioTuning(wifiCfg.txPowerDbm);
-    String mac = WiFi.macAddress();
+    // Read factory eFuse STA MAC directly so MAC & HA deviceId are always valid even in pure AP mode
+    char hwMac[18] = "";
+    ConfigStore::getHardwareMac(hwMac, sizeof(hwMac));
+    if (hwMac[0] == '\0') {
+        WiFi.mode(WIFI_STA);
+        copyStr(hwMac, sizeof(hwMac), WiFi.macAddress().c_str());
+    }
     {
         LockGuard lock(_impl->mutex);
-        copyStr(_impl->status.mac, sizeof(_impl->status.mac), mac.c_str());
+        copyStr(_impl->status.mac, sizeof(_impl->status.mac), hwMac);
+        copyStr(_impl->status.hostname, sizeof(_impl->status.hostname), host);
     }
 
-    _impl->configureSntp();
+    // Initialize WiFi / esp_netif / LwIP tcpip_mbox BEFORE configuring SNTP
+    // (esp_sntp_setoperatingmode() calls tcpip_callback(), which asserts if LwIP is not yet up).
     _impl->reconfigureNetwork();
+    _impl->configureSntp();
     _impl->started.store(true, std::memory_order_release);
 
     const WifiStatus st = getStatus();
-    Serial.printf("[NetManager] Ready (MAC=%s, STA=%d, AP=%d)\n",
-                  st.mac, st.staEnabled ? 1 : 0, st.apActive ? 1 : 0);
+    Console.printf("[NetManager] Ready (HOST=%s, MAC=%s, STA=%d, AP=%d)\n",
+                  st.hostname, st.mac, st.staEnabled ? 1 : 0, st.apActive ? 1 : 0);
     return true;
 }
 
@@ -912,6 +939,14 @@ void NetManager::applyWifiConfig(const WifiConfig& wifiCfg) {
             std::strcmp(prev.apPass, wifiCfg.apPass) != 0;
 
         _impl->wifiCfg = wifiCfg;
+        if (wifiCfg.hostname[0] != '\0') {
+            copyStr(_impl->status.hostname, sizeof(_impl->status.hostname), wifiCfg.hostname);
+        } else {
+            ConfigStore::defaultHostname(_impl->status.hostname, sizeof(_impl->status.hostname));
+        }
+        if (std::strcmp(prev.hostname, wifiCfg.hostname) != 0 && _impl->status.staConnected) {
+            _impl->mdnsNeedsStart = true;
+        }
         // Clear rescue/manual AP overrides ONLY when AP or STA credentials actually change,
         // so editing txPowerDbm or Mesh roam thresholds never kills an active rescue AP.
         if (apChanged || staCredsChanged) {
@@ -961,7 +996,7 @@ void NetManager::startApRecovery() {
         _impl->apManualOverride = false;
     }
     _impl->startAp();
-    Serial.println("[NetManager] AP rescue mode activated");
+    Console.println("[NetManager] AP rescue mode activated");
 }
 
 void NetManager::setApEnabled(bool enabled) {
@@ -980,7 +1015,7 @@ void NetManager::setApEnabled(bool enabled) {
     } else {
         // Never disable AP if STA isn't configured (would make device unreachable)
         if (!wantSta) {
-            Serial.println("[NetManager] Keeping AP active (no STA SSID configured)");
+            Console.println("[NetManager] Keeping AP active (no STA SSID configured)");
             return;
         }
         _impl->stopAp();
@@ -1064,8 +1099,11 @@ void NetManager::loop() {
         if (_impl->mdnsNeedsStart) {
             _impl->mdnsNeedsStart = false;
             doMdnsStart           = true;
-            copyStr(mdnsHost, sizeof(mdnsHost),
-                    (_impl->wifiCfg.hostname[0] != '\0') ? _impl->wifiCfg.hostname : "mynova");
+            if (_impl->wifiCfg.hostname[0] != '\0') {
+                copyStr(mdnsHost, sizeof(mdnsHost), _impl->wifiCfg.hostname);
+            } else {
+                ConfigStore::defaultHostname(mdnsHost, sizeof(mdnsHost));
+            }
         }
         if (_impl->sntpNeedsRestart) {
             _impl->sntpNeedsRestart  = false;
@@ -1232,7 +1270,7 @@ void NetManager::loop() {
         }
 
         if (foundCandidate) {
-            Serial.printf("[NetManager] Mesh roam %s (%d dBm) -> %s (%ld dBm, ch %u)\n",
+            Console.printf("[NetManager] Mesh roam %s (%d dBm) -> %s (%ld dBm, ch %u)\n",
                           roamOldBssid[0] ? roamOldBssid : "?",
                           static_cast<int>(liveRssi),
                           bestBssid,
@@ -1386,10 +1424,10 @@ void NetManager::loop() {
             _impl->mdnsRunning = false;
         }
         if (MDNS.begin(mdnsHost)) {
-            MDNS.setInstanceName("MYNOVA SmartPower");
+            MDNS.setInstanceName(mdnsHost);
             MDNS.addService("http", "tcp", 80);
             _impl->mdnsRunning = true;
-            Serial.printf("[NetManager] mDNS started: http://%s.local\n", mdnsHost);
+            Console.printf("[NetManager] mDNS started: http://%s.local\n", mdnsHost);
         }
     }
     if (doSntpRestart && (ntpEnabled || sntpManual)) {
@@ -1410,7 +1448,7 @@ void NetManager::loop() {
     // 6. Fallback SoftAP & Auto-off AP OUTSIDE mutex
     if (doFallbackAp) {
         _impl->startAp();
-        Serial.println("[NetManager] STA offline >30s -> fallback SoftAP started");
+        Console.println("[NetManager] STA offline >30s -> fallback SoftAP started");
     }
     if (doAutoOffAp) {
         _impl->stopAp();
